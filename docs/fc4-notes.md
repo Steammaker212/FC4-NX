@@ -1075,3 +1075,76 @@ Also: the invalid-function trap now logs lr and r3 (sdk function_dispatcher.cpp)
   fundamentals") stops it at ~140 s; the pool not reached yet. The user will test water changes by hand.
 - Switch hw25 NRO (hw24 kept as fc4-nx.hw24.nro.bak; ELF out/switch_runs/renut_hw25.elf).
 
+## Rebase onto renut_nx_ultimate_base (2026-11-12, hw26)
+The user: "Fully rebase off this ultimate base, graft any unique features of your native renderer onto this base, do
+codegen again, make machine copies again ... follow this guide (docs/hand-and-machine-optimising-guide.md) ... keep all
+the default settings on the base on as they are tuned for accuracy and performance."
+- **Merge.** Three-way merge of renut_nx_ultimate_base 36ebffda (ports 1-117) into fc4-nx, ancestor b89e2db0 (the
+  katamari-nx import); the base's tree as a commit over that import (`base-on-import`). The base's code wherever both
+  changed a file; FC4's game layer (renut_config.toml, the manifest, hooks, funcs, overrides, renut_app.h, the hot lists)
+  and its renderer features grafted on: colour-to-depth (edram_transfer.cpp), register-placed surfaces, resolve by base
+  page, the 7e3-bits and fixed-point clamp resolves (resolve_copy_ps param0 / param1), the 4x box downsample, the
+  tile-grid readback, FSR (filters 2 and 3), banjo_renut_scale_by_pitch, xbox_core_spread, the GPU region cap, discard
+  clears, the bind trace, the Zcull invalidate, FC4's A/B keys (now 230-233).
+- **Where both cover one thing:**
+  - texture exponent: the base's (port 25: bits 20-25 of the texture word, applied in shader_common.h's fetch helpers)
+    plus FC4's resolve exponent bias (HostTexture::resolve_exp_bias) added to it; a bias the base's own grid / biased
+    copies applied is reset so it is not applied twice. FC4's XenosRecomp multiply (renutExpScale) is gone: the merge
+    had left its opening bracket (5,127 pixel shaders failed DXC), removed.
+  - reversed depth range on D3D12: the base's sasrt_renut_reverse_depth_remap replaces FC4's banjo_renut_d3d12_depth_flip.
+  - EDRAM depth from colour: the base's sasrt_renut_depth_restore stays on, but not where FC4's colour-to-depth
+    transfer is due (it decodes the tile layout: half-tile swap, stencil bits, 20e4), and a transfer marks the colour
+    write restored (restored_from_seq).
+  - depth smaller than colour: the base's rr6_depth_covers_colour (its key on) defers to FC4's
+    banjo_renut_grow_tested_depth while that is on. rr6 grew FC4's half-resolution depth (640x352) to 1280x704 whenever
+    a full-size colour target was bound over it, tested or not, and the rebuilt target lost what it held: on PC the 3D
+    image was white or black under the HUD with a strip at the top right (run ug3); with it off (ab_rr6) and with the
+    deferral (ug4) the start of the game is right. Both growths keep FC4's bounds (DepthGrowWithinBounds: 1280x736 at
+    most, 2.25x a side).
+  - memory: the base's governor (Deko3DRegionGiveBack, Deko3DReleaseEmptyImageChunks) with FC4's region cap.
+- **Switch defaults** (app/katamari_switch_defaults.toml): the base's tuned values on again where FC4 had turned them
+  off: banjo_deko3d_zcull (hw18), banjo_deko3d_barrier_merge (hw17), banjo_deko3d_depth_handover (hw10; BindTargets
+  draws the hand-over's resolve before a colour-to-depth transfer), banjo_renut_smaa, banjo_renut_diag_gpu_shaders off.
+  If the hw16-hw18 symptoms come back (noise frames, tile blocks in the sky, boxed leaves), those are the switches.
+  renut_post_process_precision Game (the base's toml; PC run ug5: no white grass or rock now, hw14's case is covered).
+  FC4 keeps, each for a recorded reason: textures_reserve_mb 768 and stream_cache_mb 64 (New Game's heap),
+  switch_guest_stack_mb 4 (replaces guest_thread_host_stack_kb), display_height_docked 720 (1080 ran out of heap),
+  sa2_renut_core_layout false (xbox_core_spread), renut_gpu_profile 30.
+- **720p internal again** (the user, 2026-11-12: "it was never my intention to lose quality i wanted everything at 720p
+  running optimized and smooth at stable 30 fps"): banjo_renut_render_height_handheld / _docked 720 (the 1x path: no
+  scaled composite, no upscale pass). FSR (filters 2 / 3) stays as an option.
+- **Codegen again** with the base's SDK (rexglue 0.10.0, 1,552 s; 949 files), then tools/post_codegen.py (the base's
+  passes; the PC build runs both itself on a new build folder, ~50 min). FFmpeg's config headers restored (the merge
+  took the base's deletion); the PC build needs XenosRecomp's DXC binaries (thirdparty/dxc-bin bin/ and lib/, ignored
+  by git, copied from the main checkout).
+- **Machine copies** (the guide, section 2): tools/switch_hot_bulk.py over the console stack profiles of hw8-hw18
+  (rex_profile.log with each run's renut_hwN.elf), --min-samples 1 --min-instructions 0 (every function the profiles
+  saw running as generated code; the small-function cut is for hooked builds, the Switch ships them in place): 8,447
+  functions; tiny leaves (240), REX_QUERY_TIMEBASE (82), app-mentioned (32), setjmp / longjmp and MMIO forms left out.
+  Guard on PC (the PC build is the hooked form with guard forms): dense run ug1 (banjo_hot_guard_calls 4000, period 64,
+  200 s, title and menu): 3,946 copies reached, 3.74 million calls compared, 4 differed once (other threads), 6 real
+  differences, each in a volatile register after the return (r4-r6): 83F5B788, 828A0588, 827C4A00, 82741660,
+  827B1D68, 827AF650, removed from the list (8,441 copies, 12 shards). The dense guard itself stalled the game at
+  ~50 s (both forms of every call; audio went on); with the guard off (ug2-ug5) 30 fps to the end. The 4,495 copies no
+  run reached are not verified by the guard (the guide's warning about cold code): the next guard run should reach
+  gameplay (the start's tutorial, the first outpost).
+- **Switch build**: copies in place, guard forms off (the base's defaults), LTO on (-DBANJO_SWITCH_LTO=ON). No PGO yet:
+  the base's PGO cycle needs an instrumented console run (-DBANJO_PGO=generate, then tools/pgo_merge.py <streams>
+  pgo-inplace, then tools/build_switch_release.bat). 8 parallel jobs ran cc1plus out of memory on the 700-copy
+  shards (64 GB with the PC build alongside); 3 jobs worked.
+- **Shaders again**: the base's XenosRecomp (with FC4's Fog / PointSize rows) over all 6,523 containers: every one
+  translates, compiles to SPIR-V, GLSL and uam. The base's GLSL optimiser (tools/deko3d_glsl_opt.py, its default
+  passes, --check: 0 failed) -> out/deko3d_pkg/deko3d_glsl.bin (9.2 MB, the one installed); the unoptimised package is
+  out/deko3d_pkg_exp/deko3d_glsl.bin (fallback). DKSH cache: tools/deko3d_variant_cache.py over the PC runs' pipeline
+  lists (this tree's and hw25's), --generic, the optimised GLSL: 9,908 variants, 39 MB, 0 failed.
+- **hw26 on the SD** (2026-11-12): fc4-nx.nro 95 MB (hw25: 35 MB; the in-place copies), deko3d_glsl.bin (optimised),
+  deko3d_shaders.bin (12,981 variants: the PC lists and the console's hw25 pipeline_list.bin); hw25's three as
+  *.hw25.*.bak. The SD's katamari.toml (player options) had 540 / 648 and overrode the built-in heights: now 720 / 720
+  (katamari.hw25.toml.bak). logs/rex/stacks_profile.flag made, so hw26 writes console stack samples (the guide's
+  section 1, for the next copy list and the hand-native gate). ELF with symbols: out/switch_runs/renut_hw26.elf (main
+  checkout). PC (same tree): 30 fps steady through the menus and the start of the game at 720p.
+- **To watch on hw26:** the heap at New Game (60 MB more code); the hw16-hw18 symptoms with Zcull / barrier merge on
+  (noise frames, sky blocks, boxed leaves); frame rate against hw25 (GPU profile every 30 s in the log).
+- **Next (the guide's order):** PGO + LTO (an instrumented build, -DBANJO_PGO=generate, played on the console; then
+  tools/pgo_merge.py and tools/build_switch_release.bat); copies from hw26's stack samples (switch_hot_bulk.py --merge);
+  a guard run on PC that reaches gameplay; hand natives last, through the gate.
