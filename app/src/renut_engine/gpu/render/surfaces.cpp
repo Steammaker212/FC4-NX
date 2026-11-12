@@ -1030,8 +1030,13 @@ bool DepthGrowWithinBounds(const HostSurface *depth, uint32_t width, uint32_t he
   return width <= 1280 && height <= 736 && width * 4 <= depth->width * 9 && height * 4 <= depth->height * 9;
 }
 
-bool GrowDepthForColorLocked(const HostSurface *depth, uint32_t width, uint32_t height) {
+bool DepthGrowTestedOn() {
   static const bool on = REXCVAR_GET(banjo_renut_grow_tested_depth);
+  return on;
+}
+
+bool GrowDepthForColorLocked(const HostSurface *depth, uint32_t width, uint32_t height) {
+  const bool on = DepthGrowTestedOn();
   if (!on || !depth || !depth->depth || !DepthGrowWithinBounds(depth, width, height) ||
       (width <= depth->width && height <= depth->height))
     return false;

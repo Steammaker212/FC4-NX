@@ -2253,8 +2253,11 @@ bool GatherTargets(const GuestDevice &device, Targets &t) {
     if (t.color_count && depth->scale == t.colors[0]->scale &&
         (depth->width < t.colors[0]->width || depth->height < t.colors[0]->height) &&
         banjo::renut_gpu::DepthCoversColourOn() &&
-        // fc4-nx (2026-11-12, ultimate base): not to the garbage sizes of FC4's stencil-marking surfaces
-        DepthGrowWithinBounds(depth, t.colors[0]->width, t.colors[0]->height))
+        // fc4-nx (2026-11-12, ultimate base): with FC4's own growth on (banjo_renut_grow_tested_depth: a depth target a
+        // draw tests, from its next bind; DropSmallerDepth) that one takes this one's place. This one grew FC4's half-
+        // resolution depth (640x352) whenever a 1280x704 colour target was bound over it, tested or not, and the rebuilt
+        // target lost what it held: the 3D image white or black under the HUD (PC run ug3; ab_rr6 with it off: right).
+        !DepthGrowTestedOn() && DepthGrowWithinBounds(depth, t.colors[0]->width, t.colors[0]->height))
       depth = GrowDepthToColourLocked(device.U32(d3d::kDeviceOffsetDepthStencil), depth, t.colors[0]->width,
                                       t.colors[0]->height);
     t.depth = depth;

@@ -624,9 +624,6 @@ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicu
         if (subtractFromOne)
             out += "1.0 - ";
     #endif
-    #ifdef RENUT_RECOMP
-        out += '(';  // fc4-nx (2026-11-10): (tfetch...(...) * renutExpScale(index)), closed after the arguments
-    #endif
 
         out += "tfetch";
         break;

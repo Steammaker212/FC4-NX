@@ -83,10 +83,9 @@ struct HostSurface {
   // fc4-nx (2026-11-10, banjo_renut_resolve_extents): made larger than its surfaces for a tiled pass (one target for
   // every tile): draws in a later tile's window offset are not drawn again (ComputeViewportSlow).
   bool tiled = false;
-  // fc4-nx (2026-11-10, banjo_renut_color_to_depth): its TargetKey; NextSurfaceWriteSeq at its last write (draw or
-  // clear); for a depth target, the colour target's write_seq its depth was last taken from (edram_transfer.cpp).
+  // fc4-nx (2026-11-10, banjo_renut_color_to_depth): its TargetKey; for a depth target, the colour target's write_seq
+  // (above: one sequence with the base's, NextSurfaceWriteSeq) its depth was last taken from (edram_transfer.cpp).
   uint64_t key = 0;
-  uint64_t write_seq = 0;
   uint64_t transfer_seq = 0;
   // fc4-nx (2026-11-11, banjo_renut_keep_unused_targets): the frame its last surface header left it (0: in use).
   uint64_t unused_frame = 0;
@@ -307,6 +306,7 @@ void NoteResolveExtentLocked(const HostSurface *surface, int32_t x1, int32_t y1,
 // fc4-nx (2026-11-11): banjo_renut_grow_tested_depth; true if the depth target's view grows (from its next bind).
 bool GrowDepthForColorLocked(const HostSurface *depth, uint32_t width, uint32_t height);
 bool DepthGrowWithinBounds(const HostSurface *depth, uint32_t width, uint32_t height);  // fc4-nx (surfaces.cpp)
+bool DepthGrowTestedOn();  // fc4-nx: banjo_renut_grow_tested_depth (surfaces.cpp)
 
 // The surface no longer uses its target (guest D3DResource_Destroy); the
 // target is retired when no surface over its view remains.

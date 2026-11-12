@@ -19,4 +19,13 @@ if not exist "%BUILD_DIR%\CMakeCache.txt" (
     "-DREXSDK_DIR=%ROOT%\sdk" "-DREXGLUE_SWITCH_NVK_SDK=%NVK_SDK%" ^
     -DPYTHON_EXECUTABLE=C:/Python315/python.exe -DPython3_EXECUTABLE=C:/Python315/python.exe %CMAKE_EXTRA% || exit /b 1
 )
+rem fc4-nx (2026-11-12): the base's IN_PLACE / GUARD_FORMS switches (toolsuild_switch.bat, ports 78 and 81).
+set "BANJO_IN_PLACE=%IN_PLACE%"
+if "%BANJO_IN_PLACE%"=="" if /i "%GUARD_FORMS%"=="ON" set "BANJO_IN_PLACE=OFF"
+set "BANJO_RECONFIGURE="
+if not "%BANJO_IN_PLACE%"=="" findstr /x /i /c:"SASRT_HOT_IN_PLACE:BOOL=%BANJO_IN_PLACE%" "%BUILD_DIR%\CMakeCache.txt" >nul || set "BANJO_RECONFIGURE=-DSASRT_HOT_IN_PLACE=%BANJO_IN_PLACE%"
+if not "%GUARD_FORMS%"=="" findstr /x /i /c:"SASRT_HOT_GUARD_FORMS:BOOL=%GUARD_FORMS%" "%BUILD_DIR%\CMakeCache.txt" >nul || set "BANJO_RECONFIGURE=%BANJO_RECONFIGURE% -DSASRT_HOT_GUARD_FORMS=%GUARD_FORMS%"
+if not "%BANJO_RECONFIGURE%"=="" (
+  cmake %BANJO_RECONFIGURE% "%BUILD_DIR%" || exit /b 1
+)
 cmake --build "%BUILD_DIR%" -j %JOBS% %*

@@ -146,7 +146,9 @@ renut_gpu_backend = "deko3d"
 # fc4-nx (2026-11-11, hw14): High, as on PC. With Game, FC4's 640x352 8_8_8_8 views of EDRAM it also binds as a float
 # HDR target got a separate RGBA8 host target (banjo_renut_view_float16 joins only 64-bit views): the console's white
 # grass and cyan-white rock, reproduced on PC with --renut_post_process_precision=Game (run pcgame1).
-renut_post_process_precision = "High"
+# fc4-nx (2026-11-12, ultimate base): Game, the base's value. PC run ug5 (--renut_post_process_precision=Game, gameplay
+# at the start): no white grass or rock; the base's format fixes cover hw14's case.
+renut_post_process_precision = "Game"
 banjo_renut_blend_skip = false
 banjo_renut_alpha_to_mask_test = true
 banjo_renut_depth_words_stencil = true
@@ -203,8 +205,10 @@ banjo_renut_portrait_msaa_samples = 2
 # hw19's try failed on three things since fixed: only one of FC4's three composites was the marker (the scale switched
 # on and off), the depth tiles' half swap was rounded at the scale (streaks), and the HDR target's stale headers (the
 # white). At 3/4 and 9/10 the 80-pixel tiles are whole host pixels (60, 72). PC test: banjo_renut_diag_pc_internal_scale.
-banjo_renut_render_height_handheld = 540
-banjo_renut_render_height_docked = 648
+# fc4-nx (2026-11-12, hw26, the user: "it was never my intention to lose quality i wanted everything at 720p running
+# optimized and smooth at stable 30 fps"): 720 internal again in both modes; the frame rate comes from optimisation.
+banjo_renut_render_height_handheld = 720
+banjo_renut_render_height_docked = 720
 banjo_renut_display_height_docked = 720
 # fc4-nx (2026-11-12, hw24, the user's request "can we implement FSR"): 2 = FSR 1-style (edge-adaptive upsampling,
 # then contrast-adaptive sharpening; render/ui_scale.cpp). 0 bilinear, 1 bicubic. hw25: 2 is the one-pass FSR (5 fetches;
