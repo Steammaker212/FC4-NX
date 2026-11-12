@@ -37,3 +37,5 @@
 /src
 /mapfile
 /tools/python/__pycache__/
+# fc4-nx: the dispatcher to the committed per-platform configs (missing from the base because of the line above)
+!/config.h
