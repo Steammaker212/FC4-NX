@@ -8,7 +8,8 @@
 // console's sizes); right after the composite and SMAA (render/smaa.cpp) one full-screen pass scales the composite's
 // target into its UI target at the display's resolution (shaders/host/ui_upscale_ps.hlsl: bilinear, one sample a pixel,
 // the user's choice in every config; ui_upscale_bicubic_ps.hlsl with banjo_renut_upscale_filter 1; fc4-nx 2026-11-12:
-// with 2, ui_upscale_easu_ps.hlsl into a texture at the display's size, then ui_upscale_rcas_ps.hlsl), and the rest of the
+// with 3, ui_upscale_easu_ps.hlsl into a texture at the display's size, then ui_upscale_rcas_ps.hlsl; hw25: with 2,
+// ui_upscale_easu_lite_ps.hlsl, the same idea in one pass and 5 fetches), and the rest of the
 // frame's lookups of that target answer the UI target
 // (RedirectToUiSurfaceLocked): the HUD, its clears and the resolve to the front buffer, which the present shows as it is.
 // Recorded like render/smaa.cpp: the utility layout, its bindless tables and push block.
@@ -30,6 +31,7 @@
 #include "host_shaders/smaa_vs.spirv.h"
 #include "host_shaders/ui_depth_upscale_ps.spirv.h"
 #include "host_shaders/ui_upscale_bicubic_ps.spirv.h"
+#include "host_shaders/ui_upscale_easu_lite_ps.spirv.h"
 #include "host_shaders/ui_upscale_easu_ps.spirv.h"
 #include "host_shaders/ui_upscale_ps.spirv.h"
 #include "host_shaders/ui_upscale_rcas_ps.spirv.h"
@@ -37,6 +39,7 @@
 #include "host_shaders/smaa_vs.deko3d.h"
 #include "host_shaders/ui_depth_upscale_ps.deko3d.h"
 #include "host_shaders/ui_upscale_bicubic_ps.deko3d.h"
+#include "host_shaders/ui_upscale_easu_lite_ps.deko3d.h"
 #include "host_shaders/ui_upscale_easu_ps.deko3d.h"
 #include "host_shaders/ui_upscale_ps.deko3d.h"
 #include "host_shaders/ui_upscale_rcas_ps.deko3d.h"
@@ -45,6 +48,7 @@
 #include "host_shaders/smaa_vs.dxil.h"
 #include "host_shaders/ui_depth_upscale_ps.dxil.h"
 #include "host_shaders/ui_upscale_bicubic_ps.dxil.h"
+#include "host_shaders/ui_upscale_easu_lite_ps.dxil.h"
 #include "host_shaders/ui_upscale_easu_ps.dxil.h"
 #include "host_shaders/ui_upscale_ps.dxil.h"
 #include "host_shaders/ui_upscale_rcas_ps.dxil.h"
@@ -55,8 +59,9 @@ namespace {
 
 struct UiScalePass {
   bool failed = false;  // a shader could not be made: the HUD stays at the internal resolution
-  std::unique_ptr<plume::RenderShader> vs, ps[4];  // bilinear, bicubic, FSR's EASU and RCAS (banjo_renut_upscale_filter)
-  // fc4-nx (2026-11-12, filter 2): the EASU pass's texture at the display's size, its view, slot, layout, framebuffer.
+  // bilinear, bicubic, FSR's EASU and RCAS (filter 3), the one-pass FSR (filter 2; banjo_renut_upscale_filter)
+  std::unique_ptr<plume::RenderShader> vs, ps[5];
+  // fc4-nx (2026-11-12, filter 3): the EASU pass's texture at the display's size, its view, slot, layout, framebuffer.
   std::unique_ptr<plume::RenderTexture> fsr_texture;
   std::unique_ptr<plume::RenderTextureView> fsr_view;
   uint32_t fsr_slot = kInvalidDescriptor;
@@ -88,7 +93,8 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint3
     p.ps[1] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(ui_upscale_bicubic_ps), "ui_upscale_bicubic_ps");
     p.ps[2] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(ui_upscale_easu_ps), "ui_upscale_easu_ps");
     p.ps[3] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(ui_upscale_rcas_ps), "ui_upscale_rcas_ps");
-    if (!p.ps[2] || !p.ps[3])
+    p.ps[4] = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(ui_upscale_easu_lite_ps), "ui_upscale_easu_lite_ps");
+    if (!p.ps[2] || !p.ps[3] || !p.ps[4])
       p.fsr_failed = true;  // fc4-nx (2026-11-12): bilinear instead
     if (!p.vs || !p.ps[0] || !p.ps[1]) {
       p.failed = true;
@@ -96,7 +102,7 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint3
       return nullptr;
     }
   }
-  auto &pipeline = p.pipelines[uint32_t(format) << 2 | filter];
+  auto &pipeline = p.pipelines[uint32_t(format) << 3 | filter];
   if (!pipeline) {
     plume::RenderGraphicsPipelineDesc desc;
     desc.pipelineLayout = s.utility_layout.get();
@@ -119,7 +125,7 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint3
   return pipeline.get();
 }
 
-// fc4-nx (2026-11-12, banjo_renut_upscale_filter 2): the EASU pass's texture, made again for another size or format.
+// fc4-nx (2026-11-12, banjo_renut_upscale_filter 3): the EASU pass's texture, made again for another size or format.
 bool FsrTexture(VideoState &s, uint32_t width, uint32_t height, plume::RenderFormat format) {
   UiScalePass &p = g_pass;
   if (p.fsr_texture && p.fsr_framebuffer && p.fsr_width == width && p.fsr_height == height && p.fsr_format == format)
@@ -147,7 +153,7 @@ bool FsrTexture(VideoState &s, uint32_t width, uint32_t height, plume::RenderFor
   const plume::RenderTexture *colors[1] = {p.fsr_texture.get()};
   p.fsr_framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(colors, 1, nullptr));
   if (p.fsr_framebuffer)
-    RGPU_INFO("[renut] FSR upscale: its texture at {}x{} (banjo_renut_upscale_filter 2)", width, height);
+    RGPU_INFO("[renut] FSR upscale: its texture at {}x{} (banjo_renut_upscale_filter 3)", width, height);
   return p.fsr_framebuffer != nullptr;
 }
 
@@ -263,17 +269,19 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface) {
       banjo::renut_gpu::CountUiUpscale(false);
     return false;
   }
+  // The pixel shader (ps[]): 0 bilinear, 1 bicubic, 2 EASU then 3 RCAS (filter 3), 4 the one-pass FSR (filter 2).
   const int wanted = banjo::renut_gpu::UpscaleFilter();
-  uint32_t filter = wanted >= 2 ? 2u : wanted == 1 ? 1u : 0u;
+  uint32_t filter = wanted >= 3 ? 2u : wanted == 2 ? 4u : wanted == 1 ? 1u : 0u;
+  if (filter >= 2) {
+    // fc4-nx (2026-11-12): the shaders made first (Pipeline), then whether the FSR ones were.
+    if (!Pipeline(s, surface->format, 0))
+      return false;
+    if (g_pass.fsr_failed)
+      filter = 0;  // no FSR shaders or texture: bilinear
+  }
   plume::RenderPipeline *pipeline = Pipeline(s, surface->format, filter);
   if (!pipeline)
     return false;
-  if (filter == 2 && g_pass.fsr_failed) {  // fc4-nx (2026-11-12): no FSR shaders or texture: bilinear
-    filter = 0;
-    pipeline = Pipeline(s, surface->format, 0);
-    if (!pipeline)
-      return false;
-  }
   plume::RenderPipeline *rcas = filter == 2 ? Pipeline(s, surface->format, 3) : nullptr;
   if (filter == 2 && !rcas)
     return false;
@@ -312,7 +320,7 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface) {
   const uint32_t source_height = surface->scale.Size(surface->height);
   const uint32_t width = ui->scale.Size(ui->width);
   const uint32_t height = ui->scale.Size(ui->height);
-  // fc4-nx (2026-11-12, filter 2): EASU into the FSR texture, then RCAS from it into the UI target.
+  // fc4-nx (2026-11-12, filter 3): EASU into the FSR texture, then RCAS from it into the UI target.
   const bool fsr = filter == 2 && FsrTexture(s, width, height, ui->format);
   if (filter == 2 && !fsr) {
     p.fsr_failed = true;
@@ -328,6 +336,8 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface) {
   push.translate[1] = float(source_height);
   push.texture_index = source_slot;
   push.sampler_index = kLinearClampSamplerSlot;
+  if (filter == 4)  // fc4-nx (2026-11-12, hw25): the one-pass FSR's detail gain
+    push.param0 = 1.0f + 0.5f * std::exp2(-banjo::renut_gpu::FsrSharpness());
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
   cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);

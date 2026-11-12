@@ -333,7 +333,7 @@ bool Deko3DAsyncCacheReadsOn();  // banjo_deko3d_async_cache_reads (2026-10-23)
 void CountDrawnResolve();
 void CountSmaa();  // banjo_renut_smaa: a frame done
 // banjo-nx (2026-10-21, internal resolution, NOT exact): the 3D image's heights by mode, the display's when docked, the
-// upscale's filter (0 bilinear, 1 bicubic, 2 FSR), and a composite scaled up for the HUD (or drawn at the display's size).
+// upscale's filter (0 bilinear, 1 bicubic, 2 FSR one pass, 3 FSR two passes), and a composite scaled up for the HUD (or drawn at the display's size).
 int32_t RenderHeightHandheld();
 int32_t RenderHeightDocked();
 int32_t DisplayHeightDocked();

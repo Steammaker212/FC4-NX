@@ -208,7 +208,8 @@ banjo_renut_render_height_handheld = 540
 banjo_renut_render_height_docked = 648
 banjo_renut_display_height_docked = 720
 # fc4-nx (2026-11-12, hw24, the user's request "can we implement FSR"): 2 = FSR 1-style (edge-adaptive upsampling,
-# then contrast-adaptive sharpening; render/ui_scale.cpp). 0 bilinear, 1 bicubic.
+# then contrast-adaptive sharpening; render/ui_scale.cpp). 0 bilinear, 1 bicubic. hw25: 2 is the one-pass FSR (5 fetches;
+# hw24's two passes took 4.3 ms a frame, filter 3 now).
 banjo_renut_upscale_filter = 2
 banjo_renut_fsr_sharpness = 0.25
 banjo_renut_host_mips = false
@@ -231,7 +232,8 @@ renut_gpu_profile = 30.0
 banjo_renut_diag_resolve_trace = false  # hw23: off (the white picture found in hw21's traces)
 banjo_renut_diag_resolve_trace_every_s = 60  # hw22: 60
 banjo_renut_diag_readback_stats = false
-banjo_renut_diag_gpu_shaders = false
+# hw25: on (1 frame in 8 timed by pixel shader) to find what costs the 960x540 scene pass its ~33 ms a frame.
+banjo_renut_diag_gpu_shaders = true
 target_refreshRate = -1
 banjo_renut_dynamic_resolution = false
 banjo_renut_dynamic_handheld_low = 540

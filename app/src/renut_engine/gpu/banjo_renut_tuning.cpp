@@ -300,13 +300,15 @@ REXCVAR_DEFINE_BOOL(banjo_renut_host_mips, true, "Banjo/Enhancements",
 REXCVAR_DEFINE_INT32(banjo_renut_upscale_filter, 0, "Banjo/Enhancements",
                      "The scaling of the 3D image from banjo_renut_render_height_* to the display's resolution "
                      "(2026-10-21): 0 = bilinear (one sample a pixel: the cheapest; the user's choice, every config), "
-                     "1 = bicubic Catmull-Rom (five bilinear samples a pixel, sharper), 2 = FSR 1-style (fc4-nx "
-                     "2026-11-12: edge-adaptive upsampling, 12 texels a pixel, then contrast-adaptive sharpening, "
-                     "banjo_renut_fsr_sharpness; render/ui_scale.cpp)")
-    .range(0, 2);
+                     "1 = bicubic Catmull-Rom (five bilinear samples a pixel, sharper), 2 = FSR 1-style in one pass (fc4-nx "
+                     "2026-11-12, hw25: EASU's edge-adaptive weights over the green channel of 12 texels, 4 gathers, "
+                     "their detail added to one bilinear sample), 3 = FSR 1-style in two passes (EASU's 12 texels "
+                     "into a display-size texture, then RCAS sharpening: 4.3 ms a console frame in hw24); "
+                     "banjo_renut_fsr_sharpness for 2 and 3; render/ui_scale.cpp")
+    .range(0, 3);
 REXCVAR_DEFINE_DOUBLE(banjo_renut_fsr_sharpness, 0.25, "Banjo/Enhancements",
-                      "fc4-nx (2026-11-12): banjo_renut_upscale_filter 2's sharpening in stops below the strongest: 0 "
-                      "the most, 2 a quarter of it")
+                      "fc4-nx (2026-11-12): banjo_renut_upscale_filter 2 / 3's sharpening in stops below the "
+                      "strongest: 0 the most, 2 a quarter of it (2: detail gain 1 + 0.5 * 2^-stops; 3: RCAS 2^-stops)")
     .range(0.0, 4.0);
 REXCVAR_DEFINE_INT32(banjo_renut_diag_smaa_compare_s, 0, "Banjo/Diagnostics",
                      "banjo_renut_smaa comparison pictures (2026-10-21): every N seconds the same frame's 3D image "
@@ -1243,7 +1245,7 @@ void StatsGameFrame() {
                   "{} upscale, not exact): {} composites scaled up for the HUD, {} drawn at the display's resolution, "
                   "{} depth targets scaled up for 3D drawn after the composite, {} draws testing a smaller depth "
                   "target", heights, DisplayHeightDocked(),
-                  UpscaleFilter() == 2 ? "FSR" : UpscaleFilter() ? "bicubic" : "bilinear", scaled, full, depth, kept);
+                  UpscaleFilter() == 3 ? "FSR two-pass" : UpscaleFilter() == 2 ? "FSR one-pass" : UpscaleFilter() ? "bicubic" : "bilinear", scaled, full, depth, kept);
   }
   if (PushConstantsOn()) {
     REXLOG_INFO("[renut] pushed constants (banjo_deko3d_push_constants): {} draws, {:.1f} KB of float constants and "

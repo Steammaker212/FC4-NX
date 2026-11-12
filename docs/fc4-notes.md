@@ -1050,3 +1050,28 @@ Also: the invalid-function trap now logs lr and r3 (sdk function_dispatcher.cpp)
   resolution).
 - Switch hw24 NRO (hw23 kept as fc4-nx.hw23.nro.bak; ELF out/switch_runs/renut_hw24.elf). Trace off.
 
+## Console run hw24 (2026-11-12) and hw25: the GPU budget, a cheaper FSR
+- The user: hw24 "looks a lot better"; next frame rate without losing quality, FSR / Switch optimisations, then the
+  dark water. Album (10 clips, no water in them) in out/switch_runs/hw24/album, deleted from the SD; fc4.log there.
+- The console is GPU-bound: 15-22 fps with the GPU 48-67 ms a frame; the user's overlay shows the GPU at 768 MHz and
+  96-97 % busy (no clock headroom). A 56 ms frame (05:01:20): 960x528 scene 33.4 ms (480 draws), 768x768 shadow maps
+  6.8, resolves 5.5, UI upscale 4.3 (hw23's bilinear 0.38), 1280x720 draws after the composite 4.0 (FC4's post passes
+  ps_d51046c5fc985fd5 and ps_00c341c5f2d43e8e run at the display's size, after the upscale), colour to depth 3.2,
+  480x264 2.1, 320x176 1.9, depth resolves 1.5.
+- **FSR in one pass:** banjo_renut_upscale_filter 2 is now ui_upscale_easu_lite_ps.hlsl: four GatherGreen fetches give
+  the 4x4 block's green; EASU's direction / length analysis and Lanczos-2 weights over its 12 inner texels give an
+  edge-adaptive green, whose difference from one bilinear sample is added to all channels (gain 1 + 0.5 * 2^-0.25,
+  clamped to the four nearest texels' range: the sharpening RCAS gave). 5 fetches, no intermediate texture, against
+  17 fetches and a display-size write and read. hw24's two passes are filter 3. Offline (numpy ports, 2/3 box
+  downscale of PC captures): one-pass within 0.1 dB of two-pass EASU (32.25 / 32.34, 34.86 / 34.94, 40.07 / 40.07;
+  bilinear 31.63 / 34.36 / 40.01). PC (pclite1): clean edges, no artifacts. Console cost not measured yet.
+- banjo_renut_diag_gpu_shaders on in the Switch defaults (1 frame in 8 timed per pixel shader) to split the 33 ms
+  scene pass for the next optimisations.
+- Looked at, not done: colour to depth's stencil bits cannot be skipped by the stencil state seen (FC4 also writes its
+  half-resolution marks through an 8_8_8_8 view's R channel); upscaling after FC4's post passes (they would run at
+  0.75x) waits for their measured cost; render targets are already hardware-compressed on deko3d.
+- Water: the swimmable pool is near the start (hw22's clips 02:24-02:26: a rocky pool, its surface near black,
+  underwater fine). PC scripted walk (pcwalk1): the intro holds the player until ~120 s, a tutorial popup ("Stealth
+  fundamentals") stops it at ~140 s; the pool not reached yet. The user will test water changes by hand.
+- Switch hw25 NRO (hw24 kept as fc4-nx.hw24.nro.bak; ELF out/switch_runs/renut_hw25.elf).
+
