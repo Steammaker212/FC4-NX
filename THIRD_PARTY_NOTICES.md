@@ -64,8 +64,9 @@ Everything needed to rebuild and relink the NRO with a modified version of eithe
 
 ## The installer page
 
-The installer page is its own repository, [katamari-nx-installer](https://github.com/ChanseyIsTheBest/katamari-nx-installer).
-Its WebAssembly shader translator is built from `app/thirdparty/reblue-XenosRecomp` and `tools/renut_hlsl_frontend.cpp` of
+The installer page is its own repository, [fc4-nx-installer](https://github.com/Steammaker212/fc4-nx-installer) (built on
+[katamari-nx-installer](https://github.com/ChanseyIsTheBest/katamari-nx-installer)). Its WebAssembly shader translator
+and zstd packer are built from `app/thirdparty/reblue-XenosRecomp` (with its zstd) and `tools/renut_hlsl_frontend.cpp` of
 this repository (with [Emscripten](https://emscripten.org): MIT and the University of Illinois/NCSA license); its other
 components are listed in its `NOTICES.md`.
 
