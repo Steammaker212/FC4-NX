@@ -1148,3 +1148,14 @@ the default settings on the base on as they are tuned for accuracy and performan
 - **Next (the guide's order):** PGO + LTO (an instrumented build, -DBANJO_PGO=generate, played on the console; then
   tools/pgo_merge.py and tools/build_switch_release.bat); copies from hw26's stack samples (switch_hot_bulk.py --merge);
   a guard run on PC that reaches gameplay; hand natives last, through the gate.
+- **hw26 on the console: crashed at start** (four launches, ~2 s after the render thread, where the game reads
+  engine\shaders\obj\index.*): two std::bad_alloc (std::terminate under FC4 guest code: sub_838F6B20 -> ... ->
+  sub_833E2938), two memory faults at one instruction in sub_82859058 (ldr s29, [x20, x16] with x16 a host code
+  address, image+0x7063d28, not a guest address). The heap had 2.6 GB free. Ryubing runs the same NRO past that point
+  (title at 30 fps, emu26b) until its JIT cache limit at 118 s, so the code itself runs; Ryubing had no
+  stacks_profile.flag. The flag (hw26's only console-side addition; the stack sampler pauses and resumes every guest
+  thread each 1 ms, rex_profile.log said "Stack sampling: active") is removed for the retry (hw26b, the same code
+  with the NRO icon: the worktree lacked tools/switch/icon/fc4_icon.jpg, ignored by git).
+  - Also new in hw26: 156 MB of code (hw25: 103 MB), past the 128 MB reach of an AArch64 branch: 1,117 linker veneers
+    (hw25: 0), which use x16 / x17. If hw26b still crashes, the next build keeps the copies under that size (top ~2,000
+    by samples: 92.5 % of the generated code's samples, ~9 MB of copies, which LTO's inlining roughly doubles).
