@@ -1,81 +1,86 @@
-# Building katamari-nx
+# Building fc4-nx
 
-You need your own copy of the game: the code generator and the shader tools read it. Nothing made from it is committed
-(`.gitignore`): `app/assets`, `app/generated`, `out/`, `app/out/`.
+You need your own copy of Far Cry 4 (Xbox 360, USA disc `555308CA`): the code generator and the shader tools read it.
+Nothing made from it is committed (`.gitignore`): `app/assets`, `app/generated`, `out/`, `app/out/`, NROs, shader
+packages, icons made from game art.
 
 ## Tools
 
-Windows; LLVM clang and the Visual Studio Build Tools (CMake and Ninja) for the PC build (`tools/pc_env.bat` names the
-paths); devkitA64, libnx and deko3d from [devkitPro](https://devkitpro.org) for the Switch; Python 3 with `xxhash` and
-`Pillow`. The deko3d host tools (`out/deko3d_tools`: SPIRV-Cross and the PC uam) come from `tools/deko3d_build_tools.sh`.
+Windows; LLVM clang and the Visual Studio 18 Build Tools (CMake and Ninja) for the code generator and the PC build;
+devkitA64, libnx and deko3d from [devkitPro](https://devkitpro.org) for the Switch; Python 3 with `xxhash` and `Pillow`.
+`tools/fc4_env.bat` names the paths of this PC's toolchain: edit it for yours.
 
 ## 1. The game
 
-Extract the disc (`tools/extract_iso.py`) and make `app/assets` point at the folder that holds `default.xex`.
+```bat
+py -3 tools\fc4_iso.py extract "<Far Cry 4 .iso>" <game folder>
+py -3 tools\fc4_install_layout.py <game folder>
+```
 
-## 2. The PC build: code generation and the shader translator
+The second does what the disc's installer does on the console: the files of `installation1/` in the game's root
+(hard links, no extra space), where `game.xex` reads them. Make `app/assets` point at the game folder.
+
+## 2. Code generation and the PC build
 
 ```bat
-tools\build_host.bat
-tools\build_pc.bat
+tools\fc4_build_rexglue.bat   :: the code generator (ReXGlue)
+tools\fc4_codegen.bat         :: code generation on app\renut_manifest.toml (game.xex -> app\generated)
+tools\fc4_build_glslang.bat   :: host glslangValidator for the EDRAM transfer shaders
+tools\fc4_deko3d_tools.bat    :: SPIRV-Cross and uam for the deko3d host shaders
+set RENUT=ON
+set BUILD_DIR=app\out\pc_renut
+tools\fc4_build_pc.bat        :: the Windows build with Renut's renderer (D3D12)
 ```
 
-The PC build runs the code generator (`app/renut_manifest.toml`), the post-codegen passes (`tools/post_codegen.py`) and
-Renut's XenosRecomp over `out/renut_shader_dump`. Run it with `tools/run_pc.ps1`.
+Run it with `tools\fc4_run_pc.ps1`. The PC build draws with the same renderer as the Switch build (D3D12 in place of
+deko3d) and is where most rendering work is checked first; `banjo_renut_diag_pc_internal_scale` and
+`banjo_renut_diag_frame_sleep_ms` make it behave like the console (docs/fc4-notes.md).
 
-## 3. The shaders
+## 3. The shaders (deko3d_glsl.bin)
 
-```bash
-python tools/renut_shader_dump.py --image out/renut_image.bin --out out/renut_shader_dump
-python tools/katamari_files.py --image out/renut_image.bin --game <game folder> --shaders out/katamari_file_shaders --known out/renut_shader_dump
+The NRO holds no game shader: it reads `deko3d_glsl.bin` beside itself. The simplest way to make it is the installer's
+own code, which reads the disc image directly ([fc4-nx-installer](https://github.com/Steammaker212/fc4-nx-installer),
+Node 22):
+
+```sh
+node test/deko3d_node.mjs "<Far Cry 4 .iso>" --out deko3d_glsl.bin
 ```
 
-The first takes the 111 containers stored in `default.xex`, the second finds the 84 in the models of `d02.dat`-`d05.dat`
-(copy them into `out/renut_shader_dump`). Then:
-
-```bat
-powershell -File tools\switch_shaders.ps1
-python tools\renut_release_shaders.py
-```
-
-`switch_shaders.ps1` translates all 195 to GLSL and makes the everyday build's files (`app/out/renut_switch`, every
-shader built into the NRO). `renut_release_shaders.py` makes the release build's (`app/out/renut_switch_release`: the
-shader table without SPIR-V, and `sd/deko3d_glsl.bin` to put next to the NRO for tests). `BANJO_CENTROID=0` (or
-`switch_shaders.ps1 -NoCentroid`) translates without centroid sampling.
+The native chain (docs/fc4-shaders.md) is what the renderer work uses: `tools/fc4_dunia_fat.py extract` on
+`installation1/shadersobj.fat`, `tools/fc4_shaders/fc4_shader_containers.py`, `tools/fc4_shaders/build_host_tools.bat`,
+`tools/fc4_shaders/fc4_shader_census.py` (Renut's XenosRecomp, DXC to SPIR-V, SPIRV-Cross, `tools/deko3d_glsl.py`),
+then `tools/deko3d_shader_package.py --glsl out/deko3d_shaders/glsl_exp --out out/deko3d_pkg`.
 
 ## 4. The Switch build
 
-The everyday build (`app/out/switch`, every shader built in, no LTO):
-
 ```bat
-tools\build_switch.bat
+tools\fc4_build_switch.bat    :: app\out\switch\renut.nro
 ```
 
-The released NRO, in folders of their own (`BUILD_DIR` and `CMAKE_EXTRA` of `tools/build_switch.bat`):
+On the SD card, `sdmc:/switch/fc4-nx/`:
 
-1. **Instrumented:** `-DBANJO_PGO=generate -DBANJO_SWITCH_LTO=ON`. Play it: it writes `pgo/banjo_pgo_<N>.stream` next to
-   the NRO every 2 minutes, at HOME and at exit.
-2. **Merge** on the PC that built it (the streams name its folders): `python tools/pgo_merge.py <folder with the
-   streams>` fills `pgo/` (it stops if `pgo/` already has `.gcda` files: move them aside first).
-3. **Optimised:** `-DBANJO_PGO=use -DBANJO_SWITCH_LTO=ON -DBANJO_RENUT_RELEASE_SHADERS=ON`. It carries no game shader and
-   reads `deko3d_glsl.bin` beside itself. `pgo/` in this repository is the released build's profile. A function changed
-   since the instrumented build keeps no profile.
+| File | What it is |
+| --- | --- |
+| `fc4-nx.nro` | the NRO (renamed from `renut.nro`) |
+| `deko3d_glsl.bin` | the game's shaders (step 3) |
+| `game_root/` | the game folder of step 1 (the installer's zip leaves out the disc's `$SystemUpdate` and the `installation1/` copy) |
+| `katamari.toml` | the player's settings, written at the first start from `app/katamari_switch.toml` |
+| `deko3d_shaders.bin` | uam's compiled shaders, made and kept by the game as it plays |
 
-Keep the temporary folder's path free of spaces (GCC's parallel LTO link writes a makefile with it unquoted), and never
-run two of these builds at once: they share the SDK's archives in `sdk/out/switch-arm64`.
+Start it in title takeover (hold R while launching an installed game) or from a forwarder with full memory; the album
+applet does not give it enough memory. The fixed settings are `app/katamari_switch_defaults.toml`, compiled in; a key
+added to `katamari.toml` overrides a fixed one.
 
-The fixed settings are `app/katamari_switch_defaults.toml`, compiled in; the player's are `app/katamari_switch.toml`,
-written next to the NRO as `katamari.toml` when it is missing. A key added to `katamari.toml` overrides a fixed one (the
-test runs use that: `tools/run_ryujinx.ps1 -Toml <file>`).
+The NRO/NSP icon: `py -3 tools\switch\make_fc4_icon.py` makes `tools/switch/icon/fc4_icon.jpg` from your own disc's
+`SPLASH_720.PNG` (git-ignored, picked up by `app/CMakeLists.txt`); without it, libnx's default icon is used.
 
-## 5. The installer
+## 5. A release and the installer
 
-[katamari-nx-installer](https://github.com/ChanseyIsTheBest/katamari-nx-installer) makes the same `deko3d_glsl.bin` in the
-browser. For a new release:
+[fc4-nx-installer](https://github.com/Steammaker212/fc4-nx-installer) builds the players' zip from their own disc. A
+release publishes only `fc4-nx.nro.locked`: the NRO encrypted with a key made from `game.xex`, so it is of no use
+without the game (never attach the plain NRO). Its README, "Publishing a build", has the steps: `test/release_node.mjs`
+writes the build's manifest entry, the locked program and the `deko3d_glsl.bin` to test the NRO with.
 
-```bash
-python tools/katamari_shader_files.py --image out/renut_image.bin --game <game folder> --wanted out/renut_shader_dump --out out/katamari_shader_files.json
-```
-
-then its `test/release_node.mjs` (its README). `wasm/renut_hlsl` must be rebuilt after a change to the translator
-(`app/thirdparty/reblue-XenosRecomp`, `tools/renut_hlsl_frontend.cpp`): its `wasm/src/deko3d/build_wasm_deko3d.sh`.
+The installer's `wasm/renut_hlsl` must be rebuilt after a change to the translator (`app/thirdparty/reblue-XenosRecomp`,
+`tools/renut_hlsl_frontend.cpp`), with its `wasm/src/deko3d/build_wasm_deko3d.sh`, and `shader_common.h` copied to its
+`renut_shader_common.h`.
