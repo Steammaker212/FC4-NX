@@ -1159,3 +1159,17 @@ the default settings on the base on as they are tuned for accuracy and performan
   - Also new in hw26: 156 MB of code (hw25: 103 MB), past the 128 MB reach of an AArch64 branch: 1,117 linker veneers
     (hw25: 0), which use x16 / x17. If hw26b still crashes, the next build keeps the copies under that size (top ~2,000
     by samples: 92.5 % of the generated code's samples, ~9 MB of copies, which LTO's inlining roughly doubles).
+- **hw26b crashed the same way** (without the stack sampler: not the cause). **Found:** at the fault x16 held the
+  address of __libnx_exception_entry. libnx's crt0 enters the SDK's exception handler with `b __libnx_exception_entry`
+  while the interrupted code's x9-x29 are live (the kernel restores only x0-x8, lr, sp, pc). With 149 MB of code that
+  target (image+0x9063d28) is out of a branch's 128 MB reach, so the linker routed it through a veneer
+  (`b ____libnx_exception_entry_veneer` at crt0+0x8c), which loads the target into x16. Every exception, the trap
+  of every emulated access's resume (RexResumeTrap) included, came back with x16 overwritten. Ryubing never showed it
+  (it does not deliver those exceptions the same way). hw25 had 103 MB of code and no veneers.
+- **Fix (hw26c):** exception_handler_switch.cpp puts the entry in .text.unlikely, the first section after crt0 in
+  libnx's switch.ld (52 KB of cold code here; .crt0 itself put the SDK's object before libnx.a's switch_crt0.o, at
+  offset 0 where an NRO starts), and returns to the kernel with `svc 0x28` instead of `bl svcReturnFromException`
+  (a veneer there would clobber x16 too). sdk/cmake/rexglue_switch_entry_check.cmake runs after every Switch link and
+  fails it if the entry needs a veneer or comes before _start (tested: fails on hw26's ELF and on the .crt0 try,
+  passes hw25's). hw26c: the entry 46 KB after _start, a direct branch. Ryubing boots it past the old crash point
+  (emu26c). On the SD: fc4-nx.nro (hw26c); the ELF is out/switch_runs/renut_hw26c.elf.

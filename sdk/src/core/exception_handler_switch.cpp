@@ -156,8 +156,19 @@ static_assert(REX_EXC_SLOTS == 8, "the assembly compares against 8 by hand");
  * The rest is libnx's: bail out if a debugger is attached (unless __nx_exception_ignoredebug), copy
  * the frame and the live registers to __nx_exceptiondump, and return from the kernel to
  * RexExceptionReturnEntry on the exception stack with x0 pointing to the dump.
+ *
+ * fc4-nx (2026-11-12, hw26): in .text.unlikely, the first section after libnx's crt0 (switch.ld; 52 KB of cold code
+ * in hw26), and the return to the kernel as the svc itself. Not .crt0: this library's object comes before libnx.a's
+ * switch_crt0.o on the link line, so the entry took offset 0, where an NRO starts.
+ * crt0 enters with "b __libnx_exception_entry", and the kernel leaves x9-x29 as the interrupted code had them. In an
+ * image whose code is over 128 MB (hw26: 149 MB with 8,441 machine copies) that branch is out of range and the linker
+ * sends it through a veneer (adrp x16 / add x16 / br x16): x16 came back from every exception holding this entry's
+ * address, the trap of each emulated access's resume (RexResumeTrap) included. Far Cry 4 crashed two seconds in (an
+ * ldr through x16 at guest base + this address; std::bad_alloc from sizes read through it). Here the branch stays
+ * short; sdk/cmake/rexglue_switch_entry_check.cmake fails the link if it ever needs a veneer again. "bl svcReturnFromException" could need a veneer too (x16 live then): svc 0x28 here. The debugger
+ * check's bl svcGetInfo keeps x9-x21 on the stack around it, so a veneer there is harmless.
  */
-__asm__(".text\n"
+__asm__(".section .text.unlikely.rex_exception_entry,\"ax\",%progbits\n"
         ".balign 4\n"
         ".global __libnx_exception_entry\n"
         ".type __libnx_exception_entry, %function\n"
@@ -406,7 +417,7 @@ __asm__(".text\n"
         ".Lrex_exc_abort:\n"
         "    mov  w0, #0xf801\n"
         ".Lrex_exc_end:\n"
-        "    bl   svcReturnFromException\n"
+        "    svc  0x28\n"  /* svcReturnFromException (fc4-nx: not a call, see above) */
         "    b    .\n"
         ".size __libnx_exception_entry, .-__libnx_exception_entry\n"
         "\n"
@@ -419,7 +430,8 @@ __asm__(".text\n"
         "    mov  x2, #0\n"
         "    bl   svcBreak\n"
         "    b    .\n"
-        ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n");
+        ".size RexExceptionReturnEntry, .-RexExceptionReturnEntry\n"
+        ".text\n");
 
 /*
  * A first boot went back to the HOME menu right after creating the GPU threads: no error on

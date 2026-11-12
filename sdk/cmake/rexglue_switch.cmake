@@ -166,7 +166,11 @@ function(rexglue_switch_add_nro target_name)
     # Changing the icon must re-run packaging even when executable sources are unchanged.
     set_property(TARGET ${target_name} APPEND PROPERTY LINK_DEPENDS "${ARG_ICON}")
     set(_dir "$<TARGET_FILE_DIR:${target_name}>")
+    # fc4-nx (2026-11-12, hw26): crt0's branch to the exception entry must not need a veneer (x16 lost).
+    find_program(REXGLUE_NM NAMES aarch64-none-elf-nm HINTS "${DEVKITPRO}/devkitA64/bin" NO_DEFAULT_PATH REQUIRED)
     add_custom_command(TARGET ${target_name} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" "-DNM=${REXGLUE_NM}" "-DELF=$<TARGET_FILE:${target_name}>"
+            -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rexglue_switch_entry_check.cmake"
         COMMAND "${REXGLUE_NACPTOOL}" --create "${ARG_NAME}" "${ARG_AUTHOR}" "${ARG_VERSION}"
             "${_dir}/${target_name}.nacp"
         COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:${target_name}>"
