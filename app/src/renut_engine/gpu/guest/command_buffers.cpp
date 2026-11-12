@@ -24,6 +24,9 @@
 
 #include <fmt/format.h>
 #include <chrono>
+#if defined(PLUME_DEKO3D)
+#include <plume_deko3d.h>  // sasrt-nx (2026-11-09; port 58): Deko3DRegionGiveBack
+#endif
 #if defined(__SWITCH__)
 #include <unistd.h>  // banjo-nx (2026-10-28): sbrk (ReleaseSpareBuffersWhenHeapShort)
 extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
@@ -38,10 +41,12 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #include "renut_engine/gpu/backend/queued.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "renut_engine/gpu/ultimate.h"
 #include "renut_engine/gpu/render/draw.h"  // banjo-nx (2026-10-20): ChainHint
 #include "renut_engine/gpu/guest/resources.h"  // banjo-nx (2026-10-23): PrefetchShaderLocked
 #include "renut_engine/gpu/render/texture_layout.h"  // banjo-nx (2026-10-27): the slots' extents (GetTextureDataSizes)
 #include "renut_engine/gpu/render/textures.h"  // banjo-nx (2026-10-28): TextureFrameLocked (the packet census's frames)
+#include "renut_engine/gpu/render/surfaces.h"  // blur-nx (2026-11-10, port 76; its key 215): StackHeaderSet
 
 #include <rex/cvar.h>
 
@@ -65,6 +70,29 @@ REXCVAR_DEFINE_INT32(banjo_renut_tags_check, 32, "Banjo/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // banjo-nx (2026-10-20): sa2-nx's chain reuse (render/draw.cpp, banjo_renut_chain_reuse) for the replayed draws too.
 REXCVAR_DECLARE(bool, banjo_renut_diag_fast_census);  // banjo-nx (2026-10-26): render/draw.cpp
+// renut-ultimate (2026-11-11, port 77; the user's rule: a key that breaks graphics in a specific game is off by
+// default): on, vivapinata-nx (which records on its real device) got a hard shadow under its title logo (2,378 dark
+// grass pixels at 21 s against 0 off and on the SDK's emulated GPU). halo3-nx, and any game that records on a device of
+// its own, sets it true.
+REXCVAR_DEFINE_BOOL(banjo_renut_replay_inherits, false, "Banjo/Renut",
+                    "halo3-nx (2026-11-03): a replayed draw is the running device with only what its recording set, as "
+                    "on the console: a command buffer holds what was set in it and inherits the rest. Off: each recording's "
+                    "whole device, which suits a game recording on its real device, and drops every draw of one "
+                    "recording on a device of its own (Halo 3's no-hardware device has no targets)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(vivapinata_tiles_once, true, "Banjo/Enhancements",
+                    "vivapinata-nx (2026-11-11, the GPU round; A/B 86): a recorded command buffer the game runs once per "
+                    "predicated tile (SetPredication(tile), RunCommandBuffer, the same buffer for the next tile) is "
+                    "replayed once with every tile's predication. The host draws into one full-size target, so each "
+                    "draw then covers the tiles' rects in one go instead of one per run: half the vertex, tessellation "
+                    "and memexport work of those draws, the same pixels (the rects are disjoint and each pixel gets the "
+                    "same draws in the same order). Only when the runs are adjacent, of the same captured recordings, "
+                    "with no clear or resolve in them, and the running devices are the same but for the predication; "
+                    "anything else is replayed per tile as before. Off: per tile")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_renut_diag_replay_state, false, "Banjo/Diagnostics",
+                    "Diagnostic (halo3-nx): logs the first replayed draws' device words that differ from the running "
+                    "device's, what each recording overrides");
 REXCVAR_DEFINE_BOOL(banjo_renut_chain_reuse_replays, true, "Banjo/Enhancements",
                     "OFF by default since package 36r, with banjo_renut_chain_reuse. Renut's renderer (banjo_renut_chain_reuse): the draws replayed from the game's recorded command "
                     "buffers (about three quarters of N&B's draws in play) tell the draw which device chunks their ops "
@@ -312,6 +340,8 @@ struct alignas(64) Op {
   // Run
   u32 command_buffer = 0;
 
+  u32 binding = 0;  // halo3-nx (2026-11-03, banjo_renut_recorded_binds): a draw's shader's bind (LastBindingOf)
+
   // banjo-nx (2026-10-27, banjo_renut_shadow_sort): a draw that writes depth only (SortFacts): its key (vertex shader
   // << 32 | pixel shader, then the declaration) and its run's signature (the targets and the depth test's family);
   // sort_sig 0: not sortable, sort_why the first reason (the census).
@@ -436,17 +466,34 @@ struct HostCommandBuffer {
   std::vector<Op> ops;
   std::vector<u8, DefaultInitAllocator<u8>> arena;
   uint64_t id = 0;  // banjo-nx (2026-10-26): a number per recording (the objects are pooled), for the census
+  // halo3-nx (2026-11-03, banjo_renut_replay_inherits): the device words this recording set, a bit a word, against the
+  // device at its Begin; the ranges it did not set, which a replay takes from the running device (BuildInheritRuns).
+  // renut-ultimate (port 67, 2026-11-10, blur-nx): rounded up. NoteSetWords and BuildInheritRuns index it with at / 128
+  // up to kDeviceSnapshotSize, so a snapshot that does not end on 128 bytes read and wrote its last words one past the
+  // end, in inherit_runs (Katamari's and RR6's 12,704 bytes: the last 32 words; Blur's 12,888: the last 88, and its
+  // render thread crashed in BuildInheritRuns at the first replay).
+  u32 set_words[(d3d::kDeviceSnapshotSize / 4 + 31) / 32] = {};
+  std::vector<std::pair<u32, u32>> inherit_runs;  // offset, bytes
+  bool inherit_built = false;
+  // renut-ultimate (audit, 2026-11-07, ultimate_renut_replay_inherit_same): the inherited runs' bytes as op 0 recorded them
+  // (every op had them so), one after another; empty when unknown.
+  std::vector<u8> inherit_recorded;
   // banjo-nx (2026-10-27, banjo_renut_shadow_sort): the sorted runs (PlanSortedRuns, by the thread that queues the
   // buffer's run: 0 none yet, 1 being made, 2 made; the render thread reads them only at 2).
   std::vector<SortRun> sort_runs;
   std::vector<SortEntry> sort_entries;
   std::vector<SortPair> sort_pairs;
   std::atomic<u32> sort_state{0};
-  void ClearSortPlan() {
+  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers): the ops recorded with a stack surface
+  // bound as a target, by op index (ascending), with that surface's header as it was then: a recording replays long
+  // after its function returned.
+  std::vector<std::pair<u32, StackHeaderSet>> stack_headers;
+  void ClearSortPlan() {  // (called where a buffer starts a new recording: the stack headers go with the old ops too)
     sort_runs.clear();
     sort_entries.clear();
     sort_pairs.clear();
     sort_state.store(0, std::memory_order_relaxed);
+    stack_headers.clear();
   }
 };
 std::atomic<uint64_t> g_recording_ids{0};
@@ -487,6 +534,7 @@ struct DeviceRecording {
   // The device as its last op saw it, in the device layout; only the chunks
   // (ChunkOffset) are kept.
   u8 shadow[d3d::kDeviceSnapshotSize];
+  u8 begin_image[d3d::kDeviceSnapshotSize];  // halo3-nx: the device at the buffer's Begin (HostCommandBuffer::set_words)
   // banjo-nx (2026-10-28, host packets): each chunk's mixed hash as the ops last copied it, and their XOR (the state key
   // of the device's last op). Zero together at the start (the XOR of zeros); a buffer's first op copies every chunk.
   uint64_t chunk_key[64] = {};
@@ -553,6 +601,11 @@ void ReserveArena(Arena &arena, size_t size) {
       arena.reserve(want);
     } catch (const std::bad_alloc &) {
       ReleaseSpareBuffers();
+#if defined(PLUME_DEKO3D)
+      // sasrt-nx (2026-11-09; port 58; SASRT's docked crash: this growth found no room with 500-700 MB free in the GPU
+      // region): the region's free bottom back to the heap first (plume_deko3d.h, Deko3DRegionGiveBack).
+      plume::Deko3DRegionGiveBack();
+#endif
       arena.reserve(size);
     }
   }
@@ -568,7 +621,11 @@ void GrowArena(Arena &arena, size_t size) {
 template <typename V>
 void ResetForRecording(V &v, size_t keep) {
   const size_t cap_bytes = v.capacity() * sizeof(typename V::value_type);
-  if (cap_bytes > keep && v.capacity() / 2 > v.size()) {
+  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58): while memory is low, a quarter of 'keep' and a quarter more
+  // than the last recording used are enough to give the rest back (SASRT's docked crash: this arena could not grow)
+  if (banjo::renut_gpu::MemoryLow() && cap_bytes > keep / 4 && v.capacity() > v.size() + v.size() / 4) {
+    V().swap(v);
+  } else if (cap_bytes > keep && v.capacity() / 2 > v.size()) {
     V().swap(v);
   } else {
     v.clear();
@@ -634,7 +691,14 @@ struct alignas(64) SlotRecordCache {
 };
 SlotRecordCache g_record_cache_slots[native::kTouchSlots];
 
-void SyncPendingCount() { g_pending_count.store(g_pending_vertices.size(), std::memory_order_release); }
+// sasrt-nx (2026-11-12, batch C/D, item C11; port 93): a changed count only (the sole writer holds g_record_mutex):
+// the line every op's memo check reads is not written at each op with the same value. A reader that sees the count
+// unchanged needs nothing the store would have published (0: it takes no pending data; not 0: it takes the mutex).
+void SyncPendingCount() {
+  const size_t n = g_pending_vertices.size();
+  if (g_pending_count.load(std::memory_order_relaxed) != n)
+    g_pending_count.store(n, std::memory_order_release);
+}
 
 u32 RecordingBuffer(u32 device_va) {
   const auto *word = GuestPtr<const be_u32>(device_va + d3d::kDeviceOffsetCommandBuffer);
@@ -1036,6 +1100,183 @@ size_t CopyState(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dir
 // first op), to the op's.
 // 'groups' (banjo_renut_replay_group_pointers): the replay's 128 group pointers, set to the op's recorded groups instead
 // of copying them into the image; null: copied, as before.
+// halo3-nx (2026-11-03, banjo_renut_replay_inherits): on the console a command buffer holds the state set in it and every
+// other register stays as the running device left it. BeginCommandBuffer's inherit tags say so: Halo 3 passes all ones but
+// five bits, and records on a no-hardware device of its own, whose targets are 0 and whose depth, blend and viewport are
+// defaults. A recording's first op keeps every chunk, so replaying it wrote those over the running device: 75 % of the
+// draws of the first mission had no targets and were dropped, without a word. Now: the words that differ from the device
+// at Begin are the recording's, the others come from the running device. Float constants are apart: vs_set, ps_set.
+constexpr u32 kInheritTailBegin = u32(offsetof(d3d::Device, m_Constants)) + 0x2300;  // 0x2780, after both float blocks
+static_assert(kInheritTailBegin == 0x2780);
+
+// blur-nx (2026-11-11, CPU batch 2): the words that differ from the device at Begin, 128 bytes (one set_words word) at a
+// time. The console race profile of the LTO+PGO build had this scan, inlined into NewOp, at about 5 % of a core on the
+// job threads (886 four-byte compares and branches an op, every op). On the AArch64 each 16 bytes is one compare of four
+// words; a block with no difference costs eight compares and a test; a differing block's bits are the same bits the word
+// loop sets. BLUR_SET_WORDS_SCALAR (compile time): the word loop.
+#if defined(__aarch64__) && !defined(BLUR_SET_WORDS_SCALAR)
+inline u32 DifferingWordsOf128(const u8 *a, const u8 *b) {
+  u32 mask = 0;
+  for (u32 q = 0; q < 8; ++q) {
+    const uint32x4_t ne = vmvnq_u32(vceqq_u32(vreinterpretq_u32_u8(vld1q_u8(a + q * 16)),
+                                              vreinterpretq_u32_u8(vld1q_u8(b + q * 16))));
+    // Lane k (bytes 4k..4k+3 of this quarter) is word 4q + k of the block: its bit is 1 << (4q + k).
+    const uint32x4_t bits = vandq_u32(ne, uint32x4_t{1u, 2u, 4u, 8u});
+    mask |= vaddvq_u32(bits) << (4 * q);
+  }
+  return mask;
+}
+inline bool Equal128(const u8 *a, const u8 *b) {
+  uint32x4_t x = vdupq_n_u32(0);
+  for (u32 q = 0; q < 8; ++q)
+    x = vorrq_u32(x, veorq_u32(vreinterpretq_u32_u8(vld1q_u8(a + q * 16)),
+                               vreinterpretq_u32_u8(vld1q_u8(b + q * 16))));
+  return vmaxvq_u32(x) == 0;
+}
+#endif
+
+#if defined(__aarch64__) && !defined(BLUR_SET_WORDS_SCALAR)
+// The two NEON helpers against the word compare, once, on the device (the PC build has no NEON path for the guard to
+// compare): 128-byte blocks with no difference, one, several and every word different, each byte of a word in turn.
+// A failure logs an error and every op keeps the word loop.
+bool SetWordsSelfTest() {
+  alignas(16) u8 a[128], b[128];
+  uint32_t seed = 0x2545F491u;
+  bool ok = true;
+  for (u32 round = 0; round < 64 && ok; ++round) {
+    for (u32 i = 0; i < 128; ++i) {
+      seed = seed * 1664525u + 1013904223u;
+      a[i] = b[i] = u8(seed >> 24);
+    }
+    const u32 flips = round < 32 ? round : 32 + (round % 7) * 9;  // 0..31 single words, then many
+    for (u32 f = 0; f < flips; ++f) {
+      seed = seed * 1664525u + 1013904223u;
+      const u32 at = round < 32 ? round * 4 + (round & 3) : (seed >> 9) % 128;
+      b[at] ^= u8(1u + ((seed >> 3) & 0x7F));
+    }
+    u32 want = 0;
+    for (u32 w = 0; w < 32; ++w)
+      want |= u32(std::memcmp(a + w * 4, b + w * 4, 4) != 0) << w;
+    ok = DifferingWordsOf128(a, b) == want && Equal128(a, b) == (want == 0);
+  }
+  if (!ok)
+    RGPU_ERROR("NoteSetWords' NEON compare differs from the word compare: every op keeps the word loop (blur-nx self-test)");
+  return ok;
+}
+#endif
+
+inline void NoteSetWords(HostCommandBuffer &buffer, const DeviceRecording &set, const u8 *device) {
+  const auto scan_words = [&](u32 from, u32 to) {
+    for (u32 at = from; at < to; at += 4) {
+      if (std::memcmp(device + at, set.begin_image + at, 4) != 0)
+        buffer.set_words[at / 128] |= 1u << ((at / 4) & 31);
+    }
+  };
+#if defined(__aarch64__) && !defined(BLUR_SET_WORDS_SCALAR)
+  static const bool neon_ok = SetWordsSelfTest();
+  const auto scan = [&](u32 from, u32 to) {
+    if (!neon_ok) {
+      scan_words(from, to);
+      return;
+    }
+    u32 at = from;
+    for (; at + 128 <= to; at += 128) {  // 'from' is a multiple of 128 (static_asserts below): one set_words word a block
+      if (Equal128(device + at, set.begin_image + at))
+        continue;
+      buffer.set_words[at / 128] |= DifferingWordsOf128(device + at, set.begin_image + at);
+    }
+    scan_words(at, to);  // the tail of a range that does not end on 128 bytes
+  };
+  static_assert(kFetchBegin % 128 == 0 && kInheritTailBegin % 128 == 0, "NoteSetWords: blocks of 128 bytes");
+#else
+  const auto &scan = scan_words;
+#endif
+  scan(kFetchBegin, kVertexShaderF);
+  scan(kInheritTailBegin, d3d::kDeviceSnapshotSize);
+}
+
+void BuildInheritRuns(HostCommandBuffer &buffer) {
+  const auto is_set = [&buffer](u32 at) { return (buffer.set_words[at / 128] >> ((at / 4) & 31)) & 1; };
+  const auto mark = [&buffer](u32 at) { buffer.set_words[at / 128] |= 1u << ((at / 4) & 31); };
+  const auto any_set = [&is_set](u32 from, u32 to) {
+    for (u32 at = from; at < to; at += 4) {
+      if (is_set(at))
+        return true;
+    }
+    return false;
+  };
+  const auto mark_all = [&mark](u32 from, u32 to) {
+    for (u32 at = from; at < to; at += 4)
+      mark(at);
+  };
+  // What the console writes as one: a word equal to the device's at Begin may still be the recording's (a zero in a
+  // fetch constant, a stride as the last recording left it), and half of one draw's group with half of another's stretches
+  // its geometry across the screen.
+  // Each fetch constant's six words (its dirty tag), with its texture word.
+  for (u32 n = 0; n < 32; ++n) {
+    const u32 from = kFetchBegin + n * 24;
+    const bool has_word = n < d3d::kTextureFetchSlots;
+    const u32 word = has_word ? d3d::kDeviceOffsetTextures + n * 4 : 0;
+    if (any_set(from, from + 24) || (has_word && is_set(word))) {
+      mark_all(from, from + 24);
+      if (has_word)
+        mark(word);
+    }
+  }
+  // The stream sources and their strides.
+  if (any_set(d3d::kDeviceOffsetStreamSources, d3d::kDeviceOffsetTextures))
+    mark_all(d3d::kDeviceOffsetStreamSources, d3d::kDeviceOffsetTextures);
+  // A recording that binds a vertex shader decides all three: its declaration word stays 0 when D3DVertexShader_Bind gave
+  // the shader one, and a null pixel shader looks like no change on a device that had none.
+  if (is_set(d3d::kDeviceOffsetVertexShader)) {
+    mark(d3d::kDeviceOffsetPixelShader);
+    mark(d3d::kDeviceOffsetVertexDeclaration);
+  }
+  buffer.inherit_runs.clear();
+  const auto add = [&](u32 from, u32 to) {
+    for (u32 at = from; at < to;) {
+      if (is_set(at)) {
+        at += 4;
+        continue;
+      }
+      const u32 start = at;
+      while (at < to && !is_set(at))
+        at += 4;
+      buffer.inherit_runs.emplace_back(start, at - start);
+    }
+  };
+  add(kFetchBegin, kVertexShaderF);
+  add(kInheritTailBegin, d3d::kDeviceSnapshotSize);
+  // renut-ultimate (audit, 2026-11-07, ultimate_renut_replay_inherit_same): op 0 keeps every chunk (CopyState: the fetch
+  // constants' bytes, then the tail's); a run lies in one of the two.
+  static_assert(kInheritTailBegin >= kTailBegin, "an inherited tail run lies in the recorded tail");
+  buffer.inherit_recorded.clear();
+  if (banjo::renut_gpu::ReplayInheritSameOn() && !buffer.ops.empty() && buffer.ops[0].plain_dirty == kAllChunks &&
+      !buffer.inherit_runs.empty()) {
+    const u8 *image = buffer.arena.data() + buffer.ops[0].state;
+    for (const auto &[offset, bytes] : buffer.inherit_runs) {
+      const u32 at = offset < kVertexShaderF ? offset - kFetchBegin : kFetchBytes + (offset - kTailBegin);
+      buffer.inherit_recorded.insert(buffer.inherit_recorded.end(), image + at, image + at + bytes);
+    }
+  }
+  buffer.inherit_built = true;
+}
+
+// renut-ultimate (audit, 2026-11-07, ultimate_renut_replay_inherit_same): every inherited word of the running device as the
+// recording had it (BuildInheritRuns).
+uint64_t g_inherit_same_replays = 0, g_inherit_replays = 0;
+bool InheritedAsRecorded(const HostCommandBuffer &buffer, const u8 *running) {
+  if (buffer.inherit_recorded.empty())
+    return false;
+  const u8 *recorded = buffer.inherit_recorded.data();
+  for (const auto &[offset, bytes] : buffer.inherit_runs) {
+    if (std::memcmp(running + offset, recorded, bytes) != 0)
+      return false;
+    recorded += bytes;
+  }
+  return true;
+}
+
 void ApplyState(u8 *state, const u8 *from, uint64_t plain_dirty, uint64_t vs_dirty,
                 uint64_t ps_dirty, const u8 **groups = nullptr) {
   for (uint64_t chunks = plain_dirty; chunks; chunks &= chunks - 1) {
@@ -1731,6 +1972,17 @@ inline uint64_t PacketKeyOf(const OpCall &c) {
   return k ? k : 1;
 }
 
+// blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers): the headers recorded with op 'op_index',
+// or nullptr.
+const StackHeaderSet *StackHeadersOf(const HostCommandBuffer &buffer, size_t op_index) {
+  const auto &list = buffer.stack_headers;
+  if (list.empty())
+    return nullptr;
+  const auto it = std::lower_bound(list.begin(), list.end(), op_index,
+                                   [](const std::pair<u32, StackHeaderSet> &e, size_t i) { return e.first < i; });
+  return it != list.end() && it->first == op_index ? &it->second : nullptr;
+}
+
 Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   const u32 command_buffer = RecordingBuffer(device_va);
   auto *device = GuestPtr<d3d::Device>(device_va);
@@ -1779,6 +2031,18 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   // The first op of a buffer follows ops of other buffers: nothing known.
   const bool first = buffer.ops.size() == 1;
   const auto *bytes = reinterpret_cast<const u8 *>(device);
+  NoteSetWords(buffer, set, bytes);  // halo3-nx (2026-11-03)
+  {
+    StackHeaderSet headers;  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers)
+    CaptureStackHeaders(bytes, headers);
+    if (headers.count)
+      buffer.stack_headers.emplace_back(u32(buffer.ops.size() - 1), headers);
+  }
+  if (kind == OpKind::Draw) {
+    u32 vs_word;
+    std::memcpy(&vs_word, bytes + d3d::kDeviceOffsetVertexShader, 4);
+    op.binding = LastBindingOf(__builtin_bswap32(vs_word));
+  }
   // banjo-nx (2026-10-23, batch 6b): fast_chunks. banjo-nx (2026-10-26): one static (one guard test an op, not three).
   struct ChunkConfig {
     bool fast_chunks, tags;
@@ -2328,6 +2592,21 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
   // Only this thread touches a captured buffer: the game records into a new
   // one (BeginRecording).
   HostCommandBuffer &buffer = *it->second;
+  // halo3-nx (2026-11-03, banjo_renut_replay_inherits): see BuildInheritRuns.
+  static const bool inherits_on = REXCVAR_GET(banjo_renut_replay_inherits);
+  if (inherits_on && !buffer.inherit_built)
+    BuildInheritRuns(buffer);
+  // renut-ultimate (audit, 2026-11-07, ultimate_renut_replay_inherit_same): the running device holding every inherited word
+  // as recorded is the recorded device: no copies, and the record's answers below hold.
+  const bool inherit_same = inherits_on && InheritedAsRecorded(buffer, running);
+  const bool inherits = inherits_on && !inherit_same;
+  if (inherits_on) {
+    ++g_inherit_replays;
+    g_inherit_same_replays += inherit_same;
+    if ((g_inherit_replays & 0xFFFF) == 0)
+      RGPU_INFO("[renut] replays with the inherited words as recorded (ultimate_renut_replay_inherit_same): {} of {}",
+                g_inherit_same_replays, g_inherit_replays);
+  }
   static const bool repeat_census = REXCVAR_GET(banjo_renut_diag_fast_census);
   if (repeat_census)
     CensusRecording(buffer, command_buffer_va);
@@ -2358,7 +2637,9 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
   resources.vb_mask = 0;
   resources.obj_mask = 0;  // (geometry objects)
   resources.index_obj = nullptr;
-  const bool use_resources = ResourceObjectsOn() && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 45;
+  // halo3-nx: not with inherited state: these answers were worked out from the words the recording saw.
+  const bool use_resources =
+      !inherits && ResourceObjectsOn() && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 45;
   const bool stream = ReplayStreamOn();  // banjo-nx (2026-10-27, the replay stream)
   // banjo-nx (2026-10-28, banjo_renut_replay_group_pointers / A/B 52): the depth's group pointers (each op sets those it
   // writes before a draw reads them: a set group was written by an op at or before it), or null (copied into the image).
@@ -2375,7 +2656,7 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
   const Op *merge_prev = nullptr;  // banjo-nx (2026-10-27): the draw op before, with nothing between (the merge census)
   // banjo-nx (2026-10-27, banjo_renut_shadow_sort): the buffer's sorted runs (PlanSortedRuns), each taken at its first op
   // when its shaders allow any order and A/B target 40 is not in its off half; the ops as recorded otherwise.
-  const bool sort_runs = ShadowSortOn() && buffer.sort_state.load(std::memory_order_acquire) == 2 &&
+  const bool sort_runs = !inherits && ShadowSortOn() && buffer.sort_state.load(std::memory_order_acquire) == 2 &&
                          !buffer.sort_runs.empty() &&
                          banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 40;
   size_t sort_cursor = 0;
@@ -2458,7 +2739,9 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
               hint_plain = 0;
               hint_fields = 0;
             }
+            SetReplayStackHeaders(StackHeadersOf(buffer, e.op));  // blur-nx (2026-11-10, port 76; its key 215)
             DrawStateLocked(state, CallOf(sop.call, arena), &constants);
+            SetReplayStackHeaders(nullptr);
             g_chain_hint = {};
             if (kinds)
               NoteDrawKind(RenderTicks() - entry_start);
@@ -2493,6 +2776,12 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
         const char *three_ahead = reinterpret_cast<const char *>(&ops[op_index + 3]);
         __builtin_prefetch(three_ahead);
         __builtin_prefetch(three_ahead + 64);
+        // sasrt-nx (2026-11-12, batch C/D, item C7; port 93): the op's other line its replay reads: 'binding'
+        // (halo3-nx's recorded binds, tested at every replayed draw). sasrt-nx's other lines (+384 .. +640: its recorded
+        // surfaces and index buffer) are not in the base's op. Prefetches only.
+        static_assert(offsetof(Op, binding) >= 192 && offsetof(Op, binding) + sizeof(u32) <= 256,
+                      "C7 prefetches the line of 'binding'");
+        __builtin_prefetch(three_ahead + 192);
       }
       // (Without the shader stages, A/B 49: the next op's sets, as c2 did.)
       const size_t sets_at = stream_shaders && op_index + 2 < op_count ? op_index + 2 : op_index + 1;
@@ -2551,6 +2840,10 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     }
     const uint64_t op_start = kinds ? RenderTicks() : 0;
     ApplyState(state, buffer.arena.data() + op.state, op.plain_dirty, op.vs_dirty, op.ps_dirty, groups);
+    if (inherits && op.plain_dirty) {
+      for (const auto &[offset, bytes] : buffer.inherit_runs)
+        std::memcpy(state + offset, running + offset, bytes);
+    }
     if (op.extents != kNoExtents)
       ApplyExtents(extents, buffer.arena.data() + op.extents);
     else if (op.plain_dirty & ((uint64_t(1) << kFetchChunks) - 1))
@@ -2649,7 +2942,8 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
         hint_last = seq;
         hint_plain = 0;
         hint_fields = 0;
-        g_chain_hint.packet_key = PacketKeyOf(op.call);  // banjo-nx (2026-10-28, host packets)
+        // banjo-nx (2026-10-28, host packets); halo3-nx: the key is of the recorded state alone, so not with inherited state.
+        g_chain_hint.packet_key = inherits ? 0 : PacketKeyOf(op.call);
       }
       // banjo-nx (2026-10-23, render-thread round): the next draw's shader lookups' lines, fetched while this draw runs
       // (the first thing a draw reads; its own prefetches come after them), and the start of its state in the arena.
@@ -2674,14 +2968,39 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
         if (next.fields & (kFieldFetch | kFieldTexWords))  // banjo-nx (2026-10-26, round 3)
           PrefetchNextTextures(state, next_state, next.plain_dirty);
       }
-      g_draw_slot_extents = extents.mask ? &extents : nullptr;  // banjo-nx (2026-10-27)
+      g_draw_slot_extents = extents.mask && !inherits ? &extents : nullptr;  // banjo-nx (2026-10-27); halo3-nx: see use_resources
       g_draw_resources = use_resources ? &resources : nullptr;  // (Phase A)
       {
         static const bool packet_census = REXCVAR_GET(banjo_renut_diag_packet_census);  // banjo-nx (2026-10-28)
         if (packet_census) [[unlikely]]
           CensusPacket(state, op.call, hints ? g_chain_hint.fields : kFieldsAll);
       }
+      {
+        // halo3-nx (2026-11-03, banjo_renut_diag_replay_state): the words a replayed draw takes from its recording that
+        // differ from the running device's: what the recording overrides, right or wrong.
+        static const bool replay_state_diag = REXCVAR_GET(banjo_renut_diag_replay_state);
+        static uint32_t replay_state_logged = 0;
+        if (replay_state_diag && replay_state_logged < 12) [[unlikely]] {
+          ++replay_state_logged;
+          std::string words;
+          u32 differing = 0;
+          for (u32 at = 0x2780; at + 4 <= d3d::kDeviceSnapshotSize; at += 4) {
+            if (std::memcmp(state + at, running + at, 4) == 0)
+              continue;
+            if (++differing <= 60)
+              words += fmt::format(" {:04X}:{:02X}{:02X}{:02X}{:02X}/{:02X}{:02X}{:02X}{:02X}", at, state[at], state[at + 1],
+                                   state[at + 2], state[at + 3], running[at], running[at + 1], running[at + 2],
+                                   running[at + 3]);
+          }
+          RGPU_INFO("[replay state] buffer {:08X} op {}: {} words differ from the running device (recorded/running):{}",
+                    command_buffer_va, op_index, differing, words);
+        }
+      }
+      if (op.binding)
+        ApplyBindingLocked(op.binding);  // halo3-nx (2026-11-03)
+      SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
       DrawStateLocked(state, call, &constants);
+      SetReplayStackHeaders(nullptr);
       g_draw_slot_extents = nullptr;
       g_draw_resources = nullptr;
       g_chain_hint = {};  // only for the draw itself
@@ -2692,15 +3011,19 @@ void Replay(const u8 *running, const BufferSet &buffers, u32 command_buffer_va, 
     }
     case OpKind::Clear:
       merge_prev = nullptr;
+      SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
       ClearStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.color, op.depth,
                        op.stencil);
+      SetReplayStackHeaders(nullptr);
       break;
     case OpKind::Resolve:
       merge_prev = nullptr;
+      SetReplayStackHeaders(StackHeadersOf(buffer, op_index));  // blur-nx (2026-11-10, port 76; its key 215)
       ResolveStateLocked(state, op.flags, op.has_rect ? &op.rect : nullptr, op.dest_texture,
                          op.has_dest_format ? &op.dest_format : nullptr, op.dest_x, op.dest_y,
                          op.dest_level, op.dest_slice, op.has_color ? op.color : nullptr,
                          op.depth, op.stencil);
+      SetReplayStackHeaders(nullptr);
       break;
     case OpKind::Run:
       // The nested buffer runs on this op's state: complete its constants.
@@ -2764,9 +3087,13 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   DeviceRecording &set = g_recording_devices[device_va];
   set.vs = 0;
   set.ps = 0;
+  std::memset(slot->set_words, 0, sizeof(slot->set_words));  // halo3-nx (2026-11-03)
+  slot->inherit_runs.clear();
+  slot->inherit_built = false;
   if (const auto *device = GuestPtr<const d3d::Device>(device_va)) {
     set.vs = u64(device->m_Pending[0]);
     set.ps = u64(device->m_Pending[1]);
+    std::memcpy(set.begin_image, device, sizeof(set.begin_image));
   }
 }
 
@@ -3281,15 +3608,224 @@ void PlanSortedRuns(HostCommandBuffer &b) {
 }
 }  // namespace
 
+namespace {
+struct Run {
+  std::vector<u8> running;  // the running device, whose constants the buffer inherits
+  BufferSet buffers;
+};
+
+void QueueReplay(std::shared_ptr<Run> run, u32 command_buffer_va, u32 predication) {
+  render_thread::Queue([run, command_buffer_va, predication] {
+    Replay(run->running.data(), run->buffers, command_buffer_va, 0, predication);
+  });
+}
+
+// vivapinata-nx (2026-11-11, vivapinata_tiles_once / A/B 86): a run under one tile's predication is held here until
+// the next thing the game queues. The same buffer for another tile joins it (one replay with both tiles' masks); anything
+// else, or any queue or wait (render_thread::SetBeforePushHook), queues it as it was first.
+struct HeldTileRun {
+  std::shared_ptr<Run> run;
+  u32 command_buffer = 0;
+  u32 predication = 0;  // the tiles' masks so far
+  u32 device_va = 0;
+};
+std::mutex g_tiles_once_mutex;
+HeldTileRun g_held;  // run null: none
+std::atomic<uint64_t> g_tiles_once_merged{0}, g_tiles_once_single{0};
+std::atomic<uint32_t> g_tiles_once_why[6];  // per-tile runs by reason, below
+constexpr const char *kTilesOnceWhy[6] = {"another buffer", "a clear or resolve in it", "the running device differs",
+                                          "another device", "a tile already held", "held until something else came"};
+
+// The one tile a predication mask selects among 'tiles', or -1 (none or several).
+int OneTile(u32 mask, u32 tiles) {
+  int tile = -1;
+  for (u32 i = 0; i < tiles && i < 16; ++i) {
+    if (!(mask & (3u << (2 * i))))
+      continue;
+    if (tile >= 0)
+      return -1;
+    tile = int(i);
+  }
+  return tile;
+}
+
+bool HasClearOrResolve(const BufferSet &buffers) {
+  for (const auto &[va, buffer] : buffers) {
+    if (!buffer)
+      continue;
+    for (const Op &op : buffer->ops) {
+      if (op.kind == OpKind::Clear || op.kind == OpKind::Resolve)
+        return true;
+    }
+  }
+  return false;
+}
+
+bool SameRecordings(const BufferSet &a, const BufferSet &b) {
+  if (a.size() != b.size())
+    return false;
+  for (const auto &[va, buffer] : a) {
+    auto it = b.find(va);
+    if (it == b.end() || it->second != buffer)
+      return false;
+  }
+  return true;
+}
+
+// The two runs' devices, the same but for the predication words (the tile's run and its twin), else the first
+// offset that differs.
+bool SameButPredication(const std::vector<u8> &a, const std::vector<u8> &b, u32 &differs) {
+  if (a.size() != b.size()) {
+    differs = 0;
+    return false;
+  }
+  // The device's header (+0x00 m_Pending's dirty masks, +0x28 m_pRing and its limits, +0x34 m_ReferenceCount) is the
+  // command writer's bookkeeping, which moves between the two runs, not state a draw reads (d3d.h's Device).
+  u32 begin = 0x38;
+  auto same = [&](u32 end) {
+    if (end > begin && std::memcmp(a.data() + begin, b.data() + begin, end - begin) != 0) {
+      for (u32 i = begin; i < end; ++i) {
+        if (a[i] != b[i]) {
+          differs = i;
+          break;
+        }
+      }
+      return false;
+    }
+    return true;
+  };
+  // Ascending: TilePredication and RunPredication (SetCommandBufferPredication's), then the device's predication and
+  // run predication state.
+  constexpr u32 kSkipped[4] = {0x2A30, 0x2A34, d3d::kDeviceOffsetPredication, d3d::kDeviceOffsetPredication + 4};
+  for (const u32 skip : kSkipped) {
+    if (skip + 4 > a.size())
+      break;
+    if (!same(skip))
+      return false;
+    begin = skip + 4;
+  }
+  return same(u32(a.size()));
+}
+
+void FlushHeldTileRun() {
+  HeldTileRun held;
+  {
+    std::lock_guard lock(g_tiles_once_mutex);
+    if (!g_held.run)
+      return;
+    held = std::move(g_held);
+    g_held = {};
+  }
+  g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
+  g_tiles_once_why[5].fetch_add(1, std::memory_order_relaxed);
+  QueueReplay(held.run, held.command_buffer, held.predication);
+}
+
+void ReportTilesOnce() {
+  static auto last = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(10))
+    return;
+  last = now;
+  std::string why;
+  for (int i = 0; i < 5; ++i) {
+    if (const uint32_t n = g_tiles_once_why[i].exchange(0, std::memory_order_relaxed))
+      why += fmt::format("{}{} {}", why.empty() ? "" : ", ", n, kTilesOnceWhy[i]);
+  }
+  g_tiles_once_why[5].store(0, std::memory_order_relaxed);
+  RGPU_INFO("[renut] tiles once (vivapinata_tiles_once, A/B 86): {} tile runs replayed once for every tile, {} per tile "
+            "in the last 10 s{}{}",
+            g_tiles_once_merged.exchange(0, std::memory_order_relaxed),
+            g_tiles_once_single.exchange(0, std::memory_order_relaxed), why.empty() ? "" : ": ", why);
+}
+
+// True when the run was taken (held or merged): nothing more to queue.
+bool TilesOnce(u32 device_va, const u8 *device, u32 command_buffer_va, const std::shared_ptr<Run> &run) {
+  static const bool on = [] {
+    const bool v = REXCVAR_GET(vivapinata_tiles_once);
+    if (v)
+      render_thread::SetBeforePushHook(&FlushHeldTileRun);
+    return v;
+  }();
+  if (!on)
+    return false;
+  ReportTilesOnce();
+  if (banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) == 86)
+    return false;
+  // Tiling (BeginTiling sets Flags 0x20 until EndTiling) with two tiles or more.
+  const u32 tiles = *reinterpret_cast<const be_u32 *>(device + 0x30B8);  // native::off::TileCount
+  if (!(device[0x2A38] & 0x20) || tiles < 2 || tiles > 16)  // native::off::Flags
+    return false;
+  const u32 predication = Predication(run->running.data());
+  const int tile = OneTile(predication, tiles);
+  if (tile < 0)
+    return false;
+  std::unique_lock lock(g_tiles_once_mutex);
+  if (g_held.run) {
+    int why = -1;
+    u32 differs = 0;
+    if (g_held.device_va != device_va)
+      why = 3;
+    else if (g_held.command_buffer != command_buffer_va || !SameRecordings(g_held.run->buffers, run->buffers))
+      why = 0;
+    else if (g_held.predication & (3u << (2 * tile)))
+      why = 4;
+    else if (!SameButPredication(g_held.run->running, run->running, differs))
+      why = 2;
+    if (why < 0) {
+      // The twin: one run for both. The running device's own predication word is both tiles' too (draws that set none
+      // take it); the replay's mask is the union.
+      g_held.predication |= predication;
+      const u32 word_a = *reinterpret_cast<const be_u32 *>(g_held.run->running.data() + d3d::kDeviceOffsetPredication);
+      const u32 word_b = *reinterpret_cast<const be_u32 *>(run->running.data() + d3d::kDeviceOffsetPredication);
+      *reinterpret_cast<be_u32 *>(g_held.run->running.data() + d3d::kDeviceOffsetPredication) =
+          (word_a && word_b) ? (word_a | word_b) : 0u;
+      g_tiles_once_merged.fetch_add(1, std::memory_order_relaxed);
+      // Every tile in: queue it now.
+      bool all = true;
+      for (u32 i = 0; i < tiles; ++i)
+        all = all && (g_held.predication & (3u << (2 * i)));
+      if (all) {
+        HeldTileRun held = std::move(g_held);
+        g_held = {};
+        lock.unlock();
+        QueueReplay(held.run, held.command_buffer, held.predication);
+      }
+      return true;
+    }
+    if (why == 2) {
+      static uint32_t logged = 0;
+      if (logged++ < 8)
+        RGPU_INFO("[renut] tiles once: buffer {:08X}'s runs for two tiles differ at device offset 0x{:X}: per tile",
+                  command_buffer_va, differs);
+    }
+    g_tiles_once_why[why].fetch_add(1, std::memory_order_relaxed);
+    // The held one goes as it was; this one is held in its place (it may have a twin of its own).
+    HeldTileRun held = std::move(g_held);
+    g_held = {};
+    lock.unlock();
+    g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
+    QueueReplay(held.run, held.command_buffer, held.predication);
+    lock.lock();
+  }
+  if (HasClearOrResolve(run->buffers)) {
+    g_tiles_once_why[1].fetch_add(1, std::memory_order_relaxed);
+    g_tiles_once_single.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  g_held.run = run;
+  g_held.command_buffer = command_buffer_va;
+  g_held.predication = predication;
+  g_held.device_va = device_va;
+  return true;
+}
+}  // namespace
+
 void QueueRunCommandBuffer(u32 device_va, u32 command_buffer_va) {
   FlushDeferredVertices(device_va);
   const u8 *device = GuestPtr<const u8>(device_va);
   if (!device)
     return;
-  struct Run {
-    std::vector<u8> running;  // the running device, whose constants the buffer inherits
-    BufferSet buffers;
-  };
   auto run = std::make_shared<Run>();
   run->running.assign(device, device + d3d::kDeviceSnapshotSize);
   {
@@ -3314,10 +3850,10 @@ void QueueRunCommandBuffer(u32 device_va, u32 command_buffer_va) {
       NoteCommandBufferRun(reinterpret_cast<const void *>(uintptr_t(recording->id)), draws, swap);
     }
   }
-  render_thread::Queue([run, command_buffer_va] {
-    const u8 *running = run->running.data();
-    Replay(running, run->buffers, command_buffer_va, 0, Predication(running));
-  });
+  // vivapinata-nx (2026-11-11, vivapinata_tiles_once): a tile's run may wait for its twin (TilesOnce).
+  if (TilesOnce(device_va, device, command_buffer_va, run))
+    return;
+  QueueReplay(run, command_buffer_va, Predication(run->running.data()));
 }
 
 void ReleaseCommandBuffer(u32 command_buffer_va) {
@@ -3454,6 +3990,25 @@ CommandBufferMemory CommandBufferMemoryUsage() {
   }
   usage.live = g_live_buffers.load(std::memory_order_relaxed);
   return usage;
+}
+
+// sasrt-nx (2026-10-21, sasrt_renut_constant_f4_pending): see command_buffers.h. A group is 4 registers (D3DTAGCOLLECTION), bit
+// 63 - group.
+void KeepConstantF4Pending(u32 device_va, bool pixel, u32 start, u32 count) {
+  if (!banjo::renut_gpu::ConstantF4PendingOn() || !count || start + count > 256)
+    return;
+  auto *d = GuestPtr<d3d::Device>(device_va);
+  if (!d)
+    return;
+  uint64_t mask = 0;
+  for (u32 g = start >> 2; g <= (start + count - 1) >> 2; ++g)
+    mask |= uint64_t(1) << (63 - g);
+  d->m_Pending[pixel ? 1 : 0] = u64(d->m_Pending[pixel ? 1 : 0]) | mask;
+  static std::atomic<uint64_t> calls{0};
+  if (calls.fetch_add(1, std::memory_order_relaxed) == 0)
+    RGPU_INFO("[renut] D3DDevice_BeginShaderConstantF4 used (first: device {:08X}, {} shader, registers {}-{}, recording {}): "
+              "its range kept pending (sasrt_renut_constant_f4_pending)", device_va, pixel ? "pixel" : "vertex", start,
+              start + count - 1, IsRecordingCommandBuffer(device_va) ? "yes" : "no");
 }
 
 } // namespace renut::gpu

@@ -37,6 +37,41 @@ if(REXGLUE_PLATFORM_SWITCH AND NOT BANJO_SWITCH_OUTLINE_ATOMICS)
     add_compile_options(-mno-outline-atomics)
 endif()
 
+# renut-ultimate (2026-11-07): the SDK's libraries in each Switch build folder (sdk/CMakeLists.txt), so they can be built
+# with each folder's LTO and PGO options (BANJO_SWITCH_SDK_OPT below).
+if(REXGLUE_PLATFORM_SWITCH)
+    set(REXGLUE_OUTPUT_IN_BUILD ON CACHE BOOL "The SDK's libraries and tools in this build folder")
+endif()
+# sasrt-nx (2026-11-11, port 71): the SDK's small helpers forced inline (sdk/include/rex/ppc/diet_ops.h,
+# REX_SMALL_HELPER). Before the SDK's targets (generated/rexglue.cmake adds them), so the switch reaches them too.
+option(SASRT_FORCE_INLINE_HELPERS "The SDK's one-instruction helpers forced inline (OFF: REX_NO_FORCED_HELPERS)" ON)
+if(NOT SASRT_FORCE_INLINE_HELPERS)
+    add_compile_definitions(REX_NO_FORCED_HELPERS)
+endif()
+# sasrt-nx (2026-11-11, port 72; its idea 43 F1-F4): VMX's estimates and multiply-add / -subtract in their faster AArch64
+# forms (tools/vmx_float_macros.py): vrsqrtefp / vrefp as frsqrte / frecpe with two Newton steps, vlogefp as a NEON log2
+# estimate, vmaddfp / vnmsubfp as one fused multiply-add. NOT bit-identical to the exact forms the port computed before:
+# sasrt-nx's console fuzz (64 M lanes each) put the estimates within 3 ulp (vrsqrtefp) and 1 ulp (vrefp) of exact and the
+# fused forms different in 2.4 % of lanes (one rounding, as the 360's own vmaddfp); the 360's estimates are good to about
+# 1/4096. ON at the user's word (2026-11-11). AArch64 only: the PC keeps the exact expressions. Global, so the SDK and
+# the copies see the same. An existing build folder keeps a cached OFF: cmake -DSASRT_VMX_FAST_ESTIMATES=ON
+# -DSASRT_VMX_FUSED_MADD=ON on it.
+option(SASRT_VMX_FAST_ESTIMATES "VMX vrsqrtefp / vrefp / vlogefp as AArch64 estimates (not bit-exact)" ON)
+option(SASRT_VMX_FUSED_MADD "VMX vmaddfp / vnmsubfp as one fused multiply-add (not bit-exact)" ON)
+if(SASRT_VMX_FAST_ESTIMATES)
+    add_compile_definitions(REX_VMX_FAST_ESTIMATES)
+endif()
+if(SASRT_VMX_FUSED_MADD)
+    add_compile_definitions(REX_VMX_FUSED_MADD)
+endif()
+# blur-nx (2026-11-12, the user: "Please do the fmadds change"): the scalar fmadds / fmsubs / fnmadds / fnmsubs rounded once
+# in single precision, as the Xenon does (tools/fma_single.py, sdk/include/rex/ppc/fma_single.h), instead of the double
+# fused multiply-add rounded again to single: one unit in the last place apart in rare cases (about one operation in a
+# few hundred million), and single-precision chains stay in float registers. OFF: the double rounding, as before.
+option(BLUR_FMADDS_SINGLE "Scalar fmadds and kin rounded once in single precision (the Xenon's rounding; not bit-exact to the double form)" ON)
+if(NOT BLUR_FMADDS_SINGLE)
+    add_compile_definitions(REX_FMADDS_DOUBLE_ROUNDING)
+endif()
 include(generated/rexglue.cmake)
 
 # banjo-nx (from sa2-nx): the optimised codegen. The build re-runs the generator by itself whenever an input in
@@ -100,6 +135,8 @@ set(RENUT_SOURCES
     # the start-up check of every instruction form that only one processor has.
     src/cpu/banjo_codegen_checks.cpp
     src/cpu/banjo_forms_selfcheck.cpp
+    # blur-nx (2026-11-11, port 90): timings of a few processor forms at boot (blur_microbench, off).
+    src/cpu/blur_microbench.cpp
     # katamari-nx (2026-11-01): diagnostic of the game state's stage fields (katamari_diag_game_state, off).
     src/cpu/katamari_stage_diag.cpp
     # katamari-nx: the native copies of hot game functions (banjo_hot_guest.cpp and its shards), from this game's PC
@@ -220,6 +257,99 @@ endif()
 if(NOT REXGLUE_PLATFORM_SWITCH)
     set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS REX_DIET_CENSUS_ON)
 endif()
+# sasrt-nx (2026-11-11, port 74; its machine-copy ideas 57, 47, 52 and 39): switches of the localized copies
+# (tools/localize_native.py), each ON as in sasrt-nx; OFF compiles the copies as before port 74. The copies' code
+# changes with them: retrain the PGO profile (docs/building.md; ninja does not track the .gcda files: build the use step
+# clean). The generator's own switches are environment variables at post-codegen (SASRT_LOCALIZE_*, see the tool).
+#   - SASRT_HOT_MERGED_STORES (idea 57): an stvlx / stvrx pair, or four stvewx of one vector, as one 16-byte store of
+#     the same bytes in the copies' running form when the addresses are adjacent at run time. OFF: the original stores.
+#   - SASRT_HOT_LR_ELIDE (idea 47): the 12 bulk shards (not banjo_hot_guest.cpp's hand-picked copies, not the generated
+#     tree) compiled with tools/frame_traffic.py's opt-in REX_LR_MOVES_ELIDE: REX_LR_READ gives 0, the link register's
+#     save and REX_LR_WRITE are nothing (with C++ returns the value is never used; frame_traffic.py marks only
+#     functions where it is not data). The dead word at -8 of a copy's frame keeps its old content (sa2-nx: the link
+#     register's half of the three elisions passed its frame-exact capture). The guard compares two forms that both
+#     elide. The hand-written natives included by the shards that test REX_LR_MOVES_ELIDE (the XAudio filter's frame,
+#     cpu/hot/banjo_hand_natives.h) elide there too. BANJO_GEN_LR_MOVES_ELIDE (below) is the same for all game code.
+#   - SASRT_HOT_PREFETCH (idea 52): REX_PREFETCH_GUEST after a pointer-chasing loop's next-pointer load. OFF: nothing.
+#   - SASRT_HOT_CARD_RUNS (idea 39): the 12 bulk shards mark the store cards per run of stores to a page (cpu/
+#     banjo_hot_prelude.h; only for copies written with the runs). OFF: at every store, as the generated tree does.
+option(SASRT_HOT_MERGED_STORES "Localized copies: merged unaligned vector stores (tools/localize_native.py)" ON)
+# renut-ultimate (2026-11-11, port 84, the user's call): OFF by default. vivapinata-nx's guard found 8 differences from it
+# (the link register's save elided in one of a copy's forms and not the other: forms in different translation units,
+# only one with the define). ON in a game that has checked its copies with it (a guard run, 0 differences).
+option(SASRT_HOT_LR_ELIDE "The bulk copies (shards 0-11): the link register's dead moves left out (REX_LR_MOVES_ELIDE)" OFF)
+option(SASRT_HOT_PREFETCH "Localized copies: a prefetch after a loop's next-pointer load (REX_PREFETCH_GUEST)" ON)
+option(SASRT_HOT_CARD_RUNS "The bulk copies (shards 0-11): store cards marked per run of stores to a page" ON)
+if(NOT SASRT_HOT_MERGED_STORES)
+    target_compile_definitions(renut PRIVATE SASRT_HOT_MERGED_STORES_OFF)
+endif()
+if(NOT SASRT_HOT_PREFETCH)
+    target_compile_definitions(renut PRIVATE SASRT_HOT_PREFETCH_OFF)
+endif()
+if(SASRT_HOT_LR_ELIDE)
+    foreach(_shard RANGE 0 11)
+        set_property(SOURCE src/cpu/banjo_hot_shard_${_shard}.cpp APPEND PROPERTY COMPILE_DEFINITIONS REX_LR_MOVES_ELIDE)
+    endforeach()
+endif()
+if(SASRT_HOT_CARD_RUNS)
+    foreach(_shard RANGE 0 11)
+        set_property(SOURCE src/cpu/banjo_hot_shard_${_shard}.cpp APPEND PROPERTY COMPILE_DEFINITIONS SASRT_HOT_CARD_RUNS)
+    endforeach()
+endif()
+# sasrt-nx (2026-11-10, port 78; its idea 27): the guard's two logged forms of every localized copy (the copy's
+# logged form and the original statements' o_* form: about two thirds of the copies' code; sasrt-nx's NRO +9.3 MB,
+# +12 %) are made only with SASRT_HOT_GUARD_FORMS. Without them (BANJO_HOT_GUARD_FORMS=0, cpu/banjo_hot_guest.h) every hook calls its
+# copy's running form directly, whatever banjo_cpu_verify and banjo_hot_guard_* say, and the log says once that the
+# build has no guard forms. sasrt-nx's default is ON, OFF in its -Final build; here it is per platform:
+#   - Switch OFF: the everyday build (app/out/switch), the release and PGO folders run no guard (the compiled-in
+#     settings set banjo_hot_guard_calls = banjo_hot_guard_period = 0). An instrumented PGO folder gets the same default
+#     as its use folder, so the profile is taken on the same code. A Switch NRO for a guard or verify run (Ryujinx or the
+#     console with a guard toml): tools/build_switch_guard.bat (app/out/switch-guard).
+#   - PC ON: tools/run_pc_verify.ps1 and the guard keys' own defaults (64 / 4096) need the forms.
+# An existing folder keeps its cached value (cmake -DSASRT_HOT_GUARD_FORMS=ON|OFF <folder>; build_switch.bat's
+# GUARD_FORMS). The running forms' code is the same either way. The definition goes on the files that compile copies
+# (BANJO_HOT_SOURCES; sasrt-nx puts it on its whole target), so a change compiles only those again.
+if(REXGLUE_PLATFORM_SWITCH)
+    set(_sasrt_hot_guard_forms_default OFF)
+else()
+    set(_sasrt_hot_guard_forms_default ON)
+endif()
+option(SASRT_HOT_GUARD_FORMS "Localized copies: the guard's logged forms (banjo_cpu_verify, banjo_hot_guard_*); default ON on the PC, OFF on the Switch" ${_sasrt_hot_guard_forms_default})
+if(NOT SASRT_HOT_GUARD_FORMS)
+    set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS BANJO_HOT_GUARD_FORMS=0)
+endif()
+message(STATUS "renut: localized copies' guard forms ${SASRT_HOT_GUARD_FORMS} (SASRT_HOT_GUARD_FORMS)")
+# sasrt-nx (2026-11-11, port 81; machine copies in place): sasrt-nx's docs/handoff/inplace_copies.md.
+# With SASRT_HOT_IN_PLACE every localized copy's hook is a bare redirect (BANJO_HOT_IN_PLACE=1, cpu/banjo_hot_guest.h):
+# the generated function's symbol is the copy's Native, which loses its [[gnu::noinline]] (BANJO_HOT_NATIVE_SPEC,
+# written by tools/localize_native.py), so the compiler and LTO may inline a copy into its callers, and the generated
+# original loses its last reference (--gc-sections and LTO drop it). No state byte, no guard (it implies no guard
+# forms), no run-time key, no in-run A/B 70: a copy its list marks `off` keeps the original, every other one runs, and
+# the start-up log names each key set against that (banjo_hot_guest.cpp, InPlaceNotes). The hand-written natives keep
+# their keys. sasrt-nx's console race, each form with its own PGO + LTO: game thread -4.1 %, process CPU -2.0 %, NRO
+# -4.1 MB. The lists and the copies' code are the same in both forms, so a hooked guard build (tools/
+# build_switch_guard.bat, the PC's verify build) checks the in-place code.
+# Default (the user: every optimisation on): ON on the Switch wherever the guard forms are OFF (the everyday, release
+# and PGO folders), OFF otherwise (the PC verify build, app/out/switch-guard: a guard needs its hooks). An existing
+# folder takes the default at its next configure and keeps it (cmake -DSASRT_HOT_IN_PLACE=ON|OFF <folder>;
+# build_switch.bat's IN_PLACE). The two forms compile to different code: each has its own PGO profile
+# (BANJO_PGO_DIR, BANJO_PGO_DIR_IN_PLACE below). sasrt-nx's list option `inplace_only` (small copies compiled in place
+# only) is not taken: sasrt-nx looked at it and dropped it.
+if(REXGLUE_PLATFORM_SWITCH AND NOT SASRT_HOT_GUARD_FORMS)
+    set(_sasrt_hot_in_place_default ON)
+else()
+    set(_sasrt_hot_in_place_default OFF)
+endif()
+option(SASRT_HOT_IN_PLACE "Localized copies in place of the generated functions (no hooks, no guard, no per-copy keys); default ON on the Switch without guard forms" ${_sasrt_hot_in_place_default})
+if(SASRT_HOT_IN_PLACE)
+    set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS BANJO_HOT_IN_PLACE=1)
+    if(SASRT_HOT_GUARD_FORMS)
+        set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS BANJO_HOT_GUARD_FORMS=0)
+        message(WARNING "renut: SASRT_HOT_IN_PLACE ON has no hooks and so no guard: SASRT_HOT_GUARD_FORMS ON is not "
+                        "used (a guard or verify build: -DSASRT_HOT_IN_PLACE=OFF, tools/build_switch_guard.bat)")
+    endif()
+endif()
+message(STATUS "renut: localized copies in place ${SASRT_HOT_IN_PLACE} (SASRT_HOT_IN_PLACE)")
 
 # sa2-nx's CPU rounds of 2026-10-12 (docs/enhancements.md, "sa2-nx's CPU rounds"): one switch back per post-codegen
 # step (tools/post_codegen.py). OFF compiles the statements as they were before the step, on every platform, so a PC
@@ -445,6 +575,11 @@ message(STATUS "banjo: sa2-nx's CPU rounds: definitions '${_banjo_round_definiti
 #     compiler's 30 refused call sites that ran billions of times) and inline-unit-growth 12 (without it the higher
 #     limit fills the default 40 per cent with code the sessions never ran). Compile options that do not touch a
 #     recorded profile.
+#   - sasrt-nx (2026-11-11, port 81; machine copies in place): the copies' two forms
+#     (SASRT_HOT_IN_PLACE above) compile to different code, so each has a profile of its own: BANJO_PGO_DIR (pgo/)
+#     for the hooked form, BANJO_PGO_DIR_IN_PLACE (pgo-inplace/, sasrt-nx's name) for the in-place one. A folder
+#     writes (generate) and reads (use) the one of its form; a use build stops at the configure while that folder has
+#     no .gcda file.
 if(REXGLUE_PLATFORM_SWITCH)
     option(BANJO_SWITCH_LTO "Link-time optimisation of the game code, the app and Renut's renderer (Switch)" OFF)
     set(BANJO_SWITCH_LTO_JOBS "4" CACHE STRING "Parallel LTRANS jobs of the Switch LTO link")
@@ -456,7 +591,39 @@ if(REXGLUE_PLATFORM_SWITCH)
     set(BANJO_PGO "" CACHE STRING "Profile-guided optimisation of the Switch build: empty, generate or use")
     set_property(CACHE BANJO_PGO PROPERTY STRINGS "" generate use)
     set(BANJO_PGO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pgo" CACHE PATH "Folder of the PGO profile (.gcda files)")
+    # sasrt-nx (2026-11-11, port 81; machine copies in place): the in-place form's profile.
+    set(BANJO_PGO_DIR_IN_PLACE "${CMAKE_CURRENT_SOURCE_DIR}/../pgo-inplace" CACHE PATH
+        "Folder of the PGO profile (.gcda files) of the in-place copies' form (SASRT_HOT_IN_PLACE)")
+    if(SASRT_HOT_IN_PLACE)
+        set(_banjo_pgo_profile "${BANJO_PGO_DIR_IN_PLACE}")
+    else()
+        set(_banjo_pgo_profile "${BANJO_PGO_DIR}")
+    endif()
     set(_banjo_opt_targets renut_recomp renut banjo_renut_gpu plume)
+    # renut-ultimate (2026-11-07): the SDK runtime (kernel calls, threads, the audio driver) and FFmpeg (XMA decoding) too,
+    # their C and C++ only: about 8 % of busy CPU in the console profile of 3 Nov. They were out only because every build
+    # folder shared the SDK's libraries (REXGLUE_OUTPUT_IN_BUILD above).
+    option(BANJO_SWITCH_SDK_OPT "The SDK runtime and FFmpeg in the Switch LTO and PGO (renut-ultimate)" ON)
+    set(_banjo_sdk_opt_targets)
+    if(BANJO_SWITCH_SDK_OPT AND REXGLUE_OUTPUT_IN_BUILD)
+        set(_banjo_sdk_opt_targets rexruntime libavcodec libavutil)
+    endif()
+    # renut-ultimate (2026-11-12, port 89; sasrt-nx's batch B, B1, Blur's finding): the SDK's OBJECT libraries are compiled
+    # with their own options, so they had neither LTO nor PGO. sasrt-nx's console race (in place, handheld clocks):
+    # process CPU -0.7 %, render thread -1.9 %, its audio worker -4.9 %. Four of their files stay out of LTO
+    # (_banjo_sdk_no_lto, below): threading_switch.cpp and switch_perf.cpp define --wrap's __wrap_ functions, which the
+    # link must see as ordinary definitions; exception_handler_switch.cpp and fiber_switch.cpp have top-level asm that
+    # names C symbols (g_rex_exc_*, rex_fiber_trampoline), invisible to LTO, which would drop them.
+    option(BANJO_SWITCH_SDK_OBJECT_OPT "The SDK's OBJECT libraries in the Switch LTO and PGO too (port 89)" ON)
+    set(_banjo_sdk_no_lto)
+    if(BANJO_SWITCH_SDK_OPT AND REXGLUE_OUTPUT_IN_BUILD AND BANJO_SWITCH_SDK_OBJECT_OPT)
+        list(APPEND _banjo_sdk_opt_targets rexaudio rexcore rexfilesystem rexinput rexui)
+        set(_banjo_sdk_no_lto
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/threading_switch.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/ui/switch_perf.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/exception_handler_switch.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/fiber_switch.cpp")
+    endif()
     if(BANJO_SWITCH_LTO)
         set(_banjo_lto_compile -flto -fno-fat-lto-objects)
         set(_banjo_lto_link -flto=${BANJO_SWITCH_LTO_JOBS} -flto-partition=balanced -ffp-contract=off
@@ -471,10 +638,20 @@ if(REXGLUE_PLATFORM_SWITCH)
                 target_compile_definitions(${target} PRIVATE XXH_FORCE_MEMORY_ACCESS=0)
             endif()
         endforeach()
+        foreach(target ${_banjo_sdk_opt_targets})  # renut-ultimate (2026-11-07)
+            if(TARGET ${target})
+                target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:${_banjo_lto_compile}>")
+                target_compile_definitions(${target} PRIVATE XXH_FORCE_MEMORY_ACCESS=0)
+            endif()
+        endforeach()
         target_link_options(renut PRIVATE ${_banjo_lto_link})
+        if(_banjo_sdk_no_lto)  # port 89: after the targets' -flto, so it wins
+            set_property(SOURCE ${_banjo_sdk_no_lto} TARGET_DIRECTORY rexcore rexui APPEND PROPERTY COMPILE_OPTIONS
+                         -fno-lto)
+        endif()
         message(STATUS "banjo: Switch LTO (${BANJO_SWITCH_LTO_JOBS} jobs)")
     endif()
-    get_filename_component(_banjo_pgo_dir "${BANJO_PGO_DIR}" ABSOLUTE)
+    get_filename_component(_banjo_pgo_dir "${_banjo_pgo_profile}" ABSOLUTE)
     file(TO_NATIVE_PATH "${_banjo_pgo_dir}" _banjo_pgo_dir)
     file(TO_NATIVE_PATH "${CMAKE_BINARY_DIR}" _banjo_pgo_prefix)
     if(BANJO_PGO STREQUAL "generate")
@@ -482,8 +659,17 @@ if(REXGLUE_PLATFORM_SWITCH)
                        -fno-profile-values -fprofile-update=single -fprofile-info-section=gcov_info)
         target_compile_definitions(renut PRIVATE BANJO_PGO_GENERATE=1)
     elseif(BANJO_PGO STREQUAL "use")
-        if(NOT EXISTS "${BANJO_PGO_DIR}")
-            message(FATAL_ERROR "BANJO_PGO=use: no profile in ${BANJO_PGO_DIR}")
+        # Port 81: a folder without .gcda files is no profile either (pgo-inplace/ before its first session).
+        file(GLOB _banjo_pgo_gcda "${_banjo_pgo_profile}/*.gcda")
+        if(NOT _banjo_pgo_gcda)
+            if(SASRT_HOT_IN_PLACE)
+                message(FATAL_ERROR "BANJO_PGO=use: no profile in ${_banjo_pgo_profile}, the in-place copies' form's "
+                        "(SASRT_HOT_IN_PLACE ON). Make one with an instrumented build of this form (docs/building.md, "
+                        "section 4), or configure with -DSASRT_HOT_IN_PLACE=OFF (IN_PLACE=OFF) for the hooked form "
+                        "and its profile in ${BANJO_PGO_DIR}")
+            else()
+                message(FATAL_ERROR "BANJO_PGO=use: no profile in ${_banjo_pgo_profile}")
+            endif()
         endif()
         # -fprofile-correction: the counts were taken without atomic updates (-fprofile-update=single) while several
         # threads ran the same code, so a few increments were lost and some blocks' counts do not add up; GCC
@@ -511,8 +697,13 @@ if(REXGLUE_PLATFORM_SWITCH)
                 target_compile_options(${target} PRIVATE ${_banjo_pgo})
             endif()
         endforeach()
+        foreach(target ${_banjo_sdk_opt_targets})  # renut-ultimate (2026-11-07)
+            if(TARGET ${target})
+                target_compile_options(${target} PRIVATE "$<$<COMPILE_LANGUAGE:C,CXX>:${_banjo_pgo}>")
+            endif()
+        endforeach()
         target_link_options(renut PRIVATE ${_banjo_pgo})
-        message(STATUS "banjo: PGO ${BANJO_PGO} (${BANJO_PGO_DIR})")
+        message(STATUS "banjo: PGO ${BANJO_PGO} (${_banjo_pgo_profile})")
     endif()
 endif()
 

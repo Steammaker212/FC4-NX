@@ -237,6 +237,25 @@ bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned 
  */
 void RexSwitchDescribeThreadFailure(size_t stack_size, char* out, size_t out_len);
 
+/* sasrt-nx (2026-11-09; port 58, for a title's memory governor): the guest thread stacks kept for the next threads
+ * (the pool, switch_thread_stack_pool) back to the heap now; the bytes given. A thread made later takes a new block. */
+size_t RexSwitchReleaseSpareStacks(void);
+/* sasrt-nx (2026-11-09 night; port 58): the pooled-size (guest) stacks in use, and the kept ones with their bytes. */
+void RexSwitchStackFigures(size_t* live, size_t* kept, size_t* kept_bytes);
+/* sasrt-nx (2026-11-09 night; port 58): pooled-size stacks taken so far (new and reused): a count that stops moving
+ * when no guest thread is being made (a governor can give the kept stacks back after a minute of that). */
+uint64_t RexSwitchStacksTaken(void);
+/* sasrt-nx (2026-11-10; port 65, thread_event_address_wait): an event's blocked threads sleep on a 32-bit word.
+ * WaitIfEqual: svcWaitForAddress (wait while *word == value, at most ns; false when it timed out);
+ * WakeAddress: svcSignalToAddress (wake up to count threads waiting on word). */
+bool RexSwitchWaitIfEqual(volatile uint32_t* word, uint32_t value, int64_t ns);
+void RexSwitchWakeAddress(volatile uint32_t* word, int32_t count);
+/* blur-nx (2026-11-12, CPU batch 3): switch_thread_priorities. Gives the thread 'handle' the priority of the first
+ * table entry whose prefix starts 'name'; returns that priority, or -1 (no entry, or the call failed). */
+int RexSwitchApplyNamedPriority(unsigned handle, const char* name);
+/* How many threads switch_thread_priorities has set (for the log). */
+unsigned RexSwitchNamedPrioritiesApplied(void);
+
 #ifdef __cplusplus
 }
 #endif
