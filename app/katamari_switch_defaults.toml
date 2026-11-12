@@ -157,11 +157,10 @@ banjo_gpu_depth_words_view = true
 # fc4-nx (2026-11-12): hw21 had it off as a test; the sky blocks stayed (they are the late depth grid,
 # banjo_renut_readback_depth_dilate) and colour to depth took 10 ms instead of 6: on again.
 banjo_deko3d_depth_compression = true
-# fc4-nx (2026-11-12, hw18 clips): Zcull off. With it the console drew whole tiles wrong: black blocks and staircases in
-# the sky, boxed leaves, a blocky wound decal, blocky shadows, smoke over what is in front of it (FC4 tests GEQUAL on a
-# reversed-Z half-resolution depth filled by shaders, and binds depth images through several targets). The PC (no
-# Zcull) has none of it. Early Z (banjo_deko3d_early_z) still rejects per pixel.
-banjo_deko3d_zcull = false
+# fc4-nx (2026-11-12, ultimate base; the user: keep the base's defaults, tuned for accuracy and performance): on. hw18
+# had it off: the console drew whole tiles wrong (black blocks and staircases in the sky, boxed leaves, blocky shadows);
+# with the base's fixes on it again, the first switch to try if those come back.
+banjo_deko3d_zcull = true
 banjo_deko3d_alpha_spec = true
 banjo_deko3d_tess_spec = true
 banjo_deko3d_vs_outputs = true
@@ -171,11 +170,11 @@ banjo_deko3d_uam_uniform_branches = true
 banjo_deko3d_early_hoist = true
 banjo_renut_resolve_skip = true
 banjo_renut_depth_words_lazy = true
-banjo_deko3d_barrier_merge = false  # hw17: merged barriers made most of the noise frames (hw16 A/B)
+banjo_deko3d_barrier_merge = true  # ultimate base: on (hw17 had it off for the noise frames of hw16's A/B)
 banjo_deko3d_barrier_lean = true
-# fc4-nx (2026-11-10, hw10 dinner garbage): off. FC4 restores depth and stencil from colour words over the same EDRAM
-# (banjo_renut_color_to_depth), which rewrites the image a handed-over resolve samples; one depth copy a frame more.
-banjo_deko3d_depth_handover = false
+# fc4-nx (2026-11-12, ultimate base): on, the base's default. hw10 had it off (the dinner's garbage); BindTargets now
+# draws a handed-over resolve before the colour-to-depth transfer rewrites its image (ColorToDepthDueLocked).
+banjo_deko3d_depth_handover = true
 banjo_deko3d_depth24 = true
 banjo_deko3d_push_constants = true
 banjo_deko3d_ring_cleaner = true
@@ -192,8 +191,8 @@ banjo_deko3d_light_branch = false
 banjo_deko3d_skin_once = true
 banjo_deko3d_eager_kicks = true
 # fc4-nx (2026-11-12): Far Cry 4's final composite (the 7e3 decode, bloom, particles, tone curve, LUT): the 3D image
-# ends there, so banjo_renut_render_height_* scale it to the display before the HUD. SMAA off (GPU time).
-banjo_renut_smaa = false
+# ends there, so banjo_renut_render_height_* scale it to the display before the HUD. SMAA on (the base's default).
+banjo_renut_smaa = true
 banjo_renut_smaa_after_ps = "97F6587D89AD217A,4028C59B1F01C10D,C93EFBA9789F3658"  # hw23: all three of FC4's composites
 banjo_renut_fur_shells_percent = 75
 banjo_renut_portrait_fur_shells_percent = 50
@@ -233,7 +232,7 @@ banjo_renut_diag_resolve_trace = false  # hw23: off (the white picture found in 
 banjo_renut_diag_resolve_trace_every_s = 60  # hw22: 60
 banjo_renut_diag_readback_stats = false
 # hw25: on (1 frame in 8 timed by pixel shader) to find what costs the 960x540 scene pass its ~33 ms a frame.
-banjo_renut_diag_gpu_shaders = true
+banjo_renut_diag_gpu_shaders = false  # ultimate base: off (the base's default; hw25 had it on)
 target_refreshRate = -1
 banjo_renut_dynamic_resolution = false
 banjo_renut_dynamic_handheld_low = 540
@@ -246,8 +245,9 @@ banjo_renut_dynamic_up_s = 1.0
 banjo_system_core = 1
 # fc4-nx: FC4's main thread is idle in gameplay; its job threads spread over the three cores (xbox_core_spread)
 sa2_renut_core_layout = false
-# fc4-nx: each guest thread's host stack (16 MB x ~30 threads was ~420 MB of the heap; the freeze after the intro movie)
-guest_thread_host_stack_kb = 4096
+# fc4-nx: each guest thread's host stack (16 MB x ~30 threads was ~420 MB of the heap; the freeze after the intro movie).
+# The base's switch_guest_stack_mb (8 by default) replaces FC4's guest_thread_host_stack_kb.
+switch_guest_stack_mb = 4
 banjo_system_core_compiles = false
 banjo_system_core_uam = true
 banjo_system_core_xma = false

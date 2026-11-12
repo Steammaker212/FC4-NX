@@ -115,6 +115,13 @@ struct HostTexture {
   bool sample_known = false;
   uint32_t sample_pages[2] = {};
   uint32_t sample_sizes[2] = {};
+  // dishonored-nx (2026-10-31, dishonored_renut_zero_level_recheck; port 104): a tiled texture with a level whose guest
+  // data was all zeros at the upload. Its whole guest extent is hashed (zero_hash) every 8 frames (zero_check_frame)
+  // until it changes, then uploaded again: SampleHash reads the ends and eight 64-byte probes, and a game's streaming
+  // writes the small levels (the packed tail) between them after the texture was first bound.
+  bool zero_levels = false;
+  uint64_t zero_hash = 0;
+  uint64_t zero_check_frame = 0;
 
   // Depth resolve destinations: the guest words the resolve wrote (see
   // shaders/host/depth_resolve.hlsli) and the framebuffer over both targets.
@@ -138,6 +145,11 @@ struct HostTexture {
   uint64_t last_source_writes = 0;
   int32_t last_src[4] = {};
   int32_t last_dest_x = 0, last_dest_y = 0;
+  // vivapinata-nx (2026-11-12, vivapinata_depth_resolve_skip_unread; render/draw.cpp DepthResolveReadLocked): read,
+  // something has sampled this depth resolve destination (its float or its words), or a destination at its address
+  // before; skipped, its last resolve was left out (the last_* fields above say from where and what).
+  bool depth_read = false;
+  bool depth_skipped = false;
   // A texture over a depth resolve's memory: the resolve its words were
   // copied from last.
   uint64_t copied_resolve = 0;
@@ -158,6 +170,8 @@ struct HostTexture {
   uint64_t handed_writes = 0;
   std::shared_ptr<DepthImage> held;
   bool held_current = false;
+  // kameo-nx (2026-11-03, banjo_deko3d_color_handover): the resolve left in that image is a colour resolve.
+  bool handed_color = false;
 };
 
 struct TextureBinding {
@@ -284,8 +298,12 @@ void PrefetchTextureGuestExtent(const TextureFetch &fetch);
 // GPU-written. 'header_format', when given, is the header's fetch constant as
 // it was when the resolve was recorded (the header may be a temporary the
 // game has since overwritten).
+// blur-nx (2026-11-10, port 76; its key 212: blur_renut_resolve_keep_dest): 'cover_pixels', when not 0, is how many
+// pixels a single-sampled resolve writes: one that covers less than an existing destination of another format keeps it
+// (the caller then writes its part with a converting draw: dest->host_format != format).
 HostTexture *GetResolveTextureLocked(u32 texture_va, plume::RenderFormat format, RenderScale scale,
-                                     const d3d::TextureFetchConstant *header_format = nullptr);
+                                     const d3d::TextureFetchConstant *header_format = nullptr,
+                                     uint32_t cover_pixels = 0);
 
 // The same for a depth resolve: a kDepthResolveFormat target plus the guest
 // words (kDepthResolveWordsFormat), which a texture of a 32-bit 8_8_8_8
@@ -303,6 +321,8 @@ void RequestTextureRelief();
 // fc4-nx: the last resolve destination into this base page (virtual pages of the physical heaps mapped back).
 HostTexture *FindResolveTargetLocked(u32 base_page);
 bool IsLiveTextureLocked(const HostTexture *texture);  // fc4-nx (2026-11-10, diagnostic)
+// vivapinata-nx (2026-11-11): 't''s texels as stored (no swizzle, no red-blue swap), or kInvalidDescriptor.
+uint32_t RawViewSlotLocked(HostTexture &t);
 
 void ReleaseHostTextureLocked(u32 texture_va);
 
@@ -334,6 +354,10 @@ void FlushResolveMipsLocked(HostTexture &t);
 HostTexture *ResolveStagingLocked(const HostTexture *dest);
 // fc4-nx (2026-11-10): the 2x2-box pipeline (texture_mip_ps) for targets of 'format'; null without the shader.
 plume::RenderPipeline *TextureMipPipelineLocked(plume::RenderFormat format);
+// blur-nx (2026-11-10, port 76; its key 219: blur_renut_resolve_exp_bias): a single-sampled target of this format and
+// host size (a scratch target) to resolve a whole multisampled target into, and its bindless slot, to draw from it.
+HostTexture *ResolveSourceStagingLocked(plume::RenderFormat format, uint32_t width, uint32_t height);
+uint32_t ResolveSourceStagingSlotLocked(plume::RenderFormat format, uint32_t width, uint32_t height);
 
 // Bindless sampler slot matching the device fetch constant's sampler state.
 // 'lod_scale' (TextureBinding::lod_scale): a texture with host levels, which

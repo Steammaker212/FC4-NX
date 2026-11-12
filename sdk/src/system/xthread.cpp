@@ -50,12 +50,23 @@ REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
 
-REXCVAR_DEFINE_INT32(guest_thread_host_stack_kb, 16384, "Kernel",
-                     "Host stack of each guest thread, in KB (the recompiled code's frames; the guest's own stack is in "
-                     "guest memory). fc4-nx: Far Cry 4 runs ~30 guest threads, 16 MB each was ~420 MB of the Switch's "
-                     "heap; its Switch defaults take 4096")
-    .range(1024, 65536)
+// sasrt-nx (2026-11-09; port 58): a guest thread's host stack, 16 MB (Xenia's) unless the key says less: on the Switch
+// it is heap (SASRT's 31 guest threads at once held ~500 MB). The profiler's thread lines give each thread's deepest
+// sampled stack (switch_profile_stacks) to choose from: measure a game before lowering it. threading_posix.cpp pools
+// stacks of this size and more.
+// renut-ultimate (2026-11-12, port 112, the user's choice: "8mb is meant to be a good trade off for the base"): 8 MB by
+// default, half the heap a guest thread held (SASRT's 31 threads at once: ~250 MB instead of ~500). A game that needs
+// more (a deep recursion: its deepest sampled stack near 8 MB) sets 16, Xenia's, in its toml.
+REXCVAR_DEFINE_INT32(switch_guest_stack_mb, 8, "Threading",
+                     "The host stack of each guest thread, in MB (8 by default, the base's trade-off; 16 as Xenia for a "
+                     "game that needs more; heap on the Switch). Lower only after the profiler's deepest sampled stack "
+                     "says so, with a wide margin")
+    .range(2, 64)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static size_t GuestHostStackBytes() {
+  static const size_t bytes = size_t(REXCVAR_GET(switch_guest_stack_mb)) << 20;
+  return bytes;
+}
 
 REXCVAR_DEFINE_BOOL(xbox_core_spread, true, "Kernel",
                     "Switch: each guest thread prefers the core matching the Xbox core the game put it on (hardware "
@@ -68,10 +79,20 @@ namespace {
 // process's, as before), and the preferred one among them, for the threads created from then on.
 std::atomic<uint32_t> g_guest_core_mask{0};
 std::atomic<int32_t> g_guest_core_preferred{-1};
+// bejeweled3-nx (2026-10-22, RexSetGuestThreadCoresAtStart): the core the guest main thread pins itself to when it
+// starts (-1: none).
+std::atomic<int32_t> g_guest_main_core{-1};
+// dishonored-nx (sa2-nx's, 2026-10-20; port 103): each guest thread applies RexSetGuestThreadCoreLayout's layout itself:
+// the layout's generation (0: none set), and per thread the generation it applied and what it is (0 not a guest thread,
+// 1 the main thread, 2 another guest thread).
+std::atomic<uint32_t> g_guest_layout_gen{0};
+thread_local uint32_t t_layout_applied = 0;
+thread_local uint8_t t_guest_kind = 0;
 
 // fc4-nx (2026-11-10): a guest thread prefers the Switch core matching its Xbox core (hardware threads 0-1 -> core 0,
 // 2-3 -> 1, 4-5 -> 2) and may run on all three. FC4's job threads (Core_0/1/2) are placed by the game itself; before,
-// every one preferred the same core while the main thread (idle in gameplay) had core 0 to itself.
+// every one preferred the same core while the main thread (idle in gameplay) had core 0 to itself. Not while a core
+// layout (RexSetGuestThreadCoreLayout) is set.
 void PreferXboxCore(void* native_handle, uint8_t cpu_index, bool current) {
   if (!REXCVAR_GET(xbox_core_spread) || g_guest_core_mask.load(std::memory_order_acquire)) return;
   const int core = std::min<int>(cpu_index / 2, 2);
@@ -510,7 +531,7 @@ X_STATUS XThread::Create() {
   RetainHandle();
 
   rex::thread::Thread::CreationParameters params;
-  params.stack_size = size_t(REXCVAR_GET(guest_thread_host_stack_kb)) << 10;  // a big host stack (was 16 MiB)
+  params.stack_size = GuestHostStackBytes();  // Allocate a big host stack (port 58: switch_guest_stack_mb).
   params.create_suspended = true;
   thread_ = rex::thread::Thread::Create(params, [this]() {
     rex::initialize_seh_thread();
@@ -528,12 +549,20 @@ X_STATUS XThread::Create() {
     RexSwitchRegisterCurrentThread();
     // banjo-nx (2026-10-20, from sa2-nx): a guest thread made after the layout was set takes the other guest threads' cores.
     if (guest_thread_ && !main_thread_) {
+      t_layout_applied = g_guest_layout_gen.load(std::memory_order_acquire);  // dishonored-nx (port 103): applied here
       const uint32_t mask = g_guest_core_mask.load(std::memory_order_acquire);
       if (mask)
         RexSwitchSetCurrentThreadMask(g_guest_core_preferred.load(std::memory_order_relaxed), mask);
       else
-        PreferXboxCore(nullptr, active_cpu(), true);  // (SetActiveCpu may run before or after this; both apply it)
+        PreferXboxCore(nullptr, active_cpu(), true);  // fc4-nx: SetActiveCpu may run before or after this; both apply it
     }
+    // bejeweled3-nx (2026-10-22): the guest main thread takes its own core, set by itself as it starts (no thread is
+    // moved while it runs: RexSetGuestThreadCoreLayout's way of moving them hung Peggle and Banjo on the console).
+    if (guest_thread_ && main_thread_) {
+      const int32_t core = g_guest_main_core.load(std::memory_order_acquire);
+      if (core >= 0) RexSwitchSetCurrentThreadMask(core, uint64_t(1) << core);
+    }
+    t_guest_kind = guest_thread_ ? (main_thread_ ? 1 : 2) : 0;  // dishonored-nx (port 103): ApplyGuestCoreLayoutAtWait
 #endif
     runtime::ThreadState::Bind(thread_state_.get());
 
@@ -1115,7 +1144,27 @@ uint32_t XThread::SelfSuspend() {
 }
 #endif
 
+// dishonored-nx (sa2-nx's, 2026-10-20; port 103): RexSetGuestThreadCoreLayout's layout applied by the calling guest
+// thread itself, once per new layout (one atomic load and compare otherwise): from XObject::Wait / SignalAndWait /
+// WaitMultiple and XThread::Delay, so no thread's cores are set while it runs elsewhere.
+void ApplyGuestCoreLayoutAtWait() {
+#if REX_PLATFORM_SWITCH
+  const uint32_t gen = g_guest_layout_gen.load(std::memory_order_acquire);
+  if (gen == 0 || gen == t_layout_applied) [[likely]]
+    return;
+  t_layout_applied = gen;
+  if (t_guest_kind == 1) {
+    const int32_t core = g_guest_main_core.load(std::memory_order_relaxed);
+    if (core >= 0) RexSwitchSetCurrentThreadMask(core, uint64_t(1) << core);
+  } else if (t_guest_kind == 2) {
+    const uint32_t mask = g_guest_core_mask.load(std::memory_order_relaxed);
+    if (mask) RexSwitchSetCurrentThreadMask(g_guest_core_preferred.load(std::memory_order_relaxed), mask);
+  }
+#endif
+}
+
 X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t interval) {
+  ApplyGuestCoreLayoutAtWait();  // dishonored-nx (sa2-nx's; port 103)
   int64_t timeout_ticks = interval;
   uint32_t timeout_ms;
   if (timeout_ticks > 0) {
@@ -1509,7 +1558,7 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state, stream::ByteStre
 
     rex::thread::Thread::CreationParameters params;
     params.create_suspended = true;  // Not done restoring yet.
-    params.stack_size = size_t(REXCVAR_GET(guest_thread_host_stack_kb)) << 10;  // (was 16 MiB)
+    params.stack_size = GuestHostStackBytes();  // port 58: switch_guest_stack_mb
     thread->thread_ = rex::thread::Thread::Create(params, [thread, state]() {
       // Set thread ID override. This is used by logging.
       rex::thread::set_current_thread_id(thread->handle());
@@ -1575,28 +1624,48 @@ void XHostThread::Execute() {
 
 }  // namespace rex::system
 
+// bejeweled3-nx (2026-10-22; port 55, from feedingfrenzy2-nx's SDK): the same layout as RexSetGuestThreadCoreLayout
+// below, for the guest threads started from now on, each thread setting its own cores as it starts (XThread's thread
+// body above). Called before the module is launched, it moves no running thread: RexSetGuestThreadCoreLayout re-masked
+// the running guest threads under the object table's lock and hung Peggle's first frames on the console (and Banjo's
+// first Swap in Ryujinx: banjo_renut_core_layout is off for it). A no-op elsewhere.
+extern "C" void RexSetGuestThreadCoresAtStart(int main_core, uint32_t others_mask, int others_preferred) {
+#if REX_PLATFORM_SWITCH
+  g_guest_core_preferred.store(others_preferred, std::memory_order_relaxed);
+  g_guest_core_mask.store(others_mask, std::memory_order_release);
+  g_guest_main_core.store(main_core, std::memory_order_release);
+#else
+  (void)main_core;
+  (void)others_mask;
+  (void)others_preferred;
+#endif
+}
+
 // banjo-nx (2026-10-20, from sa2-nx): the Switch's core layout for a game whose main thread does the game's work and its drawing (N&B and SA2
 // with Renut's renderer: banjo_renut_core_layout). The guest main thread is pinned to 'main_core', every other guest
 // thread, now and to come, gets 'others_mask' (preferring 'others_preferred'), so none of them shares the main
 // thread's core: at the game threads' priority (0x3B) Horizon time-slices threads of a core in 10 ms slices. The host
-// threads keep their own placement (the render thread on core 1). Returns the threads moved. A no-op elsewhere.
+// threads keep their own placement (the render thread on core 1). Returns the guest threads that will move. A no-op
+// elsewhere.
+//
+// dishonored-nx (sa2-nx's, 2026-10-20, after banjo-nx's Ryujinx runs: 4 of 10 froze at the first Swap with the layout
+// on, none with it off; port 103): no thread's cores are set by another thread any more (svcSetThreadCoreMask on a
+// thread running elsewhere waits for it to leave its core, and the game's loader threads were busy). The layout is
+// recorded with a new generation; the calling thread (the main thread, at its Swap) applies its own at once, every
+// other guest thread its own at its next wait (ApplyGuestCoreLayoutAtWait), threads made later at their start.
 extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_mask, int others_preferred) {
 #if REX_PLATFORM_SWITCH
   using rex::system::XThread;
   g_guest_core_preferred.store(others_preferred, std::memory_order_relaxed);
-  g_guest_core_mask.store(others_mask, std::memory_order_release);
+  g_guest_core_mask.store(others_mask, std::memory_order_relaxed);
+  g_guest_main_core.store(main_core, std::memory_order_relaxed);
+  g_guest_layout_gen.fetch_add(1, std::memory_order_acq_rel);
+  rex::system::ApplyGuestCoreLayoutAtWait();  // the caller's own, now
   auto* kernel = rex::system::kernel_state();
   if (!kernel) return 0;
   uint32_t moved = 0;
-  for (auto& thread : kernel->object_table()->GetObjectsByType<XThread>()) {
-    if (!thread || !thread->is_guest_thread() || !thread->thread()) continue;
-    if (thread->main_thread()) {
-      thread->thread()->set_affinity_mask(uint64_t(1) << main_core);
-    } else if (!RexSwitchSetThreadMaskOf(thread->thread()->native_handle(), others_preferred, others_mask)) {
-      thread->thread()->set_affinity_mask(others_mask);  // (the lowest core preferred)
-    }
-    ++moved;
-  }
+  for (auto& thread : kernel->object_table()->GetObjectsByType<XThread>())
+    if (thread && thread->is_guest_thread() && thread->thread()) ++moved;
   return moved;
 #else
   (void)main_core;

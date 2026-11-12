@@ -52,3 +52,6 @@ tools/switch/icon/fc4_icon.jpg
 
 # Visual Studio resource editor cache
 *.aps
+# 2026-11-11 (port 81): the in-place copies' form has a profile of its own (CMake BANJO_PGO_DIR_IN_PLACE), kept the same way
+pgo-inplace/*
+!pgo-inplace/*.gcda

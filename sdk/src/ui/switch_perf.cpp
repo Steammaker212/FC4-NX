@@ -55,6 +55,7 @@
 
 // banjo-nx (2026-10-27): the system core (core/threading_switch.cpp; its header clashes with switch.h).
 extern "C" int RexSwitchSystemCore(void);
+extern "C" int RexSwitchApplyNamedPriority(unsigned handle, const char* name);  // blur-nx: switch_thread_priorities
 extern "C" int RexSwitchSystemCoreMode(void);
 extern "C" unsigned RexSwitchAppCoreMask(void);
 extern "C" bool RexSwitchCoreIdleSample(int core, unsigned long long* idle_ticks, unsigned long long* at_ticks);
@@ -131,8 +132,12 @@ struct Slot {
   u64 last_ticks = 0;
   bool busy = true;
   double cpu = 0.0;
+  // sasrt-nx (2026-11-09; port 58, the guest threads' 16 MB host stacks: ~500 MB of heap in SASRT): the deepest the
+  // sampled sp has been below the top of its stack mapping (svcQueryMemory of sp), since the slot's thread registered.
+  std::atomic<u64> stack_deepest{0};
 };
 Slot g_slots[kMaxThreads];
+std::atomic<u64> g_stack_deepest_all{0};  // port 58: the deepest of any thread so far
 // Exclusive core for the hottest guest thread (the game's main thread): -1 = off. See ApplyExclusiveCore.
 std::atomic<int> g_exclusive_core{-1};
 std::atomic<bool> g_light_core{false};
@@ -291,6 +296,7 @@ void Register(Handle h) {
     u32 expected = 0;
     if (s.handle.compare_exchange_strong(expected, h)) {
       s.name[0] = 0;
+      s.stack_deepest.store(0, std::memory_order_relaxed);  // port 58
       return;
     }
   }
@@ -764,9 +770,11 @@ void ReportUnguarded(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounte
     svcGetThreadCoreMask(&preferred, &mask, s.handle.load());
     std::fprintf(f,
                  "\n-- thread %" PRIu64 " \"%s\": CPU %.1f%% | priority 0x%X, preferred core %d, "
-                 "mask 0x%llX\n",
+                 "mask 0x%llX | stack %llu KB deepest sampled (all threads %llu KB)\n",
                  tid, s.name[0] ? s.name : "?", s.cpu, static_cast<unsigned>(priority),
-                 static_cast<int>(preferred), static_cast<unsigned long long>(mask));
+                 static_cast<int>(preferred), static_cast<unsigned long long>(mask),
+                 static_cast<unsigned long long>(s.stack_deepest.load(std::memory_order_relaxed) >> 10),
+                 static_cast<unsigned long long>(g_stack_deepest_all.load(std::memory_order_relaxed) >> 10));
 
     auto lo = std::lower_bound(samples.begin(), samples.end(), i,
                                [](const Sample& a, size_t v) { return a.slot < v; });
@@ -1078,6 +1086,19 @@ void ProfilerMain(void*) {
       }
       ThreadContext ctx;
       const Result rc = svcGetThreadContext3(&ctx, h);
+      if (R_SUCCEEDED(rc)) {  // sasrt-nx (2026-11-09; port 58): the stack's depth at this sample (top: the mapping's end)
+        MemoryInfo dmi;
+        u32 dpi = 0;
+        if (R_SUCCEEDED(svcQueryMemory(&dmi, &dpi, ctx.sp)) && (dmi.perm & Perm_R)) {
+          const u64 top = dmi.addr + dmi.size;
+          const u64 depth = top > ctx.sp ? top - ctx.sp : 0;
+          if (depth > s.stack_deepest.load(std::memory_order_relaxed)) {
+            s.stack_deepest.store(depth, std::memory_order_relaxed);
+            if (depth > g_stack_deepest_all.load(std::memory_order_relaxed))
+              g_stack_deepest_all.store(depth, std::memory_order_relaxed);
+          }
+        }
+      }
       if (R_SUCCEEDED(rc) && g_sample_count < kMaxSamples) {
         Sample& out = g_samples[g_sample_count++];
         out = {};
@@ -1112,7 +1133,24 @@ void ProfilerMain(void*) {
     // Once per second, FPS and resolution for the overlay (the profile report runs every 10 s).
     overlay.Step(now, tick_freq, true);
     if (now - report_start >= kReportSeconds * tick_freq) {
+      // sasrt-nx (2026-11-11, port 71): the report sorts and groups up to 32k stack samples and writes ~800 lines to
+      // the SD, and it ran here at 0x2A, above every game thread, on a core the game's threads use. Only the 1 ms
+      // samples need 0x2A (to be on time): the report is written at the game's lowest priority (0x3B), from the system
+      // core when the process has one (RexSwitchSystemCore, four-core mode), then the sampler goes back to its priority
+      // and core. Very likely this removed a ~100 ms render stall in every 10 s window: sasrt-nx's fixed-resolution
+      // races at the handheld clocks, stack sampling off, had a ~105 ms worst frame in 5 of 7 windows before the move and
+      // 17-28 ms in every window after (different builds and drivers, not a same-build A/B). Its earlier long frames
+      // every 10 s with screenshots were the test bot's own (sys-botbase's pixelPeek stalls the game ~250 ms a capture).
+      s32 report_core = -2;
+      u64 report_mask = 0;
+      const int system_core = RexSwitchSystemCore();
+      const bool moved = system_core >= 0 &&
+                         R_SUCCEEDED(svcGetThreadCoreMask(&report_core, &report_mask, CUR_THREAD_HANDLE)) &&
+                         R_SUCCEEDED(svcSetThreadCoreMask(CUR_THREAD_HANDLE, system_core, 1ull << system_core));
+      svcSetThreadPriority(CUR_THREAD_HANDLE, 0x3B);
       Report(now - report_start, tick_freq, counters_last, kModes[mode_index].name);
+      if (moved) svcSetThreadCoreMask(CUR_THREAD_HANDLE, report_core, report_mask);
+      svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2A);
       if (g_ab_active.load(std::memory_order_relaxed)) {
         mode_index = (mode_index + 1) % kModeCount;
         g_skip_mask.store(kModes[mode_index].mask, std::memory_order_relaxed);
@@ -1345,6 +1383,8 @@ void RexSwitchPerfSetThreadName(u32 handle, const char* name) {
   if (!handle || !name) {
     return;
   }
+  // blur-nx (2026-11-12, CPU batch 3): a named thread's priority from switch_thread_priorities (threading_switch.cpp).
+  RexSwitchApplyNamedPriority(handle, name);
   if (RexSwitchAppThreadNamed) {
     RexSwitchAppThreadNamed(handle, name);
   }

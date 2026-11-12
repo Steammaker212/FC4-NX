@@ -57,6 +57,22 @@ namespace plume {
 
     static constexpr uint32_t alignUp(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
+    // sasrt-nx (2026-11-09; port 58): the device for Deko3DReleaseEmptyImageChunks (one device), and
+    // Deko3DSetDedicatedTargets.
+    static Deko3DDevice *g_imageDevice = nullptr;
+    static std::atomic<bool> g_dedicatedTargets{true};
+    uint64_t Deko3DHeapFreeBytes() {  // plume_deko3d.h
+        uint64_t heapFree = 0, processFree = 0;
+        memoryFigures(heapFree, processFree);
+        return heapFree;
+    }
+    uint64_t Deko3DHeapRoomBytes() {  // plume_deko3d.h
+        char *brk = static_cast<char *>(sbrk(0));
+        return fake_heap_end > brk ? uint64_t(fake_heap_end - brk) : 0;
+    }
+    static std::atomic<bool> g_memoryEmergency{false};  // Deko3DTakeMemoryEmergency
+    bool Deko3DTakeMemoryEmergency() { return g_memoryEmergency.exchange(false, std::memory_order_relaxed); }
+
     // banjo-nx (2026-10-28, the console's OOM): see makeBlock. Cold paths only (a block that did not fit, a new chunk).
     static thread_local bool t_inImageAlloc = false;
     static void (*g_memoryPressure)() = nullptr;
@@ -75,18 +91,19 @@ namespace plume {
     // old path (newlib). No logging under g_regionMutex (battd: a log line that allocates deadlocked its arena lock).
     static bool g_regionOn = true;
     void Deko3DSetGpuRegion(bool on) { g_regionOn = on; }
-    // fc4-nx (2026-11-11, hw11 out of memory again): a cap on the region (Deko3DSetGpuRegionMax). The boot's texture
-    // burst grew it to 1,642 MB in one loading frame; regionReleaseLocked could not shrink it (a live block at its
-    // bottom), so 750 MB stayed free inside it while the guest heap's commits failed. Past the cap a block takes the
-    // heap path, and an image chunk made there goes back to newlib as ordinary free memory once emptied.
-    static uint64_t g_regionMax = 0;
-    void Deko3DSetGpuRegionMax(uint64_t bytes) { g_regionMax = bytes; }
     static constexpr uint64_t kRegionMinBlock = 64ull << 10, kRegionGrain = 64ull << 10, kRegionStep = 2ull << 20;
-    static constexpr uint64_t kRegionNewlibSlack = 32ull << 20, kRegionGiveBackAt = 128ull << 20, kRegionKeep = 64ull << 20;
+    // sasrt-nx (2026-11-09; port 58): back from 32 MB free at the bottom, 16 kept (128 and 64 before: SASRT's docked race
+    // never gave any back, and its CPU side ran out beside 500-700 MB free in the region)
+    static constexpr uint64_t kRegionNewlibSlack = 32ull << 20, kRegionGiveBackAt = 32ull << 20, kRegionKeep = 16ull << 20;
     static std::mutex g_regionMutex;
     static GpuRegionRanges g_region;
     static std::unordered_map<DkMemBlock, std::pair<uintptr_t, uint64_t>> g_regionBlocks;
     static uint64_t g_regionRefused = 0;
+    // fc4-nx (2026-11-11, hw11 out of memory): a cap on the region (Deko3DSetGpuRegionMax). The boot's texture burst
+    // grew it to 1,642 MB in one loading frame while the guest heap's commits failed; past the cap a block takes the
+    // heap path.
+    static uint64_t g_regionMax = 0;
+    void Deko3DSetGpuRegionMax(uint64_t bytes) { g_regionMax = bytes; }
 
     // newlib's end moved to 'end' under malloc's lock; lowering keeps kRegionNewlibSlack above its break.
     static bool regionMoveHeapEnd(uintptr_t end, bool lowering) {
@@ -99,28 +116,19 @@ namespace plume {
         return ok;
     }
 
-    // fc4-nx (2026-11-10, hw10 crash): a block's range back to the region. While newlib's room is short
-    // (heapRoomShort), all of the free space at the region's bottom goes back, not only past kRegionGiveBackAt and
-    // kRegionKeep: hw10's region grew to 1,642 MB in the boot's texture burst (1,422 MB of textures before the first
-    // eviction) and then held 807 MB free for good, while the guest heap's commits failed 11 minutes in. Under
-    // g_regionMutex; 'roomShort' is taken before it.
-    static bool heapRoomShort();
-    static void regionReleaseLocked(uintptr_t at, uint64_t span, bool roomShort) {
-        g_region.release(at, span, roomShort ? kRegionStep : kRegionGiveBackAt, roomShort ? 0 : kRegionKeep,
-                         kRegionStep, [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
+    uint64_t Deko3DRegionGiveBack() {  // sasrt-nx (2026-11-09; port 58): plume_deko3d.h
+        std::lock_guard<std::mutex> lock(g_regionMutex);
+        if (!g_regionOn || !g_region.high)
+            return 0;
+        return g_region.giveBackBottom(kRegionStep, [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
     }
 
-    // fc4-nx (2026-11-10): where a region block's storage starts (0: not in the region). The image heap fills its
-    // highest chunks first, so the region's bottom empties and can go back.
-    static uintptr_t regionBlockAddress(DkMemBlock block) {
-        std::lock_guard<std::mutex> lock(g_regionMutex);
-        const auto it = g_regionBlocks.find(block);
-        return it != g_regionBlocks.end() ? it->second.first : 0;
-    }
+    static std::atomic<bool> g_imageBestFit{true};  // sasrt-nx (2026-11-09 night; port 58): Deko3DSetImageBestFit
+    void Deko3DSetImageBestFit(bool on) { g_imageBestFit.store(on, std::memory_order_relaxed); }
 
-    uint64_t Deko3DTrimGpuRegion() {
+    void Deko3DSetRegionBestFit(bool on) {  // sasrt-nx (2026-11-09 night; port 58): plume_deko3d.h
         std::lock_guard<std::mutex> lock(g_regionMutex);
-        return g_region.trim(kRegionStep, [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
+        g_region.bestFit = on;
     }
 
     void Deko3DGpuRegionFigures(Deko3DGpuRegionInfo &out) {
@@ -166,6 +174,8 @@ namespace plume {
 
 
     Deko3DOptions g_deko3dOptions;
+    // sasrt-nx (2026-11-11, port 82; its GPU list's row 2; UNTESTED): preciseStencilWrite's count.
+    std::atomic<uint64_t> g_deko3dPreciseStencilSaved{0};
     void Deko3DSetOptions(const Deko3DOptions &options) { g_deko3dOptions = options; }
 
     static Deko3DShaderCacheLookup g_cacheLookup;
@@ -216,6 +226,9 @@ namespace plume {
         case RenderFormat::D32_FLOAT: return DkImageFormat_ZF32;
         case RenderFormat::D32_FLOAT_S8_UINT: return DkImageFormat_ZF32_X24S8;
         case RenderFormat::D24_UNORM_S8_UINT: return DkImageFormat_Z24S8;  // banjo-nx (2026-10-19)
+        // sasrt-nx (2026-11-11, port 75; its formats batch, rows 6, 8, 10, 74, 93 and 7, 66, 73, 95, 96)
+        case RenderFormat::R10G10B10A2_UNORM: return DkImageFormat_RGB10A2_Unorm;
+        case RenderFormat::R11G11B10_FLOAT: return DkImageFormat_RG11B10_Float;
         case RenderFormat::R32_UINT: return DkImageFormat_R32_Uint;
         case RenderFormat::R32_SINT: return DkImageFormat_R32_Sint;
         case RenderFormat::R8G8_TYPELESS:
@@ -520,7 +533,9 @@ namespace plume {
         cpu = static_cast<uint8_t *>(dkMemBlockGetCpuAddr(block));
         // No line of the memory (from whatever used it before) may be dirty in the CPU's caches: one written back over the
         // GPU's results later would lose them. The CPU never writes a readback buffer after this.
-        if (cpuCached && desc.heapType == RenderHeapType::READBACK)
+        // sasrt-nx (2026-11-09, sasrt_rt_cached_export_seeds; port 54): a cached upload buffer the GPU writes too (the
+        // memexport windows, which the CPU seeds) needs the same: every cached buffer gets it (once, at creation).
+        if (cpuCached)
             armDCacheFlush(cpu, size_t(size));
         g_deko3dStats.bufferBytes += size;
         {
@@ -638,8 +653,10 @@ namespace plume {
             flags |= DkImageFlags_UsageRender;
             // Colour targets compressed; depth too with Deko3DOptions::depthCompression (SwitchWakerHD's defaults left it
             // off as not verified).
-            if (!depth || g_deko3dOptions.depthCompression)
+            if (!depth || g_deko3dOptions.depthCompression) {
                 flags |= DkImageFlags_HwCompression;
+                compressed = true;  // sasrt-nx (2026-10-21): Deko3DOptions::depthResolve
+            }
         }
         if (desc.flags & (RenderTextureFlag::UNORDERED_ACCESS | RenderTextureFlag::STORAGE))
             flags |= DkImageFlags_UsageLoadStore;
@@ -653,7 +670,10 @@ namespace plume {
         dkImageLayoutInitialize(&layout, &m);
         const uint64_t size = dkImageLayoutGetSize(&layout);
         const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
-        if (size > 0xFFFFFFFFull || !device->imageAlloc(uint32_t(size), alignment, alloc)) {
+        // sasrt-nx (2026-11-09, Deko3DSetDedicatedTargets; port 58): a render or depth target of 1 MB or more in its own chunk.
+        const bool dedicated = render && size >= (uint64_t(1) << 20) && g_dedicatedTargets.load(std::memory_order_relaxed);
+        if (size > 0xFFFFFFFFull || !device->imageAlloc(uint32_t(size), alignment, alloc, dedicated)) {
+            g_memoryEmergency.store(true, std::memory_order_relaxed);  // sasrt-nx (2026-11-09 night; port 58)
             logf("texture %ux%ux%u format %d: no memory for %" PRIu64 " bytes", desc.width, desc.height, desc.depth,
                  int(desc.format), size);
             return;
@@ -825,6 +845,18 @@ namespace plume {
         e.size = uint32_t(std::min<uint64_t>(size, 0xFFFFFFFFull));
     }
 
+    // renut-ultimate (2026-11-10, port 59, from LostOdysseyRecomp ff013164; Deko3DOptions::relaxedDescriptorCounters): the
+    // count and the epoch of a descriptor write. Relaxed, nothing waits for the uncached descriptor store to drain.
+    static void noteDescriptorWrite(Deko3DDevice *device) {
+        if (g_deko3dOptions.relaxedDescriptorCounters) {
+            g_deko3dStats.descriptorWrites.fetch_add(1, std::memory_order_relaxed);
+            device->descriptorEpoch.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        g_deko3dStats.descriptorWrites++;
+        device->descriptorEpoch.fetch_add(1, std::memory_order_release);
+    }
+
     void Deko3DDescriptorSet::setTexture(uint32_t descriptorIndex, const RenderTexture *texture, RenderTextureLayout, const RenderTextureView *textureView) {
         if (!imageBlock || descriptorIndex < imageFirst || descriptorIndex - imageFirst >= imageCount)
             return;
@@ -840,7 +872,22 @@ namespace plume {
             // Written into a local copy first: the GPU may read the descriptor block (other slots) while the CPU
             // writes it, so a slot is written whole, with one copy.
             DkImageDescriptor local;
-            dkImageDescriptorInitialize(&local, &view, loadStore, false);
+            // renut-ultimate (2026-11-10, port 59, from LostOdysseyRecomp; Deko3DOptions::descriptorCache): a sampled
+            // descriptor made once per view (or per texture for its default view), then copied.
+            if (g_deko3dOptions.descriptorCache && !loadStore) {
+                const Deko3DTextureView *tv = static_cast<const Deko3DTextureView *>(textureView);
+                DkImageDescriptor &cached = tv ? tv->sampledDescriptor : t->sampledDescriptor;
+                std::atomic<bool> &ready = tv ? tv->sampledDescriptorReady : t->sampledDescriptorReady;
+                if (ready.load(std::memory_order_acquire)) {
+                    g_deko3dStats.descriptorCacheHits.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    dkImageDescriptorInitialize(&cached, &view, false, false);
+                    ready.store(true, std::memory_order_release);
+                }
+                local = cached;
+            } else {
+                dkImageDescriptorInitialize(&local, &view, loadStore, false);
+            }
             memcpy(d, &local, sizeof(local));
             // banjo-nx (2026-10-19, GPU, txq): the size a texture query of this view returns at level 0: the image's
             // size at the view's first level; the depth of a 3D image there, else the view's layers (all from its first
@@ -858,9 +905,16 @@ namespace plume {
                 z = view.layerCount ? view.layerCount
                                     : (t->desc.arraySize > view.layerOffset ? t->desc.arraySize - view.layerOffset : 1u);
             imageSizes[id] = {w, h, z};
+            if (imageTextures.size() <= id)  // sasrt-nx (2026-11-08, Deko3DOptions::trackedImageInvalidate)
+                imageTextures.resize(id + 1, nullptr);
+            imageTextures[id] = t;
         }
-        g_deko3dStats.descriptorWrites++;
-        device->descriptorEpoch.fetch_add(1, std::memory_order_release);
+        if (t == nullptr || !t->valid) {  // sasrt-nx (2026-11-08): an emptied slot names no texture
+            const uint32_t id = descriptorIndex - imageFirst;
+            if (id < imageTextures.size())
+                imageTextures[id] = nullptr;
+        }
+        noteDescriptorWrite(device);
     }
 
     void Deko3DDescriptorSet::setSampler(uint32_t descriptorIndex, const RenderSampler *sampler) {
@@ -871,8 +925,7 @@ namespace plume {
             memset(d, 0, sizeof(*d));
         else
             memcpy(d, &static_cast<const Deko3DSampler *>(sampler)->descriptor, sizeof(*d));
-        g_deko3dStats.descriptorWrites++;
-        device->descriptorEpoch.fetch_add(1, std::memory_order_release);
+        noteDescriptorWrite(device);
     }
 
     void Deko3DDescriptorSet::setAccelerationStructure(uint32_t, const RenderAccelerationStructure *) {}
@@ -910,15 +963,98 @@ namespace plume {
         logf("deko3d says (%s, result %d): %s", context ? context : "", int(result), message ? message : "");
     }
 
-    static Deko3DDevice *g_deko3dDevice = nullptr;  // fc4-nx (2026-11-10): Deko3DReleaseEmptyChunks
-    Deko3DDevice::Deko3DDevice() { g_deko3dDevice = this; }
+    void Deko3DSetDedicatedTargets(bool on) { g_dedicatedTargets.store(on, std::memory_order_relaxed); }
 
-    uint64_t Deko3DReleaseEmptyChunks() {
-        Deko3DDevice *device = g_deko3dDevice;
-        if (!device)
+    // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb)
+    static std::atomic<uint64_t> g_targetCacheCap{0};
+    static std::atomic<uint64_t> g_targetCacheBytesNow{0}, g_targetCacheHits{0}, g_targetCacheMisses{0},
+        g_targetCacheKept{0}, g_targetCacheEvicted{0}, g_targetCacheReleased{0};
+    static std::atomic<uint32_t> g_targetCacheBlocks{0};
+    void Deko3DSetTargetBlockCacheMb(uint32_t mb) { g_targetCacheCap.store(uint64_t(mb) << 20, std::memory_order_relaxed); }
+    void Deko3DTargetCacheFigures(Deko3DTargetCacheInfo &out) {
+        out.bytes = g_targetCacheBytesNow.load(std::memory_order_relaxed);
+        out.blocks = g_targetCacheBlocks.load(std::memory_order_relaxed);
+        out.hits = g_targetCacheHits.load(std::memory_order_relaxed);
+        out.misses = g_targetCacheMisses.load(std::memory_order_relaxed);
+        out.kept = g_targetCacheKept.load(std::memory_order_relaxed);
+        out.evicted = g_targetCacheEvicted.load(std::memory_order_relaxed);
+        out.released = g_targetCacheReleased.load(std::memory_order_relaxed);
+    }
+
+    void Deko3DDevice::cacheTargetBlockLocked(DkMemBlock block, uint32_t size) {
+        const uint64_t cap = g_targetCacheCap.load(std::memory_order_relaxed);
+        if (!cap || size > cap) {
+            destroyBlock(block);
+            return;
+        }
+        targetCache.push_back({block, size});
+        targetCacheBytes += size;
+        g_targetCacheKept.fetch_add(1, std::memory_order_relaxed);
+        // over the cap: the oldest go
+        size_t drop = 0;
+        while (targetCacheBytes > cap && drop < targetCache.size()) {
+            destroyBlock(targetCache[drop].block);
+            targetCacheBytes -= targetCache[drop].size;
+            ++drop;
+        }
+        if (drop) {
+            targetCache.erase(targetCache.begin(), targetCache.begin() + drop);
+            g_targetCacheEvicted.fetch_add(drop, std::memory_order_relaxed);
+        }
+        g_targetCacheBytesNow.store(targetCacheBytes, std::memory_order_relaxed);
+        g_targetCacheBlocks.store(uint32_t(targetCache.size()), std::memory_order_relaxed);
+    }
+
+    DkMemBlock Deko3DDevice::takeCachedTargetBlockLocked(uint32_t size, uint32_t &blockSize) {
+        if (targetCache.empty()) {
+            g_targetCacheMisses.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+        // the smallest block of the size or up to an eighth bigger
+        const uint64_t most = uint64_t(size) + size / 8;
+        size_t best = SIZE_MAX;
+        for (size_t i = 0; i < targetCache.size(); i++) {
+            const uint32_t s = targetCache[i].size;
+            if (s >= size && s <= most && (best == SIZE_MAX || s < targetCache[best].size))
+                best = i;
+        }
+        if (best == SIZE_MAX) {
+            g_targetCacheMisses.fetch_add(1, std::memory_order_relaxed);
+            return nullptr;
+        }
+        const CachedBlock taken = targetCache[best];
+        targetCache.erase(targetCache.begin() + best);
+        targetCacheBytes -= taken.size;
+        g_targetCacheHits.fetch_add(1, std::memory_order_relaxed);
+        g_targetCacheBytesNow.store(targetCacheBytes, std::memory_order_relaxed);
+        g_targetCacheBlocks.store(uint32_t(targetCache.size()), std::memory_order_relaxed);
+        blockSize = taken.size;
+        return taken.block;
+    }
+
+    uint64_t Deko3DDevice::releaseTargetCacheLocked() {
+        uint64_t freed = 0;
+        for (const CachedBlock &c : targetCache) {
+            destroyBlock(c.block);
+            freed += c.size;
+        }
+        if (!targetCache.empty())
+            g_targetCacheReleased.fetch_add(targetCache.size(), std::memory_order_relaxed);
+        targetCache.clear();
+        targetCacheBytes = 0;
+        g_targetCacheBytesNow.store(0, std::memory_order_relaxed);
+        g_targetCacheBlocks.store(0, std::memory_order_relaxed);
+        return freed;
+    }
+
+    Deko3DDevice::Deko3DDevice() { g_imageDevice = this; }
+
+    uint64_t Deko3DReleaseEmptyImageChunks() {  // sasrt-nx (2026-11-09; port 58): plume_deko3d.h
+        Deko3DDevice *d = g_imageDevice;
+        if (!d)
             return 0;
-        std::lock_guard<std::mutex> heap(device->heapMutex);
-        return device->releaseEmptyChunksLocked();
+        std::lock_guard<std::mutex> heap(d->heapMutex);
+        return d->releaseEmptyChunksLocked();
     }
 
     static void *compileThreadEntry(void *arg) {
@@ -1017,8 +1153,6 @@ namespace plume {
     static uint64_t g_boostSince = 0;
 
     Deko3DDevice::~Deko3DDevice() {
-        if (g_deko3dDevice == this)
-            g_deko3dDevice = nullptr;
         {
             std::lock_guard<std::mutex> lock(g_boostMutex);  // banjo-nx (2026-10-23): never left in boost mode
             if (g_boostActive)
@@ -1133,12 +1267,12 @@ namespace plume {
                 armDCacheFlush(storage, m.size);
                 m.storage = storage;
                 DkMemBlock block = dkMemBlockCreate(&m);
-                const bool roomShort = !block && heapRoomShort();
                 std::lock_guard<std::mutex> lock(g_regionMutex);
                 if (block)
                     g_regionBlocks.emplace(block, std::make_pair(at, span));
                 else
-                    regionReleaseLocked(at, span, roomShort);
+                    g_region.release(at, span, kRegionGiveBackAt, kRegionKeep, kRegionStep,
+                                     [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
                 return block;
             }
             // No room above newlib's break: newlib's heap, as before.
@@ -1156,6 +1290,7 @@ namespace plume {
                 tick - failedTick.load(std::memory_order_relaxed) < armNsToTicks(250000000ull)) {
                 quick.fetch_add(1, std::memory_order_relaxed);
                 total.fetch_sub(m.size);
+                g_memoryEmergency.store(true, std::memory_order_relaxed);  // sasrt-nx (2026-11-09 night; port 58)
                 return nullptr;
             }
             uint64_t freed = 0;
@@ -1180,6 +1315,7 @@ namespace plume {
                      quick.load(std::memory_order_relaxed));
             }
             if (!probe) {
+                g_memoryEmergency.store(true, std::memory_order_relaxed);  // sasrt-nx (2026-11-09 night; port 58)
                 failedSize.store(m.size, std::memory_order_relaxed);
                 failedTick.store(armGetSystemTick(), std::memory_order_relaxed);
                 total.fetch_sub(m.size);
@@ -1207,9 +1343,9 @@ namespace plume {
         }
         dkMemBlockDestroy(block);
         if (range.second) {
-            const bool roomShort = heapRoomShort();
             std::lock_guard<std::mutex> lock(g_regionMutex);
-            regionReleaseLocked(range.first, range.second, roomShort);
+            g_region.release(range.first, range.second, kRegionGiveBackAt, kRegionKeep, kRegionStep,
+                             [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
         }
 #if defined(PLUME_DEKO3D_GUARDS)
         std::lock_guard<std::mutex> lock(guardMutex);
@@ -1261,8 +1397,10 @@ namespace plume {
         return true;
     }
 
-    // Image heap: 64 MB chunks (bigger for a bigger image), first fit.
-    static constexpr uint32_t ImageChunkSize = 64u << 20;
+    // Image heap: 32 MB chunks (bigger for a bigger image), first fit. sasrt-nx (2026-11-09; port 58): 64 MB before; a
+    // chunk goes back to the GPU region only when empty, and a few textures left in a 64 MB one held it all (render and
+    // depth targets have chunks of their own: Deko3DSetDedicatedTargets).
+    static constexpr uint32_t ImageChunkSize = 32u << 20;
 
     // banjo-nx (2026-10-28, the console's OOM): what the heap's room is short of: the image heap's empty chunks go back
     // below it (the application's rule for its own spares, f7b), and kept above it (a chunk given back is made again by
@@ -1274,7 +1412,7 @@ namespace plume {
     }
 
     uint64_t Deko3DDevice::releaseEmptyChunksLocked() {
-        uint64_t freed = 0;
+        uint64_t freed = releaseTargetCacheLocked();  // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb)
         for (Chunk &c : chunks) {
             if (c.block && c.freeList.size() == 1 && c.freeList[0].first == 0 && c.freeList[0].second == c.size) {
                 destroyBlock(c.block);
@@ -1302,15 +1440,90 @@ namespace plume {
         }
     }
 
-    bool Deko3DDevice::imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out) {
+    bool Deko3DDevice::imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out, bool dedicated) {
         size = alignUp(size, 256);
         alignment = std::max<uint32_t>(alignment, 256);
         collectRetired();
         std::lock_guard<std::mutex> lock(heapMutex);
-        for (int pass = 0; pass < 2; pass++) {
-            // fc4-nx (2026-11-10): highest chunk first (chunkOrder, see regionBlockAddress).
-            for (const uint32_t ci : chunkOrder) {
+        if (dedicated) {
+            // sasrt-nx (2026-11-09, Deko3DSetDedicatedTargets; port 58): a chunk of the image's own size (in a slot a
+            // freed one left, if any), placed as the first fit places an image at a chunk's start.
+            uint32_t own = alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT);
+            // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb): a kept block of the size (or a little bigger) first
+            uint32_t cachedSize = 0;
+            DkMemBlock block = takeCachedTargetBlockLocked(own, cachedSize);
+            if (block)
+                own = cachedSize;
+            t_inImageAlloc = true;
+            if (!block)
+                block = makeBlock(own, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "render target (own chunk)");
+            if (!block) {
+                releaseEmptyChunksLocked();
+                block = makeBlock(own, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "render target (own chunk)");
+            }
+            t_inImageAlloc = false;
+            if (block) {
+                size_t ci = chunks.size();
+                for (size_t i = 0; i < chunks.size(); i++)
+                    if (!chunks[i].block && chunks[i].size == 0) {
+                        ci = i;
+                        break;
+                    }
+                if (ci == chunks.size())
+                    chunks.emplace_back();
                 Chunk &c = chunks[ci];
+                c.block = block;
+                c.size = own;
+                c.dedicated = true;
+                c.freeList.clear();
+                if (size < own)
+                    c.freeList.push_back({size, own - size});
+                out.block = block;
+                out.offset = 0;
+                out.size = size;
+                out.chunk = int32_t(ci);
+                return true;
+            }
+            // no block of its own: the shared chunks as before
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            if (g_imageBestFit.load(std::memory_order_relaxed)) {
+                // sasrt-nx (2026-11-09 night, Deko3DSetImageBestFit; port 58): the smallest free range that fits, in any
+                // shared chunk
+                size_t bc = SIZE_MAX, bi = 0;
+                uint32_t blen = UINT32_MAX;
+                for (size_t ci = 0; ci < chunks.size(); ci++) {
+                    const Chunk &c = chunks[ci];
+                    if (c.dedicated || !c.block)
+                        continue;
+                    for (size_t i = 0; i < c.freeList.size(); i++) {
+                        const auto [off, len] = c.freeList[i];
+                        const uint32_t at = alignUp(off, alignment);
+                        if (at - off + uint64_t(size) > len || len >= blen)
+                            continue;
+                        bc = ci, bi = i, blen = len;
+                    }
+                }
+                if (bc != SIZE_MAX) {
+                    Chunk &c = chunks[bc];
+                    const auto [off, len] = c.freeList[bi];
+                    const uint32_t at = alignUp(off, alignment);
+                    c.freeList.erase(c.freeList.begin() + long(bi));
+                    if (at > off)
+                        chunkFree(c, off, at - off);
+                    if (at + size < off + len)
+                        chunkFree(c, at + size, off + len - at - size);
+                    out.block = c.block;
+                    out.offset = at;
+                    out.size = size;
+                    out.chunk = int32_t(bc);
+                    return true;
+                }
+            }
+            for (size_t ci = 0; ci < chunks.size(); ci++) {
+                Chunk &c = chunks[ci];
+                if (c.dedicated)
+                    continue;  // sasrt-nx (2026-11-09; port 58): one target's
                 for (size_t i = 0; i < c.freeList.size(); i++) {
                     const auto [off, len] = c.freeList[i];
                     const uint32_t at = alignUp(off, alignment);
@@ -1347,11 +1560,7 @@ namespace plume {
                     return false;
                 c.size = chunkSize;
                 c.freeList.push_back({0, chunkSize});
-                c.address = regionBlockAddress(c.block);
                 chunks.push_back(std::move(c));
-                chunkOrder.push_back(uint32_t(chunks.size() - 1));
-                std::stable_sort(chunkOrder.begin(), chunkOrder.end(),
-                                 [this](uint32_t a, uint32_t b) { return chunks[a].address > chunks[b].address; });
                 logf("image heap: chunk %zu of %u MiB", chunks.size(), chunkSize >> 20);
             }
         }
@@ -1398,7 +1607,18 @@ namespace plume {
                     destroyBlock(r.block);
                 if (r.image.chunk >= 0) {
                     std::lock_guard<std::mutex> heap(heapMutex);
-                    chunkFree(chunks[size_t(r.image.chunk)], r.image.offset, r.image.size);
+                    Chunk &c = chunks[size_t(r.image.chunk)];
+                    chunkFree(c, r.image.offset, r.image.size);
+                    // sasrt-nx (2026-11-09, Deko3DSetDedicatedTargets; port 58): a target's own chunk goes back at once
+                    // (its slot stays, empty, for the next one).
+                    if (c.dedicated && c.block && c.freeList.size() == 1 && c.freeList[0].first == 0 &&
+                        c.freeList[0].second == c.size) {
+                        cacheTargetBlockLocked(c.block, c.size);  // sasrt-nx (2026-11-11): kept for the next target
+                        c.block = nullptr;
+                        c.size = 0;
+                        c.freeList.clear();
+                        c.dedicated = false;
+                    }
                 }
             }
             else {
@@ -1441,9 +1661,9 @@ namespace plume {
         while (q < texb.size()) {
             const size_t comma = texb.find(',', q);
             const std::string item = texb.substr(q, comma == std::string::npos ? std::string::npos : comma - q);
-            unsigned k = 0, t = 0, s = 0;
-            if (sscanf(item.c_str(), "%u:%u:%u", &k, &t, &s) == 3 && k == usage.texBindings.size())
-                usage.texBindings.push_back({uint16_t(t), uint16_t(s)});
+            unsigned k = 0, t = 0, s = 0, v = 0;  // vivapinata-nx: v, the sampler's variant (TexBinding::samplerVariant)
+            if (sscanf(item.c_str(), "%u:%u:%u:%u", &k, &t, &s, &v) >= 3 && k == usage.texBindings.size())
+                usage.texBindings.push_back({uint16_t(t), uint16_t(s), uint32_t(v) << 20});
             if (comma == std::string::npos)
                 break;
             q = comma + 1;
@@ -1512,6 +1732,8 @@ namespace plume {
         // variant's defines only remove code): its draws may give their base vertex to the draw (Renut's whole-buffer
         // draws), the vertex index it does not read being the only thing that differs.
         shader->usage.readsVertexId = shader->stage != DkStage_Vertex || shader->glsl->find("gl_VertexID") != std::string::npos;
+        // vivapinata-nx (2026-11-03, tools/deko3d_glsl_opt.py vskill): a vertex shader with the kill's constant 914.
+        shader->usage.writesVertexKill = shader->stage == DkStage_Vertex && shader->glsl->find("SPIRV_CROSS_CONSTANT_ID_914") != std::string::npos;
         // banjo-nx (2026-10-18): the varying locations it declares ("layout(location = N) in / out" lines).
         // katamari-nx (2026-11-01, rc10's black screen): an interpolation qualifier may come first ("layout(location = N)
         // centroid in", XenosRecomp's inputs the shader's header samples at the centroid); without it, those inputs were
@@ -1692,7 +1914,12 @@ namespace plume {
                          uint32_t(job->stage), src.size(), body + (src.size() - rest), base, defines.c_str());
                 }
             }
-            uam::Result r = uam::compile(stages[std::min<uint32_t>(job->stage, 5)], job->source->c_str());
+            // port 56 (mk9-nx, fastFirstCompile): one pass for a compile a drawing thread waits for.
+            const bool fast = !job->async && job->drawWaits && g_deko3dOptions.fastFirstCompile;
+            uam::Result r = fast ? uam::compileFast(stages[std::min<uint32_t>(job->stage, 5)], job->source->c_str())
+                                 : uam::compile(stages[std::min<uint32_t>(job->stage, 5)], job->source->c_str());
+            if (fast)
+                g_deko3dStats.fastCompiles++;
             g_deko3dStats.shaderCompileNs += armTicksToNs(armGetSystemTick()) - t0;
             g_deko3dStats.shaderCompiles++;
             if (job->async) {
@@ -1737,6 +1964,10 @@ namespace plume {
 
     // banjo-nx (2026-10-21): set on threads that do not draw (Deko3DSetBackgroundThread): the pipeline prebuild.
     static thread_local bool t_backgroundThread = false;
+    // banjo-nx (2026-11-01, Deko3DSetUrgentVariants): the pipeline this thread builds draws much slower with the generic
+    // variant (banjo_gpu_fetch_spec): its variants compiled now, on this thread (a compile it waits for: ahead of the
+    // background ones), not queued in the background.
+    static thread_local bool t_urgentVariants = false;
 
     // banjo-nx (2026-10-23, the user's request, Deko3DOptions::compileWaitBoost): while a drawing thread waits for a
     // compile (the game is stopped), the console in boost mode: CPU 1785 MHz (the system drops the GPU to 76.8 MHz,
@@ -1829,7 +2060,7 @@ namespace plume {
         if (job->ok) {
             if (g_cacheStore)
                 g_cacheStore(key, job->ownDksh);
-            fresh->valid = loadCode(job->ownDksh, fresh->shader, job->request.name.c_str());
+            fresh->valid = loadCode(job->ownDksh, fresh->shader, job->request.name.c_str(), &fresh->vsInputs);
         }
         else {
             g_deko3dStats.shaderCompileFailures++;
@@ -1920,6 +2151,10 @@ namespace plume {
         return waiting;
     }
 
+    bool Deko3DShaderWritesVertexKill(const RenderShader *shader) {
+        return shader != nullptr && static_cast<const Deko3DShader *>(shader)->usage.writesVertexKill;
+    }
+
     bool Deko3DShaderReadsVertexId(const RenderShader *shader) {
         return shader == nullptr || static_cast<const Deko3DShader *>(shader)->usage.readsVertexId;
     }
@@ -1955,9 +2190,34 @@ namespace plume {
     // Shader code: 16 MB blocks, bump allocated (deko3d maps every code block into its one code segment).
     static constexpr uint32_t CodeBlockSize = 16u << 20;
 
-    bool Deko3DDevice::loadCode(const std::vector<uint8_t> &dksh, DkShader &shader, const char *what) {
+    bool Deko3DDevice::loadCode(const std::vector<uint8_t> &dksh, DkShader &shader, const char *what, uint32_t *vsInputs) {
         if (dksh.size() < 64)
             return false;
+        // sasrt-nx (2026-11-08, Deko3DOptions::vsInputMask): a vertex program's input map. The DKSH header has control_sz
+        // at byte 8 and programs_off at 16; the program header its type (0 vertex) and entrypoint; the program starts with
+        // its shader program header (SPH type 1, shader type 1 for a vertex shader), whose words 6-9 map the 32 generic
+        // attributes, 4 bits (x y z w) each: an attribute with none is never read.
+        if (vsInputs) {
+            *vsInputs = ~0u;
+            uint32_t controlSz = 0, programsOff = 0, type = 0, entry = 0;
+            memcpy(&controlSz, dksh.data() + 8, 4);
+            memcpy(&programsOff, dksh.data() + 16, 4);
+            if (uint64_t(programsOff) + 8 <= dksh.size()) {
+                memcpy(&type, dksh.data() + programsOff, 4);
+                memcpy(&entry, dksh.data() + programsOff + 4, 4);
+                const uint64_t sph = uint64_t(controlSz) + entry;
+                uint32_t w[10];
+                if (type == 0 && sph + sizeof(w) <= dksh.size()) {
+                    memcpy(w, dksh.data() + sph, sizeof(w));
+                    if ((w[0] & 0x1F) == 1 && ((w[0] >> 10) & 0xF) == 1) {
+                        uint32_t used = 0;
+                        for (uint32_t a = 0; a < 32; a++)
+                            used |= uint32_t(((w[6 + a / 8] >> ((a % 8) * 4)) & 0xF) != 0) << a;
+                        *vsInputs = used;
+                    }
+                }
+            }
+        }
         {
             // The DKSH header (uam's dksh.h): programs_off at byte 16; the program's per_warp_scratch_sz at byte 20.
             uint32_t programsOff = 0, scratch = 0;
@@ -1985,6 +2245,32 @@ namespace plume {
         auto &cb = codeBlocks.back();
         const uint32_t at = alignUp(cb.second, DK_SHADER_CODE_ALIGNMENT);
         memcpy(static_cast<uint8_t *>(dkMemBlockGetCpuAddr(cb.first)) + at, dksh.data(), size);
+        // sasrt-nx (2026-11-09, Deko3DOptions::expSphStoreBits): an EXPERIMENT on a vertex program's header bits
+        if (g_deko3dOptions.expSphStoreBits) {
+            uint32_t controlSz = 0, programsOff = 0, type = 1, entry = 0, w0 = 0;
+            memcpy(&controlSz, dksh.data() + 8, 4);
+            memcpy(&programsOff, dksh.data() + 16, 4);
+            if (uint64_t(programsOff) + 8 <= size) {
+                memcpy(&type, dksh.data() + programsOff, 4);
+                memcpy(&entry, dksh.data() + programsOff + 4, 4);
+            }
+            const uint64_t sph = uint64_t(controlSz) + entry;
+            if (type == 0 && sph + 4 <= size) {
+                uint8_t *word = static_cast<uint8_t *>(dkMemBlockGetCpuAddr(cb.first)) + at + sph;
+                memcpy(&w0, word, 4);
+                if ((w0 & 0x1F) == 1 && ((w0 >> 10) & 0xF) == 1 && (w0 & (1u << 16))) {
+                    const uint32_t before = w0;
+                    w0 &= ~(1u << 16);
+                    if (g_deko3dOptions.expSphStoreBits & 2u)
+                        w0 &= ~(1u << 26);
+                    memcpy(word, &w0, 4);
+                    static uint32_t logged = 0;
+                    if (logged++ < 8)
+                        logf("[sasrt] EXPERIMENT: vertex program %s header word 0 %08X -> %08X (sasrt_gpu_exp_sph_no_global_store)",
+                             what, before, w0);
+                }
+            }
+        }
         DkShaderMaker m;
         dkShaderMakerDefaults(&m, cb.first, at);
         dkShaderInitialize(&shader, &m);
@@ -2007,11 +2293,16 @@ namespace plume {
     // vertex shader's outputs (905: all written) and the pixel shader's zero inputs (906: read, zero), early depth (909:
     // after the shader). The configuration's (907, 908, 910-913) stay: skin-once (913) writes rows other draws read.
     static bool genericDrops(uint32_t id) {
+        // banjo-nx (2026-10-31): 920-923, the tessellated draws' fetch types (banjo_gpu_fetch_spec): the generic variant
+        // reads them at run time, the same values.
+        // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec): 929, the user clip distance (written by default; the draws that set
+        // the clip slot off ignore it).
         return (id >= 1000 && id <= 1255) || id == 900 || id == 901 || id == 903 || id == 904 || id == 905 || id == 906 ||
-               id == 909;
+               id == 909 || (id >= 920 && id <= 923) || id == 929;
     }
 
     void Deko3DSetBackgroundThread(bool background) { t_backgroundThread = background; }
+    void Deko3DSetUrgentVariants(bool urgent) { t_urgentVariants = urgent; }
 
     // At most this many background threads' requests wait at a time (each a few hundred bytes, but the uam thread does
     // about one a second on the console: a pipeline-list prebuild over a cache that lacks them would queue thousands).
@@ -2141,7 +2432,7 @@ namespace plume {
             // until then, but only when that one is at hand (loaded, or in the cache file itself): one that had to
             // compile here would stop the draw for the compile, where reading this variant now costs one card read
             // (the first batch-5 emulator run: a missing generic variant compiled on the render thread for minutes).
-            if (!have && droppable && g_deko3dOptions.asyncVariants && g_deko3dOptions.asyncCacheReads && g_cacheContains &&
+            if (!have && droppable && !t_urgentVariants && g_deko3dOptions.asyncVariants && g_deko3dOptions.asyncCacheReads && g_cacheContains &&
                 g_cacheContains(key)) {
                 std::vector<RenderSpecConstant> kept;
                 for (uint32_t i = 0; i < specConstantsCount; i++) {
@@ -2165,7 +2456,8 @@ namespace plume {
             }
             // banjo-nx (2026-10-21, asyncVariants): compiled on the uam thread in the background (once), the generic
             // variant until then.
-            if (!have && droppable && g_deko3dOptions.asyncVariants) {
+            // banjo-nx (2026-11-01): not for an urgent one (t_urgentVariants): compiled below, on this thread.
+            if (!have && droppable && !t_urgentVariants && g_deko3dOptions.asyncVariants) {
                 pending->key = key;
                 pending->glsl = shader->glsl;
                 pending->defines = defines;
@@ -2192,7 +2484,7 @@ namespace plume {
             }
             auto fresh = std::make_unique<Deko3DShaderVariant>();
             if (have)
-                fresh->valid = loadCode(dksh, fresh->shader, shader->name.c_str());
+                fresh->valid = loadCode(dksh, fresh->shader, shader->name.c_str(), &fresh->vsInputs);
             std::lock_guard<std::mutex> lock(variantMutex);
             auto &slot = variants[key];
             if (!slot)
@@ -2327,6 +2619,13 @@ namespace plume {
         p->type = Deko3DPipeline::Type::Graphics;
         p->device = this;
         p->layout = static_cast<const Deko3DPipelineLayout *>(desc.pipelineLayout);
+        // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec): constant 929 = 0 for a vertex shader that has it (pass clipspec).
+        for (uint32_t i = 0; i < desc.specConstantsCount; i++) {
+            const Deko3DShader *vs = static_cast<const Deko3DShader *>(desc.vertexShader);
+            if (desc.specConstants[i].index == 929 && desc.specConstants[i].value == 0 && vs &&
+                std::find(vs->specIds.begin(), vs->specIds.end(), 929u) != vs->specIds.end())
+                p->noUserClip = true;
+        }
         // banjo-nx (2026-10-21, asyncVariants): the epoch before any of its variants is queued, so one done meanwhile
         // still moves it.
         p->pendingEpoch = asyncEpoch.load(std::memory_order_acquire);
@@ -2334,7 +2633,7 @@ namespace plume {
                                          static_cast<const Deko3DShader *>(desc.geometryShader),
                                          static_cast<const Deko3DShader *>(desc.pixelShader)};
         static const DkStage dkStages[3] = {DkStage_Vertex, DkStage_Geometry, DkStage_Fragment};
-        for (int t = 0; t < 2; t++) {
+        for (int t = 0; t < 2; t++) {  // fc4-nx (2026-11-10): Deko3DSetBindTrace's names
             const Deko3DShader *s = stages[t ? 2 : 0];
             if (s)
                 std::snprintf(p->traceNames[t], sizeof(p->traceNames[t]), "%s", s->name.c_str());
@@ -2405,7 +2704,8 @@ namespace plume {
         p->primitive = toDk(desc.primitiveTopology);
 
         dkRasterizerStateDefaults(&p->rasterizer);
-        p->rasterizer.cullMode = desc.cullMode == RenderCullMode::FRONT ? DkFace_Front : desc.cullMode == RenderCullMode::BACK ? DkFace_Back : DkFace_None;
+        p->rasterizer.cullMode = desc.cullMode == RenderCullMode::FRONT ? DkFace_Front : desc.cullMode == RenderCullMode::BACK ? DkFace_Back
+                              : desc.cullMode == RenderCullMode::FRONT_AND_BACK ? DkFace_FrontAndBack : DkFace_None;  // kameo-nx (2026-11-04)
         p->rasterizer.frontFace = desc.frontFace == RenderFrontFace::COUNTER_CLOCKWISE ? DkFrontFace_CCW : DkFrontFace_CW;
         // D3D's (and Vulkan's) provoking vertex is the first one.
         p->rasterizer.provokingVertex = DkProvokingVertex_First;
@@ -2473,6 +2773,35 @@ namespace plume {
         p->depthStencil.stencilBackDepthFailOp = toDk(desc.stencilBackFace.depthFailOp);
         p->depthStencil.stencilBackCompareOp = toDk(desc.stencilBackFace.compareFunction);
         p->stencilEnabled = desc.stencilEnabled;
+        // sasrt-nx (2026-11-08, Deko3DOptions::preciseDepthResolve): conservative (the write mask and the depth test
+        // are not looked at).
+        {
+            const auto keeps = [](const RenderStencilFaceDesc &f) {
+                return f.failOp == RenderStencilOp::KEEP && f.passOp == RenderStencilOp::KEEP &&
+                       f.depthFailOp == RenderStencilOp::KEEP;
+            };
+            p->writesDepthStencil = desc.depthWriteEnabled ||
+                                    (desc.stencilEnabled && (!keeps(desc.stencilFrontFace) || !keeps(desc.stencilBackFace)));
+            // sasrt-nx (2026-11-11, port 82; its GPU list's row 2; UNTESTED), Deko3DOptions::preciseStencilWrite:
+            // the stencil plane changes only through an outcome that can happen (pass always can; fail only when the
+            // test can fail; depth-fail only when the depth test can fail) whose operation is not keep, and only with
+            // write mask bits. Depth writes as before (not looked at).
+            if (g_deko3dOptions.preciseStencilWrite && p->writesDepthStencil && !desc.depthWriteEnabled) {
+                const bool depthCanFail = desc.depthEnabled && desc.depthFunction != RenderComparisonFunction::ALWAYS;
+                const auto writes = [&](const RenderStencilFaceDesc &f) {
+                    return f.passOp != RenderStencilOp::KEEP ||
+                           (f.compareFunction != RenderComparisonFunction::ALWAYS &&
+                            f.failOp != RenderStencilOp::KEEP) ||
+                           (depthCanFail && f.depthFailOp != RenderStencilOp::KEEP);
+                };
+                const bool stencilWrites = desc.stencilEnabled && (desc.stencilWriteMask & 0xFF) != 0 &&
+                                           (writes(desc.stencilFrontFace) || writes(desc.stencilBackFace));
+                if (!stencilWrites) {
+                    p->writesDepthStencil = false;
+                    g_deko3dPreciseStencilSaved.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
         p->stencilReadMask = uint8_t(desc.stencilReadMask);
         p->stencilWriteMask = uint8_t(desc.stencilWriteMask);
         p->stencilReference = uint8_t(desc.stencilReference);
@@ -2508,6 +2837,8 @@ namespace plume {
                 break;
             }
         }
+        for (uint32_t a = 0; a < p->attribCount; a++)  // sasrt-nx (2026-11-08, Deko3DOptions::vsInputMask)
+            p->fetchedAttribs |= uint32_t(p->attribs[a].isFixed == 0) << a;
         for (uint32_t s = 0; s < desc.inputSlotsCount; s++) {
             const RenderInputSlot &slot = desc.inputSlots[s];
             if (slot.index >= 16)
@@ -2605,11 +2936,14 @@ namespace plume {
 
     std::unique_ptr<RenderFramebuffer> Deko3DDevice::createFramebuffer(const RenderFramebufferDesc &desc) {
         auto fb = std::make_unique<Deko3DFramebuffer>();
+        static std::atomic<uint64_t> serials{0};  // sasrt-nx (2026-11-08, sameTargetsKept)
+        fb->serial = serials.fetch_add(1, std::memory_order_relaxed) + 1;
         fb->colorCount = std::min<uint32_t>(desc.colorAttachmentsCount, 8);
         for (uint32_t i = 0; i < fb->colorCount; i++) {
             const Deko3DTexture *t = static_cast<const Deko3DTexture *>(desc.colorAttachments[i]);
             const Deko3DTextureView *v = desc.colorAttachmentViews ? static_cast<const Deko3DTextureView *>(desc.colorAttachmentViews[i]) : nullptr;
             fb->colors[i] = v ? v->view : t->defaultView();
+            fb->colorTextures[i] = t;  // sasrt-nx (2026-11-08, trackedReadWait)
             fb->srgb[i] = isSrgbFormat(fb->colors[i].format != DkImageFormat_None ? fb->colors[i].format : t->format);
             if (i == 0) {
                 // The view's level (mip chains rendered level by level).
@@ -2622,6 +2956,8 @@ namespace plume {
             const Deko3DTextureView *v = static_cast<const Deko3DTextureView *>(desc.depthAttachmentView);
             fb->depth = v ? v->view : t->defaultView();
             fb->hasDepth = true;
+            fb->depthCompressed = t->compressed;  // sasrt-nx (2026-10-21)
+            fb->depthTexture = t;  // renut-ultimate (2026-11-08, depthResolveLazy)
             if (fb->colorCount == 0) {
                 fb->width = t->desc.width;
                 fb->height = t->desc.height;

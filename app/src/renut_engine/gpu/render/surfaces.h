@@ -22,6 +22,7 @@
 #include <rex/types.h>
 
 #include "renut_engine/gpu/render/render_scale.h"
+#include "renut_engine/gpu/d3d/d3d.h"  // blur-nx (2026-11-10, port 76; its key 215): d3d::SurfaceDesc in StackHeaderSet
 
 namespace renut::gpu {
 
@@ -56,6 +57,22 @@ struct HostSurface {
   u32 size_word = 0;
   u32 info_word = 0;
   u32 format_word = 0;
+  u32 color_info_word = 0;  // halo3-nx (838ea8c587): RB_COLOR_INFO, the guest format (gamma) and colour exponent bias
+  bool sasrt_fixed16 = false;  // sasrt-nx (2026-10-20): a 16-bit fixed-point colour target (k_16_16, k_16_16_16_16)
+  // sasrt-nx (2026-10-20, the EDRAM depth restore): g_surface_write_seq at this surface's last write, and for a depth surface
+  // the colour surface's write it was last restored from (RestoreDepthFromColorLocked).
+  uint64_t write_seq = 0;
+  uint64_t restored_from_seq = 0;
+  // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54): a depth target's colour targets over its EDRAM base and
+  // pitch that could be its restore's source, as of the target table's epoch 'sasrt_candidates_epoch' (0: not found yet).
+  std::vector<HostSurface *> sasrt_restore_candidates;
+  uint64_t sasrt_candidates_epoch = 0;
+  // halo3-nx (2026-11-03): when it was last bound to draw to, and what of another format's target over the same EDRAM view it
+  // holds (SyncColorViewLocked).
+  uint64_t bound_serial = 0;
+  uint64_t sasrt_used_frame = 0;  // sasrt-nx (2026-11-09, sasrt_retire_idle_targets_frames; port 58): last looked up
+  const HostSurface *synced_view = nullptr;
+  uint64_t synced_writes = 0;
 
   // In guest pixels; the host target is 'scale' times that on each axis
   // (ResolutionScale when it was built).
@@ -89,6 +106,24 @@ struct HostSurface {
   // fc4-nx (2026-11-12, banjo_renut_color_to_depth_mask): a colour target's channels (RB_COLOR_MASK bits, R = 1) its
   // draws and clears wrote since banjo_renut_color_to_depth last took its words; 0: none recorded.
   u32 written_channels = 0;
+  // blur-nx (2026-11-10, port 76; its key 216: blur_renut_sample_grid_resolve): g_surface_write_seq at the last draw into
+  // it (not its clears).
+  uint64_t blur_draw_seq = 0;
+  // vivapinata-nx (2026-11-11, vivapinata_resolve_from_sibling / A/B 87): the last multisampled colour resolve of this target
+  // that the API drew (ResolveStateLocked): its destination, that destination's resolve signature then, this target's
+  // generation and writes then, and the rect in host pixels (the destination's texels at the same coordinates). A later
+  // resolve of the unchanged target into another destination copies from there: the same texels, one sample read.
+  // Clears since (rect_clears, and their host rects, up to four) do not end it: a later resolve outside them still finds
+  // the same pixels (EndTiling's tiles resolve and clear one after the other).
+  struct MsSibling {
+    uint32_t dest_va = 0;
+    uint64_t dest_sig = 0;
+    uint64_t generation = 0, writes = 0, clears = 0;
+    int32_t left = 0, top = 0, right = 0, bottom = 0;
+    uint32_t cleared_count = 0;
+    int32_t cleared[4][4] = {};  // left, top, right, bottom (host pixels)
+  } ms_sibling;
+  uint64_t rect_clears = 0;  // vivapinata-nx (2026-11-11): the colour clears of it (each also counts in writes)
 
   // The view and bindless slot shaders read the target through (depth
   // resolves); made on first use, see SurfaceSampleSlotLocked.
@@ -113,6 +148,17 @@ struct HostSurface {
   bool clear_depth_known = false, clear_stencil_known = false;
   float clear_depth = 0.0f;
   uint32_t clear_stencil = 0;
+  // vivapinata-nx (2026-11-04, the white fog at the cuts, ColorEdramWipedLocked): a clear through another layout wiped this
+  // target's EDRAM on the console. Only a resolve can tell: one before anything writes here clears first (render/draw.cpp).
+  bool edram_wiped = false;
+  uint64_t edram_wiped_generation = 0, edram_wiped_writes = 0;
+  float edram_wiped_color[4] = {};
+  // blur-nx (2026-11-10, port 76; its key 218: blur_renut_wipe_overwritten): g_surface_write_seq at the wipe.
+  uint64_t blur_wiped_seq = 0;
+  // blur-nx (2026-11-11, port 76; its key 220: blur_renut_edram_inherit): g_blur_color_write_last when this target last
+  // looked for other views' writes over its EDRAM (InheritEdramBeforeDrawLocked, render/draw.cpp): none since, it need
+  // not look again.
+  uint64_t blur_inherit_checked = 0;
 
   // gpu_profile labels of draws with it as the first target: color only,
   // color with depth, depth only. Made on first use.
@@ -161,6 +207,25 @@ bool ConsoleDocked();
 // banjo-nx (2026-10-21): the internal heights of handheld and docked mode as the shaders read them (SharedConstants
 // pad_1352[1], v[84].w: handheld | docked << 16; render_scale.h codes 4 and 6).
 uint32_t InternalHeightsWord();
+// rr6-nx (2026-11-02, rr6_depth_covers_colour): the depth target at least 'width' x 'height' (surfaces.cpp).
+HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_t width, uint32_t height);
+// sasrt-nx (2026-10-20, the EDRAM depth restore): the order of surface writes (HostSurface::write_seq), and the single-sample
+// 32-bit colour target over the EDRAM base and pitch of depth target 'depth' written after both its own last write and the
+// write it was last restored from, or nullptr.
+extern uint64_t g_surface_write_seq;
+// blur-nx (2026-11-11, port 76; its key 220: blur_renut_edram_inherit): the write_seq of the latest write to any colour
+// target (draws, clears, view syncs and inheritances; not depth): a target whose own write_seq and blur_inherit_checked
+// are both at least this has no other view's write over its EDRAM to take.
+extern uint64_t g_blur_color_write_last;
+// blur-nx (2026-11-11, port 76; its key 220): a colour target's EDRAM span for edram_inherit.hlsli (base, tiles across,
+// samples across and down, 40-sample tiles packed as its g_Push.scale fields say) and its rows of tiles; false for a
+// depth target or none.
+bool EdramInheritSpanLocked(const HostSurface *surface, u32 &bits, u32 &rows);
+// blur-nx (2026-11-11, port 76; its key 220): the other colour targets whose EDRAM tiles meet 'target''s and that were
+// written after it (write_seq), oldest first, with the same EDRAM format and at the guest's scale like it; 'skipped'
+// counts the ones over it written after it that are of another format or scale (not taken).
+void EdramInheritSourcesLocked(const HostSurface *target, std::vector<HostSurface *> &out, u32 &skipped);
+HostSurface *DepthRestoreSourceLocked(const HostSurface *depth);
 
 // The host target for the D3DSurface at 'surface_va', created or rebuilt as
 // needed. nullptr for 0 or when the target cannot be created.
@@ -174,6 +239,27 @@ const void *SurfaceHeaderLocked(u32 surface_va);
 // has since freed or reused, and the registers (what the console's GPU uses) place the target.
 HostSurface *GetHostSurfaceRegsLocked(u32 surface_va, u32 surface_info, u32 target_info, bool depth_slot,
                                       bool exact_pitch);
+// blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers): the game binds the surface at surface_va
+// (any game thread): a header on the stack is kept as it is now, for the render thread's later reads.
+void NoteSurfaceHeader(u32 surface_va);
+// blur-nx (2026-11-10, port 76; its key 215): the headers of the stack surfaces bound as render targets and depth when a
+// draw, clear or resolve is queued or recorded (game thread), and the render thread's use of them while it replays that
+// operation: the game thread runs ahead, and a stack slot can hold another surface's header by the time the operation
+// is replayed (one global copy per address gave a clear the wrong EDRAM).
+struct StackHeaderSet {
+  u32 count = 0;
+  u32 va[5] = {};
+  d3d::SurfaceDesc desc[5] = {};
+};
+void CaptureStackHeaders(const u8 *device, StackHeaderSet &out);
+void SetReplayStackHeaders(const StackHeaderSet *set);
+// blur-nx (2026-11-10, port 76; its key 216: blur_renut_sample_grid_resolve): for a 4x or 2x colour surface, the
+// single-sampled target over the same EDRAM base with the same host format and scale whose pixels are its samples (4x:
+// twice the pitch; 2x: the same pitch, twice the rows), or nullptr.
+HostSurface *SampleGridAliasLocked(const HostSurface *surface);
+// blur-nx (2026-11-10, port 76; its key 218: blur_renut_wipe_overwritten): whether another colour target whose EDRAM
+// tiles meet this one's was written (drawn or cleared) after write sequence 'seq'.
+bool OverlapWrittenSinceLocked(const HostSurface *surface, uint64_t seq);
 // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_chain_reuse): banjo-nx's surface epoch (bumped by every target built, retired,
 // unused or rebound, the resolution scale latched and the tiling extent set).
 uint64_t SurfaceEpochLocked();
@@ -200,6 +286,12 @@ void ReapUnusedTargetsLocked(bool pressure);
 // free 2x2 downsample). Null if there is none, or nothing drew it.
 HostSurface *DownsampleSourceLocked(const HostSurface *surface);
 
+// vivapinata-nx (2026-11-04, the white fog at the cuts): the other color targets at the same EDRAM base in another layout (samples,
+// pitch) whose every tile a clear of 'rect' (guest pixels) of 'surface' covers. On the console that memory then holds the clear.
+// blur-nx (2026-11-10, port 76; its key 218: blur_renut_wipe_overwritten, on): exactly, by tile spans: a target whose every
+// tile is one the clear fills whole, at any base (off: the same base tile and a tile count no greater than the clear's).
+void ColorEdramWipedLocked(const HostSurface *surface, const plume::RenderRect &rect, std::vector<HostSurface *> &out);
+
 // Predicated tiling (D3DDevice_BeginTiling .. EndTiling): the game draws the
 // frame into surfaces the size of one EDRAM tile, and the GPU replays the
 // draws once per tile with the tile's screen offset, resolving each tile into
@@ -214,6 +306,7 @@ void SetTilingExtentLocked(uint32_t width, uint32_t height);
 void NoteResolveExtentLocked(const HostSurface *surface, int32_t x1, int32_t y1, uint32_t x2, uint32_t y2);
 // fc4-nx (2026-11-11): banjo_renut_grow_tested_depth; true if the depth target's view grows (from its next bind).
 bool GrowDepthForColorLocked(const HostSurface *depth, uint32_t width, uint32_t height);
+bool DepthGrowWithinBounds(const HostSurface *depth, uint32_t width, uint32_t height);  // fc4-nx (surfaces.cpp)
 
 // The surface no longer uses its target (guest D3DResource_Destroy); the
 // target is retired when no surface over its view remains.

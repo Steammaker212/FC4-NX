@@ -46,6 +46,7 @@
 void BanjoTlbTestTick();
 
 #include "cpu/banjo_enhancements.h"
+#include "renut_engine/gpu/sasrt_gpu_round.h"  // sasrt-nx (2026-11-08)
 
 namespace banjo::hot {
 void Report();  // app/src/cpu/banjo_hot_guest.cpp: at most once every 10 s
@@ -92,6 +93,15 @@ REXCVAR_DECLARE(bool, banjo_gpu_robustness_off);
 REXCVAR_DECLARE(bool, banjo_gpu_bool_spec);  // the same key for Renut's pipelines (package 27)
 REXCVAR_DECLARE(bool, banjo_gpu_blend_skip);  // likewise
 REXCVAR_DECLARE(bool, banjo_gpu_tess_grid);   // likewise
+// bangaio-nx (2026-10-29): the delta chain's switches (backend/queued.cpp), latched below.
+REXCVAR_DECLARE(bool, banjo_renut_snapshot_deltas);
+REXCVAR_DECLARE(bool, banjo_renut_snapshot_deltas_narrow);
+REXCVAR_DECLARE(bool, banjo_renut_snapshot_deltas_verify);
+REXCVAR_DECLARE(bool, banjo_renut_neon_compare);
+REXCVAR_DECLARE(bool, banjo_renut_capture_batches);
+REXCVAR_DECLARE(bool, banjo_renut_small_captures);
+REXCVAR_DECLARE(bool, banjo_renut_delta_masks);
+REXCVAR_DECLARE(bool, banjo_renut_delta_prefetch);
 
 // banjo-nx (2026-10-17, package 30): banjo_gpu_blend_skip under Renut's renderer, off. With it on, matched frames of
 // the intro cutscene on the PC (Vulkan) blurred what the depth of field keeps sharp (Kazooie, the radio) where the
@@ -172,6 +182,11 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_tess_spec, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-18): a pipeline that is not a tessellated draw's gives its vertex shader "
                     "the patch kind 0 as specialization constant 904: the tessellation code goes. No new pipelines. "
                     "Same pixels");
+REXCVAR_DEFINE_BOOL(banjo_gpu_fetch_spec, true, "Banjo/Enhancements",
+                    "deko3d renderer (banjo-nx 2026-10-31; vivapinata-nx 2026-11-03: this game's terrain): a tessellated draw "
+                    "gives its vertex shader its patch kind (constant 904) and the vertex types of its first four bound "
+                    "fetches (920-923): the other patch kinds' code and the fetch's format switch go. New pipelines, kept in "
+                    "the DKSH cache; until one is built the draw uses the generic one. A/B 69. Same pixels");
 REXCVAR_DEFINE_BOOL(banjo_deko3d_vs_outputs, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-18): a pipeline's vertex shader writes only the outputs its pixel shader "
                     "reads (none for depth-only draws: the shadow maps), specialization constant 905: the others and "
@@ -349,12 +364,48 @@ REXCVAR_DEFINE_BOOL(banjo_renut_depth_words_lazy, true, "Banjo/Enhancements",
                     "the emulator route: the depth of field's, 1 of 5 resolves a frame; the shadow maps' never), and "
                     "in the first 300 resolves of each. A read of words not written is served by writing them then "
                     "from the unchanged source; the 10 s depth resolve line counts both. Same pixels");
+REXCVAR_DEFINE_BOOL(vivapinata_depth_resolve_skip_unread, false, "Banjo/Enhancements",
+                    "vivapinata-nx (2026-11-12, NOT exact in principle, off; A/B 156): a depth resolve of a "
+                    "multisampled target into a destination nothing has read yet is not drawn. The first time anything "
+                    "reads such a destination (sampled, or through its words) its resolve is drawn then (from the "
+                    "target's newer content if it has changed since: that once not the same pixels) and every later "
+                    "one. For a game that leaves depth resolves unread (Viva Pinata samples its copies: nothing to skip)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_depth_handover, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-19, GPU): a depth resolve of a whole depth target into a texture of its "
                     "size that needs no words is not drawn: the texture is sampled from the target's image until the "
                     "target is bound again (then the resolve is drawn after all), and at the target's next whole clear "
                     "the texture takes that image and the target another. The shadow maps, resolved and cleared once a "
                     "frame, are never copied. The float a resolve writes is the depth it loads: same pixels");
+// kameo-nx (2026-11-03, the GPU round from the third console run; docs/kameo-notes.md).
+REXCVAR_DEFINE_BOOL(banjo_deko3d_color_handover, true, "Banjo/Enhancements",
+                    "deko3d renderer: a whole colour resolve into a texture of its size and format is not drawn: the "
+                    "texture is sampled from the target's image until a draw writes the target (then it is drawn after "
+                    "all), and at the target's next whole clear the texture takes that image and the target another. "
+                    "Kameo's 512x512 render-to-texture loop, resolve-and-clear 12 times a frame, is never copied. Every "
+                    "texel is the one the copy would write: same pixels. About 20 MB of GPU memory more");
+REXCVAR_DEFINE_BOOL(banjo_deko3d_scanout_handover, true, "Banjo/Enhancements",
+                    "deko3d renderer: the frame's last resolve, left in the target's image (banjo_deko3d_color_handover), "
+                    "is scanned out from there, not copied first. Same pixels");
+REXCVAR_DEFINE_BOOL(banjo_deko3d_depth_handover_sampled, true, "Banjo/Enhancements",
+                    "deko3d renderer: a draw that writes neither depth nor stencil samples a depth resolve from the image "
+                    "of its own depth target, which it only tests, instead of having the resolve drawn first. Kameo draws "
+                    "2 full-screen depth resolves a frame for this. Same pixels: the image does not change in that draw");
+REXCVAR_DEFINE_BOOL(banjo_deko3d_depth_read_layout, true, "Banjo/Enhancements",
+                    "deko3d renderer: a depth target just sampled stays in the read layout while draws that write neither "
+                    "depth nor stencil use it: no barrier each way between them. Same pixels");
+REXCVAR_DEFINE_BOOL(banjo_deko3d_resolve_keeps_target, true, "Banjo/Enhancements",
+                    "deko3d renderer: a colour resolve that draws nothing leaves the render targets bound. Same pixels");
+REXCVAR_DEFINE_BOOL(banjo_renut_present_no_pow, true, "Banjo/Enhancements",
+                    "The scan-out skips its pow at an output gamma of 1. Its inputs are 8-bit values and its output is "
+                    "8-bit, so the result rounds the same: same pixels");
+REXCVAR_DEFINE_BOOL(banjo_renut_present_texel_load, true, "Banjo/Enhancements",
+                    "The scan-out loads the texel when the frame covers the output one to one, instead of filtering at "
+                    "its centre: same pixels");
+REXCVAR_DEFINE_BOOL(banjo_renut_gamma_upload_once, true, "Banjo/Enhancements",
+                    "The game's gamma ramp is copied to its texture when it changes, and every frame only for the first "
+                    "300 (a frame's list can be dropped at start-up). The copy, every frame, cost a full GPU barrier "
+                    "before it and another with an L2 invalidate after it. Same pixels");
 REXCVAR_DEFINE_BOOL(banjo_deko3d_depth_handover_readonly, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-28, GPU block): a handed-over depth resolve (banjo_deko3d_depth_handover) "
                     "is not drawn when its target is bound again for draws that write neither depth nor stencil (the "
@@ -457,6 +508,11 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_compile_wait_boost, true, "Banjo/Enhancements",
                     "(appletSetCpuBoostMode FastLoad: CPU 1785 MHz, the GPU at 76.8 MHz, which has nothing new to do "
                     "while the frame waits), normal again the moment the compile is done. Background compiles and "
                     "those the pipeline prebuild waits for never boost. The deko3d report line counts the boosts");
+REXCVAR_DEFINE_BOOL(banjo_deko3d_fast_first_compile, true, "Banjo/Enhancements",
+                    "deko3d renderer (mk9-nx 2026-10-24; port 56): a shader compile a draw waits for (a generic variant "
+                    "missing from the DKSH cache; the game stopped) is a single back-end pass, about a quarter of a "
+                    "pixel shader's full compile, and is stored in the cache as it is. Background compiles stay full. "
+                    "false: every compile full");
 REXCVAR_DEFINE_BOOL(banjo_deko3d_barrier_merge, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-19, GPU): barriers recorded one after another with no GPU work between "
                     "them are emitted as one (the strongest wait, every invalidation) right before the next command "
@@ -608,7 +664,8 @@ REXCVAR_DEFINE_INT32(banjo_renut_ab_target, 0, "Banjo",
                      "banjo_renut_smaa (2026-10-21; was banjo_late_input_gpu until 36s). The part is "
                      "switched off and on every banjo_renut_ab_s seconds; the \"[renut A/B]\" line every 10 s gives "
                      "both halves' frame rate, render thread and GPU time")
-    .range(0, 127);  // banjo-nx (2026-10-27): was 19, which refused every target from 20 on; 2026-10-28: 127 (64, 65)
+    .range(0, 255);  // banjo-nx (2026-10-27): was 19, which refused every target from 20 on; 2026-10-28: 127 (64, 65);
+                     // sasrt-nx (2026-11-08): 255 (the third GPU round's targets, 120 and up)
 REXCVAR_DEFINE_INT32(banjo_renut_ab_s, 4, "Banjo", "Renut's renderer: the half-period of banjo_renut_ab_target, in seconds")
     .range(1, 60);
 REXCVAR_DEFINE_STRING(banjo_renut_ab_targets, "", "Banjo",
@@ -616,6 +673,94 @@ REXCVAR_DEFINE_STRING(banjo_renut_ab_targets, "", "Banjo",
                       "numbers (\"15,16\"); each in turn is switched off and on for one banjo_renut_ab_s period each, "
                       "the next one after, and the 10 s report has a \"[renut A/B]\" line for each with its halves "
                       "so far. One console run measures them all. Empty: banjo_renut_ab_target alone");
+// blur-nx (2026-11-10/11, port 76; its keys 211-221, 210 and 214 left out): the renderer fixes blur-nx sent to the base,
+// each with blur-nx's name, A/B number and default.
+REXCVAR_DEFINE_BOOL(blur_renut_expand_alias, true, "Banjo/Renut",
+                    "From blur-nx (2026-11-10, port 76; A/B 211): a resolve destination written as 16_EXPAND / "
+                    "16_16_EXPAND / 16_16_16_16_EXPAND and sampled through another header as 16_FLOAT / 16_16_FLOAT / "
+                    "16_16_16_16_FLOAT (or the other way) is the same data: the reference's texture cache reads both as "
+                    "half floats. Blur's 640x360 HDR downsample is resolved as one and read as the other (its bloom). Off: "
+                    "such a texture is made from guest memory, which the resolve never wrote")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(blur_renut_resolve_keep_dest, true, "Banjo/Renut",
+                    "From blur-nx (2026-11-10, port 76; A/B 212): a single-sampled resolve that covers part of an existing "
+                    "destination made from another format keeps that destination and writes its part with a draw that "
+                    "converts, as the console writes the resolve into the destination's own format. Blur resolves a 1x1 "
+                    "2_10_10_10 target into the corner of its 640x360 half-float image each frame: without this the image "
+                    "was made again (empty) and the post pass that reads last frame's image read nothing. Off: the "
+                    "destination is made again in the source's format (Renut's rule)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(blur_renut_occlusion_queries, true, "Banjo/Renut",
+                    "From blur-nx (2026-11-10/11, port 76; A/B 213): occlusion queries answered as the reference's GPU "
+                    "answers them. D3DQuery_Issue(END) writes 0xFFFFFEED into the query's sample counts and a ZPASS event "
+                    "the GPU replaces it with the counts at; Renut runs no GPU packets, so the counts never came and "
+                    "D3DQuery_GetData said \"not ready\" for ever (Blur's light glows were never drawn). On: GetData of an "
+                    "issued occlusion query finds its blocks where GetData reads them and writes what the emulated GPU "
+                    "writes (the SDK's command_processor.cpp, EVENT_WRITE_ZPD: zeroed, 1000 samples passed). Only for a "
+                    "game that registers its GetData (d3d/hooks/state.cpp, RENUT_D3DQUERY_GETDATA_HOOK); Beautiful "
+                    "Katamari links none. Off: Renut as it was")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(blur_renut_stack_surface_headers, true, "Banjo/Renut",
+                    "From blur-nx (2026-11-10, port 76; A/B 215): a render target or depth surface whose header is on the "
+                    "stack (a temporary D3DSurface the game builds for one clear and resolve) keeps the header words as "
+                    "they were when the game bound it, per queued or recorded operation: the render thread reads surface "
+                    "headers later, when the stack has been reused (Blur's 640x360 motion-blur source read as an empty "
+                    "1x1 surface: no motion blur, the frame darkened by the composite). Off: the header read at replay")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(blur_renut_sample_grid_resolve, true, "Banjo/Renut",
+                    "From blur-nx (2026-11-10, port 76; A/B 216): a 4x multisampled surface over the EDRAM of a "
+                    "single-sampled one of the same format and twice its pitch (the same sample grid: each 2x2 block of "
+                    "the big surface's pixels is one pixel's four samples; 2x: 1x2) resolves as the console does, the box "
+                    "of the big surface when that was drawn last. Blur makes its 640x360 half-size scene (the motion "
+                    "blur's and the light trails' source) this way from its 1280x720 post target. Off: the view's own "
+                    "target (black)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(blur_renut_surface_size_guard, true, "Banjo/Renut",
+                    "From blur-nx (2026-11-10, port 76; A/B 217): a surface header that reads wider or taller than 8192 "
+                    "(no Xbox 360 target is) makes no host target: the header is not one (Blur's temporary surfaces on "
+                    "the stack, read after the stack was reused, came out as 12120x26733 and the like; in Ryujinx each "
+                    "failed allocation set off a memory emergency). Off: Renut tries")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// renut-ultimate (2026-11-11, port 77; the user's rule: a key that breaks graphics in a specific game is off by
+// default): vivapinata-nx's fade frames (a clear through another layout at the same EDRAM base, which covers every tile
+// of the mask's target) came out 5-8 % white with this on, 0 % off as on the SDK's emulated GPU. blur-nx sets it true.
+REXCVAR_DEFINE_BOOL(blur_renut_wipe_overwritten, false, "Banjo/Renut",
+                    "From blur-nx (2026-11-10, port 76; A/B 218): vivapinata-nx's EDRAM wipe (a clear through another "
+                    "layout, applied at the wiped target's next resolve when nothing wrote it since) is left out when "
+                    "another target over the same EDRAM tiles was drawn or cleared after the wipe: on the console that "
+                    "write is in the EDRAM the resolve reads; and a clear wipes a target only when it fills every one of "
+                    "its tiles (exact tile spans). Blur clears its 640x360 view, draws the scene through the 1280x720 one "
+                    "and resolves the 640x360 view: the wipe blackened the frame. Off: as vivapinata-nx wrote it")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(blur_renut_resolve_exp_bias, true, "Banjo/Renut",
+                    "From blur-nx (2026-11-10, port 76; A/B 219): a colour resolve's exponent bias, as the console "
+                    "applies it: the Resolve flags' top six bits (D3DRESOLVE_EXPONENTBIAS, signed; D3D puts them in "
+                    "RB_COPY_DEST_INFO's copy_dest_exp_bias, which the SDK's resolve applies) scale the colour by 2^bias. "
+                    "Renut copied without it while sasrt_renut_texture_exp_adjust applies the fetch's exponent adjust "
+                    "that undoes it: Blur resolves its light-glow chain with +11 and reads it with -11, so the glows were "
+                    "2048 times too dim. Off: no bias")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(blur_renut_ms_slice_resolve, true, "Banjo/Renut",
+                    "From blur-nx (2026-11-11, port 76; A/B 221): a multisampled resolve into a slice (a cube face, an "
+                    "array layer) or a volume's depth other than 0 goes through a single-sampled staging image and a "
+                    "copy into that slice. plume's region resolve has no slice: every face landed in face 0. Blur renders "
+                    "its 256x256 environment cube 4x and resolves the six faces: five were black. Off: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// renut-ultimate (2026-11-11, port 86; the user's rule: a key that breaks graphics in a specific game is off by default):
+// on the console (deko3d) it drew a band of garbage tiles over the top 960x48 pixels of vivapinata-nx's title screen
+// (12x3 EDRAM tiles of 80x16, dark scrambled scene content), at first entry and after every attract fly-through; off
+// (alone or with ports 75-76's other keys), no strip; the PC (D3D12) shows none either way, so it is the deko3d side
+// (port 76 added the multisampled source's bind there, never run before). blur-nx sets it true.
+REXCVAR_DEFINE_BOOL(blur_renut_edram_inherit, false, "Banjo/Renut",
+                    "From blur-nx (2026-11-11, port 76; A/B 220): before a draw that keeps part of its target (a write "
+                    "mask without every channel, or blending), the target takes what other views wrote over its EDRAM "
+                    "tiles since its own last write, through the console's tile and sample layout "
+                    "(edram_inherit_ps.hlsl). On the console every view of the same EDRAM sees one memory; here each view "
+                    "is its own host target. Blur draws its environment panorama's RGB through a view of a target cleared "
+                    "to alpha 1: without it the view's alpha was whatever its own host target last held (the ground and "
+                    "car about half as bright, the rear window black). A copy of the target each time (Blur: about 1.4 "
+                    "a frame). Off: each view keeps only what it drew")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_push_point_only, true, "Banjo/Enhancements",
                     "Renut's renderer (Vulkan): with the constants in uniform buffers, the push constant (the three "
                     "constant addresses) is read only by the point sprites' geometry shader, so only point-list draws "
@@ -721,6 +866,7 @@ namespace banjo::renut_gpu {
 
 // banjo_renut_shared_dedupe's counts (render thread), read by the [renut] report (game thread).
 std::atomic<uint64_t> g_shared_reused{0}, g_shared_uploaded{0};
+uint64_t g_ab_draws = 0;  // sasrt-nx (2026-11-09; port 54): every draw (CountSharedConstants), for the A/B halves
 // banjo_renut_exact_streams' counts and banjo_renut_memory_policy's evictions, for the same report.
 std::atomic<uint64_t> g_exact_checks{0}, g_exact_bytes{0}, g_exact_stale{0}, g_late_stale{0}, g_reserve_evicted{0};
 std::atomic<uint64_t> g_cache_refused{0}, g_cache_pressure_bytes{0};
@@ -741,6 +887,8 @@ std::atomic<uint64_t> g_ui_depth[2]{};       // internal resolution: UI depth ta
 std::atomic<uint64_t> g_resolves_skipped[2];  // banjo_renut_resolve_skip (2026-10-19): colour, depth
 std::atomic<uint64_t> g_words_lazy[3];  // banjo_renut_depth_words_lazy: not written, written late, read stale
 std::atomic<uint64_t> g_handover[10];   // banjo_deko3d_depth_handover (CountHandOver); [6] h4's binds that kept it,
+std::atomic<uint64_t> g_color_handover[10];  // kameo-nx (2026-11-03): CountColorHandOver
+std::atomic<uint64_t> g_color_not_left[5];   // kameo-nx (2026-11-03): CountColorNotLeft
                                         // [7-9] drawn after all by: a depth-writing draw's bind, a sample while bound, other
 std::atomic<uint64_t> g_fetch_misaligned[2];  // 2026-10-20: draws checked, draws off 16 bytes (CountFetchAlignment)
 std::atomic<uint64_t> g_device_swizzle[2];  // 2026-10-20: binds through the device's swizzle, frames with one
@@ -758,6 +906,7 @@ std::atomic<uint64_t> g_kick_submit[4];      // lists submitted at a kick, range
 std::atomic<uint64_t> g_pushed[4];      // banjo_deko3d_push_constants: float bytes, shared bytes, draws, verify misses
 std::atomic<uint64_t> g_depth_float_sampled{0};  // 2026-10-18 census
 std::atomic<uint64_t> g_words_viewed{0}, g_words_copied{0};  // banjo_gpu_depth_words_view (package 28)
+std::atomic<uint64_t> g_depth_resolve_skip[3]{};  // vivapinata-nx (2026-11-12, vivapinata_depth_resolve_skip_unread)
 // banjo_gpu_bool_spec's: draws with specialised bools, of them drawn with the generic pipeline, specialised built.
 std::atomic<uint64_t> g_bool_draws{0}, g_bool_generic{0}, g_bool_built{0};
 // banjo_gpu_tess_grid's: the corners the per-corner form would shade, and the grid's vertices.
@@ -838,6 +987,7 @@ struct Stats {
     uint64_t game_frames = 0, render_frames = 0, gpu_frames = 0;
     double render_ms = 0.0, gpu_ms = 0.0, seconds = 0.0;
     double cpu_ms = 0.0;  // banjo-nx (2026-10-28): every registered thread's CPU time in the half (Switch)
+    uint64_t draws = 0;   // sasrt-nx (2026-11-09; port 54): the half's draws (g_ab_draws)
   };
   Half total, halves[2];   // halves[1]: the part on, [0]: off
   int half = 1;            // the half now running (the render thread applies it)
@@ -845,7 +995,7 @@ struct Stats {
   // banjo-nx (2026-10-20, banjo_renut_ab_targets): the list's halves by target, and the place in it.
   // banjo-nx (2026-10-27): 64 (targets 32-40 exist; AbTargets dropped them at 32). 2026-10-28: 128 (target 64, A/B of the
   // night_gpu packages' renut_ab.toml, was dropped silently at 64: the same trap again; 65 the host packets).
-  Half by_target[128][2];
+  Half by_target[256][2];  // sasrt-nx (2026-11-08): 256 (targets up to 255)
   uint32_t cycle = 0;
   std::chrono::steady_clock::time_point half_start{};
   uint64_t cpu_mark = 0;  // banjo-nx (2026-10-28): TotalThreadTicks at the half's start
@@ -932,12 +1082,57 @@ const char *AbName(int target) {
   case 68: return "no pipeline read for the provisional check while none is provisional (banjo_deko3d_provisional_count)";
   // katamari-nx (2026-10-30): Beautiful Katamari's CPU items (cpu/hot/banjo_hand_natives.h, cpu/banjo_hot_guest.h).
   case 69: return "Katamari's hand-written matrix natives (katamari_hand_matrix_*; off half: the generated copies)";
+  case 83: return "tessellated draws' patch kind and vertex fetch types as constants (banjo_gpu_fetch_spec; 69 in vivapinata-nx and banjo-nx)";
   case 70: return "the localized copies of the hot functions (localized.txt; off half: the generated originals)";
-  case 71: return "banjo_deko3d_barrier_lean (no texture-cache invalidation before writes; Renut's read-to-read transitions)";
-  case 72: return "banjo_deko3d_barrier_merge";
-  case 73: return "banjo_deko3d_draw_resolves (off half: copied)";
-  case 74: return "banjo_deko3d_discard_clears";
-  default: return "none";
+  // bangaio-nx (2026-10-29): the missile storm round.
+  case 71: return "a vertex range's stream cache entry made at its second sighting (banjo_renut_stream_second_sighting)";
+  case 72: return "non-indexed quad lists drawn with one index buffer made once (banjo_renut_quad_indices)";
+  case 80: return "point sprites pushed and on the fast path on deko3d (banjo_renut_point_fast_draw; 69 in bangaio-nx)";
+  case 81: return "a delta's changed chunks found a run at a time with NEON masks (banjo_renut_delta_masks; 73 in bangaio-nx)";
+  case 82: return "deltas copied at their size into captures the pool keeps up to 8,192 (banjo_renut_small_captures; 70 in bangaio-nx)";
+  // kameo-nx (2026-11-03): the GPU round (docs/kameo-notes.md).
+  case 73: return "colour resolves left in the target's image (banjo_deko3d_color_handover)";
+  case 74: return "the frame's last resolve scanned out from the target's image (banjo_deko3d_scanout_handover)";
+  case 75: return "a depth resolve sampled from the depth target a draw only tests (banjo_deko3d_depth_handover_sampled)";
+  case 76: return "a sampled depth target left in the read layout for draws that do not write it (banjo_deko3d_depth_read_layout)";
+  case 77: return "a resolve that draws nothing leaves the targets bound (banjo_deko3d_resolve_keeps_target)";
+  case 78: return "no pow in the scan-out at an output gamma of 1 (banjo_renut_present_no_pow)";
+  case 79: return "the scan-out loads the texel at one to one (banjo_renut_present_texel_load)";
+  case 84: return "a queued draw prefetches the delta's device and shadow lines (banjo_renut_delta_prefetch; 74 in bangaio-nx)";
+  // vivapinata-nx (2026-11-11, port 87; its number, 85 being its own vivapinata_worker_idle_wait, not in the base).
+  case 86: return "a tile's command buffer run and its twin replayed once for both tiles (vivapinata_tiles_once; off half: once per tile)";
+  // vivapinata-nx (2026-11-12, port 88; its number).
+  case 87: return "a resolve of an unchanged multisampled target copied from the destination it was resolved into (vivapinata_resolve_from_sibling; off half: resolved again)";
+  // vivapinata-nx (2026-11-12, port 91; its number).
+  case 89: return "the scan-out's gamma ramp read from a 256 x 256 table of its entries, two fetches a pixel (vivapinata_present_lut; off half: three)";
+  // vivapinata-nx (2026-11-12, port 94; its number since its commit 7502c604: 90-145 are sasrt::gpu_round's items,
+  // kAbBase + item, so 90's off half also switched sasrt_gpu_skip_inert_draws off).
+  case 150: return "the shader round's GLSL passes in the pixel shaders, constant 975 (vivapinata_shader_round; off half: 975 = 0, the code as before them)";
+  // vivapinata-nx (2026-11-12, port 115; its number).
+  case 156: return "depth resolves nothing has read left out until something does (vivapinata_depth_resolve_skip_unread; NOT exact in principle; off half: drawn)";
+  case 152: return "the pixel shaders' alpha test moved up ahead of the colour arithmetic, constant 977 = 1 (vivapinata_shader_earlykill; off half: the test last)";
+  case 151: return "the pixel shaders without Renut's early alpha test, constant 976 = 0 (vivapinata_shader_noearly; off half: the test as before)";
+  // blur-nx (2026-11-10/11, port 76; its keys, the same numbers; 210 and 214 not ported).
+  case 211: return "an EXPAND resolve sampled as its FLOAT twin through the resolve's texture (blur_renut_expand_alias)";
+  case 212: return "a partial resolve keeps a destination of another format and converts (blur_renut_resolve_keep_dest)";
+  case 213: return "occlusion queries answered as the reference's GPU does (blur_renut_occlusion_queries)";
+  case 215: return "stack surface headers kept as bound (blur_renut_stack_surface_headers)";
+  case 216: return "a 4x view of a 1x surface resolves as its 2x2 box (blur_renut_sample_grid_resolve)";
+  case 217: return "no host target for a surface header over 8192 wide or tall (blur_renut_surface_size_guard)";
+  case 218: return "an EDRAM wipe written over through another view is left out (blur_renut_wipe_overwritten)";
+  case 219: return "a colour resolve's exponent bias applied (blur_renut_resolve_exp_bias)";
+  case 220: return "a target kept in part takes what other views wrote over its EDRAM (blur_renut_edram_inherit)";
+  case 221: return "a multisampled resolve into a slice other than 0 goes through staging (blur_renut_ms_slice_resolve)";
+  // fc4-nx (2026-11-11; 71-74 there, renumbered past the base's own targets).
+  case 230: return "banjo_deko3d_barrier_lean (no texture-cache invalidation before writes; Renut's read-to-read transitions)";
+  case 231: return "banjo_deko3d_barrier_merge";
+  case 232: return "banjo_deko3d_draw_resolves (off half: copied)";
+  case 233: return "banjo_deko3d_discard_clears";
+  default: {
+    // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
+    const char *name = sasrt::gpu_round::AbName(target);
+    return name ? name : "none";
+  }
   }
 }
 
@@ -961,10 +1156,10 @@ const std::vector<int> &AbTargets() {
         n = n * 10 + (c - '0');
         digit = true;
       } else {
-        if (digit && n > 0 && n < 128)  // banjo-nx (2026-10-27): was 32, which dropped targets 32-40 silently; 128 now
+        if (digit && n > 0 && n < 256)  // banjo-nx (2026-10-27): was 32, which dropped targets 32-40 silently; sasrt-nx: 256
           v.push_back(n);
-        else if (digit && n >= 128)
-          REXLOG_WARN("[renut] banjo_renut_ab_targets: target {} is past the last one (127): left out", n);
+        else if (digit && n >= 256)
+          REXLOG_WARN("[renut] banjo_renut_ab_targets: target {} is past the last one (255): left out", n);
         n = 0;
         digit = false;
       }
@@ -984,6 +1179,7 @@ int AbTargetLocked() {
 // Render thread: the part as the half says.
 void AbApply(int target, bool on) {
   g_ab_off.store(on ? 0 : target, std::memory_order_relaxed);
+  sasrt::gpu_round::ApplyPlume();  // sasrt-nx (2026-11-08): the GPU round's plume items follow the half
   if (target == 26)  // banjo-nx (2026-10-26): read by every setter, so a plain flag (d3d_native.h)
     renut::gpu::native::g_touch_compare = on && REXCVAR_GET(banjo_renut_touch_compare);
   if (target == 27)
@@ -996,9 +1192,9 @@ void AbApply(int target, bool on) {
   const bool clears = REXCVAR_GET(banjo_deko3d_discard_clears);
   plume::Deko3DSetTextureSkip(skip && (on || target != 39));  // banjo-nx (2026-10-27): plume's flag
   plume::Deko3DSetProvisionalCount(count && (on || target != 68));  // banjo-nx (2026-10-28): plume's flag
-  plume::Deko3DSetLeanBarriers(lean && (on || target != 71));
-  plume::Deko3DSetMergeBarriers(merge && (on || target != 72));
-  plume::Deko3DSetDiscardClears(clears && (on || target != 74));
+  plume::Deko3DSetLeanBarriers(lean && (on || target != 230));
+  plume::Deko3DSetMergeBarriers(merge && (on || target != 231));
+  plume::Deko3DSetDiscardClears(clears && (on || target != 233));
 #endif
   if (target == 1) {
     plume::SetVulkanPreciseBarriers(on && g_precise_barriers_on);
@@ -1049,6 +1245,7 @@ void StatsGameFrame() {
         to.gpu_ms += from.gpu_ms;
         to.seconds += from.seconds;
         to.cpu_ms += from.cpu_ms;
+        to.draws += from.draws;  // sasrt-nx (2026-11-09; port 54)
         g_stats.halves[h] = {};
       }
       ++g_stats.cycle;
@@ -1118,6 +1315,8 @@ void StatsGameFrame() {
     REXLOG_INFO("[renut] {}", fd);
   if (const std::string ta = ::renut::gpu::TextureAnswersReport(); !ta.empty())  // banjo-nx (2026-10-27)
     REXLOG_INFO("[renut] {}", ta);
+  if (const std::string dd = ::renut::gpu::DroppedDrawsReport(); !dd.empty())  // halo3-nx (2026-11-03)
+    REXLOG_WARN("[renut] {}", dd);
   if (const std::string dk = ::renut::gpu::DrawKindsReport(); !dk.empty())  // banjo-nx (2026-10-27)
     REXLOG_INFO("[renut] {}", dk);
   if (const std::string ss = ::renut::gpu::StateSourceReport(); !ss.empty())  // banjo-nx (2026-10-26)
@@ -1167,12 +1366,19 @@ void StatsGameFrame() {
   if (target && !AbTargets().empty()) {
     // banjo-nx (2026-10-20, banjo_renut_ab_targets): each listed target's whole periods so far.
     auto line = [](const Stats::Half &h) {
-      return fmt::format("{:.2f} fps, render thread {:.2f} ms a frame, GPU {:.2f} ms a frame ({:.0f} s){}",
+      return fmt::format("{:.2f} fps, render thread {:.2f} ms a frame, GPU {:.2f} ms a frame ({:.0f} s){}{}",
                          h.seconds > 0.0 ? double(h.game_frames) / h.seconds : 0.0,
                          h.render_frames ? h.render_ms / double(h.render_frames) : 0.0,
                          h.gpu_frames ? h.gpu_ms / double(h.gpu_frames) : 0.0, h.seconds,
                          h.cpu_ms > 0.0 && h.game_frames
                              ? fmt::format(", CPU {:.1f} ms a frame (all threads)", h.cpu_ms / double(h.game_frames))
+                             : std::string(),
+                         // sasrt-nx (2026-11-09; port 54): the half's load, so halves that caught different
+                         // scenes can be compared per draw
+                         h.render_frames && h.draws
+                             ? fmt::format(", {:.0f} draws a frame, render thread {:.2f} us a draw",
+                                           double(h.draws) / double(h.render_frames),
+                                           1000.0 * h.render_ms / double(h.draws))
                              : std::string());
     };
     for (const int listed : AbTargets()) {
@@ -1185,12 +1391,19 @@ void StatsGameFrame() {
   } else if (target) {
     const Stats::Half &on = g_stats.halves[1], &off = g_stats.halves[0];
     auto line = [](const Stats::Half &h) {
-      return fmt::format("{:.2f} fps, render thread {:.2f} ms a frame, GPU {:.2f} ms a frame ({:.0f} s){}",
+      return fmt::format("{:.2f} fps, render thread {:.2f} ms a frame, GPU {:.2f} ms a frame ({:.0f} s){}{}",
                          h.seconds > 0.0 ? double(h.game_frames) / h.seconds : 0.0,
                          h.render_frames ? h.render_ms / double(h.render_frames) : 0.0,
                          h.gpu_frames ? h.gpu_ms / double(h.gpu_frames) : 0.0, h.seconds,
                          h.cpu_ms > 0.0 && h.game_frames
                              ? fmt::format(", CPU {:.1f} ms a frame (all threads)", h.cpu_ms / double(h.game_frames))
+                             : std::string(),
+                         // sasrt-nx (2026-11-09; port 54): the half's load, so halves that caught different
+                         // scenes can be compared per draw
+                         h.render_frames && h.draws
+                             ? fmt::format(", {:.0f} draws a frame, render thread {:.2f} us a draw",
+                                           double(h.draws) / double(h.render_frames),
+                                           1000.0 * h.render_ms / double(h.draws))
                              : std::string());
     };
     REXLOG_INFO("[renut A/B] {} (target {}): on {}; off {}", AbName(target), target, line(on), line(off));
@@ -1209,6 +1422,9 @@ void StatsGameFrame() {
               g_kind_depth_plain.exchange(0, std::memory_order_relaxed),
               g_depth_only_draws.exchange(0, std::memory_order_relaxed),
               g_kind_nothing.exchange(0, std::memory_order_relaxed), g_kind_partial.exchange(0, std::memory_order_relaxed));
+  REXLOG_INFO("{}", sasrt::gpu_round::Report());  // sasrt-nx (2026-11-08): the GPU round's counts
+  // sasrt-nx (2026-11-11, port 82; its GPU list's rows 1, 2 and 4; UNTESTED): whether this game hits them at all.
+  REXLOG_INFO("{}", sasrt::gpu_round::UntestedReport());
   REXLOG_INFO("[renut] depth resolve words: {} binds through the resolve's own texture (banjo_gpu_depth_words_view), "
               "{} with the copy (made only when resolved since); {} binds of a depth resolve's float target; {} colour "
               "resolves drawn (banjo_deko3d_draw_resolves); resolves of an unchanged source not done again "
@@ -1222,6 +1438,13 @@ void StatsGameFrame() {
               g_words_lazy[0].exchange(0, std::memory_order_relaxed),
               g_words_lazy[1].exchange(0, std::memory_order_relaxed),
               g_words_lazy[2].exchange(0, std::memory_order_relaxed));
+  // vivapinata-nx (2026-11-12, port 115): while vivapinata_depth_resolve_skip_unread is on.
+  if (REXCVAR_GET(vivapinata_depth_resolve_skip_unread))
+    REXLOG_INFO("[renut] depth resolves nothing had read (vivapinata_depth_resolve_skip_unread): {} left out; read "
+                "later: {} drawn then from an unchanged source, {} from newer content or not at all",
+                g_depth_resolve_skip[0].exchange(0, std::memory_order_relaxed),
+                g_depth_resolve_skip[1].exchange(0, std::memory_order_relaxed),
+                g_depth_resolve_skip[2].exchange(0, std::memory_order_relaxed));
   // banjo-nx (2026-10-21): how many frames had SMAA (banjo_renut_smaa), against the game frames of the line above.
   if (REXCVAR_GET(banjo_renut_smaa))
     REXLOG_INFO("[renut] SMAA (banjo_renut_smaa, quality {}, threshold {:.3f}): {} frames", SmaaQuality(),
@@ -1347,6 +1570,22 @@ void StatsGameFrame() {
                 g_handover[6].exchange(0, std::memory_order_relaxed), g_handover[7].exchange(0, std::memory_order_relaxed),
                 g_handover[8].exchange(0, std::memory_order_relaxed), g_handover[9].exchange(0, std::memory_order_relaxed));
   }
+  // kameo-nx (2026-11-03): the colour hand-over's own line.
+  if (ColorHandOverOn()) {
+    REXLOG_INFO("[renut] colour hand-over (banjo_deko3d_color_handover): {} resolves not drawn, {} binds of a target's "
+                "image, {} images taken at a whole clear; {} drawn after all ({} from a taken image); {} lost; drawn after "
+                "all for: a draw writing the target {}, a draw sampling it with the target bound {}, other {}; drawn "
+                "at once: part of the target into another size {}, part into its size {}, whole into another size {}, "
+                "a texture with levels {}, format or kind {}",
+                g_color_handover[0].exchange(0, std::memory_order_relaxed), g_color_handover[1].exchange(0, std::memory_order_relaxed),
+                g_color_handover[2].exchange(0, std::memory_order_relaxed), g_color_handover[3].exchange(0, std::memory_order_relaxed),
+                g_color_handover[4].exchange(0, std::memory_order_relaxed), g_color_handover[5].exchange(0, std::memory_order_relaxed),
+                g_color_handover[7].exchange(0, std::memory_order_relaxed), g_color_handover[8].exchange(0, std::memory_order_relaxed),
+                g_color_handover[9].exchange(0, std::memory_order_relaxed),
+                g_color_not_left[0].exchange(0, std::memory_order_relaxed), g_color_not_left[1].exchange(0, std::memory_order_relaxed),
+                g_color_not_left[2].exchange(0, std::memory_order_relaxed), g_color_not_left[3].exchange(0, std::memory_order_relaxed),
+                g_color_not_left[4].exchange(0, std::memory_order_relaxed));
+  }
   // The generated code's self-checks (their "[verify]" line and any DIFFERENCE): banjo-nx's renderer reports them
   // in its own 10 s report; with Renut's renderer nobody did (package 27).
   banjo::CodegenChecksReport(static_cast<int>(since + 0.5));
@@ -1364,6 +1603,11 @@ void StatsRenderThreadFrame(double busy_ms) {
     g_stats.total.render_ms += busy_ms;
     ++g_stats.halves[g_stats.half].render_frames;
     g_stats.halves[g_stats.half].render_ms += busy_ms;
+    {  // sasrt-nx (2026-11-09; port 54): the frame's draws to its half (this runs on the render thread, which counts them)
+      static uint64_t last_draws = 0;
+      g_stats.halves[g_stats.half].draws += g_ab_draws - last_draws;
+      last_draws = g_ab_draws;
+    }
     target = AbTargetLocked();
     half = g_stats.half;
     // banjo-nx (2026-10-20, banjo_renut_ab_targets): a new target applies too (its half may be the last one's).
@@ -1414,7 +1658,7 @@ bool Deko3DGpuRegionOn() { return REXCVAR_GET(banjo_deko3d_gpu_region); }
 uint32_t Deko3DGpuRegionMaxMb() { return uint32_t(REXCVAR_GET(banjo_deko3d_gpu_region_max_mb)); }
 bool Deko3DBarrierMergeOn() { return REXCVAR_GET(banjo_deko3d_barrier_merge); }
 bool Deko3DBarrierLeanOn() {
-  return REXCVAR_GET(banjo_deko3d_barrier_lean) && g_ab_off.load(std::memory_order_relaxed) != 71;
+  return REXCVAR_GET(banjo_deko3d_barrier_lean) && g_ab_off.load(std::memory_order_relaxed) != 230;
 }
 bool Deko3DVtxDedupeOn() { return REXCVAR_GET(banjo_deko3d_vtx_dedupe); }
 bool Deko3DTextureSkipOn() { return REXCVAR_GET(banjo_deko3d_texture_skip); }  // banjo-nx (2026-10-27)
@@ -1511,6 +1755,7 @@ int Deko3DCompileCore() {
 }
 int Deko3DCompilePriority() { return REXCVAR_GET(banjo_deko3d_compile_priority); }
 bool Deko3DCompileWaitBoostOn() { return REXCVAR_GET(banjo_deko3d_compile_wait_boost); }
+bool Deko3DFastFirstCompileOn() { return REXCVAR_GET(banjo_deko3d_fast_first_compile); }  // port 56
 bool Deko3DAsyncCacheReadsOn() { return REXCVAR_GET(banjo_deko3d_async_cache_reads); }
 int Deko3DBackgroundCompileShare() {
   return std::clamp<int32_t>(REXCVAR_GET(banjo_deko3d_background_compile_share), 1, 100);
@@ -1553,9 +1798,7 @@ void CountRingPublished(uint64_t bytes) {
   g_ring_published.store(g_ring_published.load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
 }
 
-void CountPushedConstants(uint64_t bytes, int what) {
-  g_pushed[what].store(g_pushed[what].load(std::memory_order_relaxed) + bytes, std::memory_order_relaxed);
-}
+// CountPushedConstants is inline in banjo_renut_tuning.h since port 54 (sasrt-nx's RT4).
 
 void CountFetchAlignment(bool aligned) {
   Bump(g_fetch_misaligned[0], 1);
@@ -1574,6 +1817,103 @@ void CountDeviceSwizzle(uint32_t frame) {
   Bump(g_device_swizzle[0], 1);
   if (g_device_swizzle_frame.exchange(frame, std::memory_order_relaxed) != frame)
     Bump(g_device_swizzle[1], 1);
+}
+
+namespace {
+template <int kTarget>
+[[gnu::always_inline]] inline bool KeyOn(bool key) {
+  return key && g_ab_off.load(std::memory_order_relaxed) != kTarget;
+}
+}  // namespace
+bool ColorHandOverOn() {
+  static const bool on = REXCVAR_GET(banjo_deko3d_color_handover);
+  return KeyOn<73>(on);
+}
+// blur-nx (2026-11-10, port 76; its key 211): ResolvedAlias's EXPAND / FLOAT pairs (render/textures.cpp).
+bool ExpandAliasOn() {
+  static const bool on = REXCVAR_GET(blur_renut_expand_alias);
+  return KeyOn<211>(on);
+}
+// blur-nx (2026-11-10, port 76; its key 212): ResolveTarget's kept destination and the converting draw (textures.cpp,
+// draw.cpp).
+bool ResolveKeepDestOn() {
+  static const bool on = REXCVAR_GET(blur_renut_resolve_keep_dest);
+  return KeyOn<212>(on);
+}
+// blur-nx (2026-11-10, port 76; its key 213): D3DQuery_GetData's answer (d3d/hooks/state.cpp AnswerOcclusionQuery).
+bool OcclusionQueriesOn() {
+  static const bool on = REXCVAR_GET(blur_renut_occlusion_queries);
+  return KeyOn<213>(on);
+}
+// blur-nx (2026-11-10, port 76; its key 215): render/surfaces.cpp CaptureStackHeaders, NoteSurfaceHeader.
+bool StackSurfaceHeadersOn() {
+  static const bool on = REXCVAR_GET(blur_renut_stack_surface_headers);
+  return KeyOn<215>(on);
+}
+// blur-nx (2026-11-10, port 76; its key 216): render/draw.cpp's sample-grid resolve.
+bool SampleGridResolveOn() {
+  static const bool on = REXCVAR_GET(blur_renut_sample_grid_resolve);
+  return KeyOn<216>(on);
+}
+// blur-nx (2026-11-10, port 76; its key 217): render/surfaces.cpp GetHostSurfaceSlow.
+bool SurfaceSizeGuardOn() {
+  static const bool on = REXCVAR_GET(blur_renut_surface_size_guard);
+  return KeyOn<217>(on);
+}
+// blur-nx (2026-11-10, port 76; its key 218): render/draw.cpp ResolveStateLocked's EDRAM wipe, surfaces.cpp
+// ColorEdramWipedLocked.
+bool WipeOverwrittenOn() {
+  static const bool on = REXCVAR_GET(blur_renut_wipe_overwritten);
+  return KeyOn<218>(on);
+}
+// blur-nx (2026-11-10, port 76; its key 219): render/draw.cpp ResolveStateLocked's exponent bias.
+bool ResolveExpBiasOn() {
+  static const bool on = REXCVAR_GET(blur_renut_resolve_exp_bias);
+  return KeyOn<219>(on);
+}
+// blur-nx (2026-11-11, port 76; its key 221): render/draw.cpp ResolveStateLocked's multisampled slice resolves.
+bool MsSliceResolveOn() {
+  static const bool on = REXCVAR_GET(blur_renut_ms_slice_resolve);
+  return KeyOn<221>(on);
+}
+// blur-nx (2026-11-11, port 76; its key 220): render/draw.cpp InheritEdramBeforeDrawLocked.
+bool EdramInheritOn() {
+  static const bool on = REXCVAR_GET(blur_renut_edram_inherit);
+  return KeyOn<220>(on);
+}
+bool ScanOutHandOverOn() {
+  static const bool on = REXCVAR_GET(banjo_deko3d_scanout_handover);
+  return KeyOn<74>(on);
+}
+bool DepthHandOverSampledOn() {
+  static const bool on = REXCVAR_GET(banjo_deko3d_depth_handover_sampled);
+  return KeyOn<75>(on);
+}
+bool DepthReadLayoutOn() {
+  static const bool on = REXCVAR_GET(banjo_deko3d_depth_read_layout);
+  return KeyOn<76>(on);
+}
+bool ResolveKeepsTargetOn() {
+  static const bool on = REXCVAR_GET(banjo_deko3d_resolve_keeps_target);
+  return KeyOn<77>(on);
+}
+bool PresentNoPowOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_present_no_pow);
+  return KeyOn<78>(on);
+}
+bool PresentTexelLoadOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_present_texel_load);
+  return KeyOn<79>(on);
+}
+bool GammaUploadOnceOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_gamma_upload_once);
+  return on;
+}
+void CountColorNotLeft(int why) {
+  g_color_not_left[why].store(g_color_not_left[why].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+void CountColorHandOver(int what) {
+  g_color_handover[what].store(g_color_handover[what].load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
 bool DepthHandOverReadOnlyOn() {
@@ -1598,6 +1938,16 @@ void CountDepthWords(bool viewed) {
 }
 
 
+
+// vivapinata-nx (2026-11-12, port 115): vivapinata_depth_resolve_skip_unread, but in A/B 156's off half.
+bool DepthResolveSkipUnreadOn() {
+  static const bool on = REXCVAR_GET(vivapinata_depth_resolve_skip_unread);
+  return on && g_ab_off.load(std::memory_order_relaxed) != 156;
+}
+
+void CountDepthResolveSkip(int what) {
+  Bump(g_depth_resolve_skip[what], 1);
+}
 
 void CountDepthOnly() {
   Bump(g_depth_only_draws, 1);
@@ -1690,8 +2040,53 @@ uint64_t TextureReserveBytes() {
   return REXCVAR_GET(banjo_renut_memory_policy) ? uint64_t(REXCVAR_GET(banjo_renut_textures_reserve_mb)) << 20 : 0;
 }
 
+// sasrt-nx (2026-11-09; port 58; SASRT: "improve our memory management ... 4 player mode will probably be memory
+// intensive"; its docked race at max clocks: the 3D at 1080 lines, the race's load took the stream cache to 239 MB in its
+// 240 MB pool and the upload rings to 160 MB, two buffers found no room with 97 and 72 MB of the heap free, and the game
+// went on at one frame in 12 s until the system closed it). A look at the heap's and the GPU region's free memory every
+// 10 frames (surfaces.cpp, the Switch), and what it does: below the low mark dynamic resolution takes no step up,
+// render targets of other scales go sooner, the stream cache is capped at 96 MB, the upload rings' heavy-frame chunks
+// go at the next reset, unused prebuilt pipelines after 10 s, the thread stacks kept for the next threads, the I/O range
+// cache and the image heap's empty chunks go back; below the critical mark dynamic resolution steps down and the cache
+// is capped at 48 MB. Copies, targets and pipelines are made again when needed: the same pixels.
+REXCVAR_DEFINE_BOOL(sasrt_memory_governor, true, "SASRT/Graphics",
+                    "When the heap's free memory (with the GPU region's) is under sasrt_memory_low_mb: no dynamic "
+                    "resolution step up, the stream cache capped at 96 MB, idle render targets, caches and kept stacks "
+                    "given back sooner; under sasrt_memory_critical_mb: a step down and the cache at 48 MB. The same "
+                    "pixels (copies made again)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(sasrt_memory_low_mb, 256, "SASRT/Graphics", "sasrt_memory_governor: the low mark (MB free)")
+    .range(16, 2048)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(sasrt_memory_critical_mb, 128, "SASRT/Graphics", "sasrt_memory_governor: the critical mark (MB free)")
+    .range(8, 2048)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+std::atomic<uint32_t> g_heap_free_mb{UINT32_MAX};
+std::atomic<uint32_t> g_memory_emergency_looks{0};
+bool MemoryLow() {
+  static const bool on = REXCVAR_GET(sasrt_memory_governor);
+  static const uint32_t mark = uint32_t(REXCVAR_GET(sasrt_memory_low_mb));
+  return on && (g_heap_free_mb.load(std::memory_order_relaxed) < mark ||
+                g_memory_emergency_looks.load(std::memory_order_relaxed) != 0);
+}
+bool MemoryCritical() {
+  static const bool on = REXCVAR_GET(sasrt_memory_governor);
+  static const uint32_t mark = uint32_t(REXCVAR_GET(sasrt_memory_critical_mb));
+  return on && (g_heap_free_mb.load(std::memory_order_relaxed) < mark ||
+                g_memory_emergency_looks.load(std::memory_order_relaxed) != 0);
+}
+uint32_t MemoryLowMarkMb() {
+  static const uint32_t mark = uint32_t(REXCVAR_GET(sasrt_memory_low_mb));
+  return mark;
+}
+
 uint64_t StreamCacheMaxBytes(uint64_t renut_max) {
-  return REXCVAR_GET(banjo_renut_memory_policy) ? uint64_t(REXCVAR_GET(banjo_renut_stream_cache_mb)) << 20 : renut_max;
+  uint64_t cap = REXCVAR_GET(banjo_renut_memory_policy) ? uint64_t(REXCVAR_GET(banjo_renut_stream_cache_mb)) << 20 : renut_max;
+  if (MemoryCritical())  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58)
+    cap = std::min<uint64_t>(cap, uint64_t(48) << 20);
+  else if (MemoryLow())
+    cap = std::min<uint64_t>(cap, uint64_t(96) << 20);
+  return cap;
 }
 
 uint64_t StreamCacheIdleFrames(uint64_t renut_frames) {
@@ -1702,6 +2097,8 @@ uint64_t StreamCacheIdleFrames(uint64_t renut_frames) {
 uint32_t UploadTrimResets(uint32_t renut_resets, uint32_t frames_in_flight) {
   if (!REXCVAR_GET(banjo_renut_memory_policy))
     return renut_resets;
+  if (MemoryLow())  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58): a heavy frame's chunks go at the next reset
+    return 1;
   return std::max<uint32_t>(1, uint32_t(REXCVAR_GET(banjo_renut_upload_trim_frames)) / std::max<uint32_t>(frames_in_flight, 1));
 }
 
@@ -1952,7 +2349,9 @@ void OnPrebuildWorkerStart() {
 
 uint32_t PrebuildReleaseSeconds() {
   static const uint32_t s = uint32_t(std::max(0, int(REXCVAR_GET(banjo_renut_prebuild_release_s))));
-  return s;
+  // sasrt-nx (2026-11-09, sasrt_memory_governor; port 58): prebuilt pipelines no draw took for 10 s go while memory is low
+  // (3,080 of 3,617 were held unused in SASRT's docked race's load; a draw that asks for one builds it again)
+  return s && MemoryLow() ? std::min<uint32_t>(s, 10) : s;
 }
 
 uint32_t PrebuildWorkers(uint32_t renut_count) {
@@ -1994,9 +2393,7 @@ std::filesystem::path NextToExecutable(const std::string &path) {
 }
 
 
-void CountSharedConstants(bool reused) {
-  Bump(reused ? g_shared_reused : g_shared_uploaded, 1);
-}
+// CountSharedConstants is inline in banjo_renut_tuning.h since port 54 (sasrt-nx's RT4).
 
 
 
@@ -2127,6 +2524,7 @@ void LatchTuning() {
   g_latched.bool_spec = ::renut::gpu::UsesVulkanBindings() && EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_bool_spec));
   g_latched.tess_grid = EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_tess_grid));
   g_latched.depth_only = EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_depth_only));
+  g_latched.fetch_spec = ::renut::gpu::UsesVulkanBindings() && EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_fetch_spec));
   g_latched.output_trim = ::renut::gpu::UsesVulkanBindings() && EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_output_trim));
   g_latched.depth_words_view = EnhancementActive(EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_depth_words_view));
   g_latched.tess_spec = REXCVAR_GET(banjo_deko3d_tess_spec);
@@ -2160,6 +2558,14 @@ void LatchTuning() {
   g_latched.cpu_memos = REXCVAR_GET(banjo_renut_cpu_memos);
   g_latched.store_cards = REXCVAR_GET(banjo_renut_store_cards) && g_banjo_store_cards;
   g_latched.store_cards_verify = g_latched.store_cards && REXCVAR_GET(banjo_renut_store_cards_verify);
+  // bangaio-nx (2026-10-29): the delta chain's (backend/queued.cpp); verify only with the deltas, as before.
+  g_latched.deltas_narrow = REXCVAR_GET(banjo_renut_snapshot_deltas_narrow);
+  g_latched.deltas_verify = REXCVAR_GET(banjo_renut_snapshot_deltas) && REXCVAR_GET(banjo_renut_snapshot_deltas_verify);
+  g_latched.neon_compare = REXCVAR_GET(banjo_renut_neon_compare);
+  g_latched.capture_batches = REXCVAR_GET(banjo_renut_capture_batches);
+  g_latched.small_captures = REXCVAR_GET(banjo_renut_small_captures);
+  g_latched.delta_masks = REXCVAR_GET(banjo_renut_delta_masks);
+  g_latched.delta_prefetch = REXCVAR_GET(banjo_renut_delta_prefetch);
   g_latched_ready.store(true, std::memory_order_release);
 }
 

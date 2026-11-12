@@ -277,6 +277,9 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   ++depth->writes;
   depth->write_seq = NextSurfaceWriteSeq();
   depth->transfer_seq = color->write_seq;
+  // fc4-nx (2026-11-12, ultimate base): the base's EDRAM depth restore (sasrt_renut_depth_restore) sees this colour
+  // write as restored and leaves the depth as the transfer decoded it.
+  depth->restored_from_seq = std::max(depth->restored_from_seq, color->write_seq);
   static uint32_t logged = 0;
   if (logged++ < 4 || banjo::renut_gpu::ResolveTraceOn())  // fc4-nx (2026-11-12): every one in a traced frame
     RGPU_INFO("[renut] depth target {:08X} ({}x{}, EDRAM {:03X}) takes the words of colour target {:08X} ({}x{}, host "

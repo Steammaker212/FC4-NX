@@ -1,5 +1,4 @@
-# fc4-nx: named functions and function boundaries of Far Cry 4's game.xex, each with its evidence
-# (docs/fc4-notes.md, "Code generation").
+# katamari-nx: named functions and function boundaries of Beautiful Katamari (docs/katamari-notes.md, "Code generation").
 [functions]
 # First codegen (2026-11-09, 1,216 s): 18 "target not in any function" at 13 addresses. Each target follows a
 # terminator (bctr / blr / unconditional b) or padding, and is reached only by tail jumps (`b`) from thunks, so the

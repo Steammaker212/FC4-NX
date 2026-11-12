@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <deque>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <utility>
@@ -19,7 +20,9 @@
 
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
+#include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/platform.h>
 #include <rex/sys_counters.h>
 
 #if !defined(__SWITCH__)
@@ -151,6 +154,30 @@ REXCVAR_DEFINE_BOOL(clock_lock_free, true, "Clock",
                     "by up to a tick every call (~0.3 % at 300,000 calls a second); this count does not drift. "
                     "false = the locked path");
 
+// rr6-nx (2026-11-08; port 48): Ridge Racer 6's drawing thread reads the time base for its timers so often that the
+// clock was about 5 % of that thread while racing on the console, and the lock-free path still made four calls a read:
+// the host count, the clock_no_scaling accessor, the thread pointer for the per-thread count below, and the base
+// through an acquire load of a heap object (most samples right after it). With these settled once
+// (RecomputeGuestTickScalar, after the toml), a read is the counter, the base from its own cache line, a multiply and a
+// divide by multiplication: the same count.
+REXCVAR_DEFINE_BOOL(clock_count_calls, false, "Clock",
+                    "Count UpdateGuestClock's calls for the runtime census (banjo_diag_runtime_census's clock line). "
+                    "Off, a time-base read takes no thread pointer and no counter (the census shows 0 calls)");
+
+// ds3-nx (2026-10-24, sdk-patches/0013; port 57): the guest never saw its console sleep. While the process is
+// suspended (the Switch asleep or at HOME; a PC asleep) no thread reads the clock, so the first read after it carried
+// the whole nap in one step, and a game takes that as one enormous frame (Dead Space 2's RenderWare Audio crashed
+// within seconds of waking). Here a gap of more than 250 ms in which nothing read the clock is cut out of the guest's
+// time. ds3-nx clamped each read's delta, with a shared write per read; this lock-free count (ports 46/48) keeps its
+// reads free of shared writes: they compare the host count with a shared mark that moves at most every 5 ms. As in
+// ds3-nx, the reads alone keep it fresh: a running game reads the clock far more often than every 250 ms (a stretch
+// with no read at all, such as the start before the guest runs, is cut too, which only slows its time). A thread of
+// its own to keep the mark fresh stopped the Switch build at start in Ryujinx (port 57's first try).
+REXCVAR_DEFINE_BOOL(clock_nap_clamp, true, "Clock",
+                    "A gap of more than 250 ms with no clock read at all (the console asleep or at HOME, the PC "
+                    "asleep: the process suspended) is cut out of the guest's time, which goes on from where it was. "
+                    "false: the guest sees the whole gap at once, as one huge frame");
+
 namespace rex::chrono {
 
 // Time scalar applied to all time operations.
@@ -180,19 +207,116 @@ struct TickBase {
   uint64_t num;
   uint64_t den;
   uint64_t max_delta;  // the largest host delta whose product with num fits in 64 bits
+  uint64_t recip = 0;  // rr6-nx (2026-11-08): floor(2^64 / den) for den >= 2 (DivideByDen); 0: divide
 };
 const TickBase initial_tick_base_{last_host_tick_count_, 0, 1, 1, std::numeric_limits<uint64_t>::max()};
 std::atomic<const TickBase*> tick_base_{&initial_tick_base_};
 // clock_lock_free as RecomputeGuestTickScalar last read it (Runtime::Setup, after the toml): a cvar read is a call.
 std::atomic<bool> lock_free_{true};
 
+// rr6-nx (2026-11-08, clock_count_calls): the bases RecomputeGuestTickScalar publishes, each on a cache line of its own
+// (the heap object before shared its line with whatever the allocator put next to it); new past these. And the fast
+// read's switch: clock_lock_free on, clock_no_scaling and clock_count_calls off, as last read there.
+struct alignas(64) AlignedTickBase {
+  TickBase base;
+};
+AlignedTickBase tick_base_slots_[8];
+size_t tick_base_slots_used_ = 0;  // under tick_mutex_
+alignas(64) std::atomic<bool> fast_read_{false};
+
+// port 57 (clock_nap_clamp): the host count of a recent clock read, on a line of its own. Every read has a host count
+// at most one mark step above it, so the guest time any read returned is at most the time at mark + step.
+alignas(64) std::atomic<uint64_t> clock_mark_{0};
+// Set by RecomputeGuestTickScalar before nap_clamp_ is turned on: 5 ms and 250 ms of host ticks.
+uint64_t mark_step_ticks_ = 0;
+uint64_t nap_ticks_ = 0;
+std::atomic<bool> nap_clamp_{false};
+
+// The host count, inline where the platform's is one register read.
+[[gnu::always_inline]] inline uint64_t HostTicksNow() {
+#if REX_PLATFORM_SWITCH && defined(__aarch64__)
+  uint64_t ticks;
+  __asm__ __volatile__("mrs %0, cntpct_el0" : "=r"(ticks));  // libnx's armGetSystemTick
+  return ticks;
+#else
+  return Clock::QueryHostTickCount();
+#endif
+}
+
+// rr6-nx (2026-11-08): floor(x / den) by a multiply. The A57's 64-bit divide (up to about 40 cycles) sat on the
+// chain every time-base read waits on (125/48 here: 50 MHz guest, 19.2 MHz host). With r = floor(2^64 / den),
+// floor(x * r / 2^64) is floor(x / den) or one less (x < 2^64): one compare of the remainder fixes it. Exact.
+[[gnu::always_inline]] inline uint64_t DivideByDen(const TickBase& base, uint64_t x) {
+#if defined(__SIZEOF_INT128__)
+  if (base.recip) [[likely]] {
+    uint64_t q = uint64_t((static_cast<unsigned __int128>(x) * base.recip) >> 64);
+    if (x - q * base.den >= base.den) ++q;
+    return q;
+  }
+#endif
+  return x / base.den;
+}
+
+// floor(2^64 / den) in 64-bit arithmetic: 2^64 = (2^64 - 1) + 1. (A 128-bit divide needs __udivti3, which the PC
+// build's clang on Windows does not link.)
+inline uint64_t ReciprocalOf(uint64_t den) {
+#if defined(__SIZEOF_INT128__)
+  if (den < 2) return 0;
+  const uint64_t all = std::numeric_limits<uint64_t>::max();
+  return all / den + (all % den == den - 1 ? 1 : 0);
+#else
+  (void)den;
+  return 0;
+#endif
+}
+
 inline uint64_t GuestTicksAt(const TickBase& base, uint64_t host_tick_count) {
   const uint64_t delta = host_tick_count > base.host ? host_tick_count - base.host : 0;
   if (delta <= base.max_delta) [[likely]] {
-    return base.guest + delta * base.num / base.den;
+    return base.guest + DivideByDen(base, delta * base.num);
   }
   // delta = q * den + r: the same floor without the 64-bit overflow (centuries away at the start ratio).
   return base.guest + delta / base.den * base.num + delta % base.den * base.num / base.den;
+}
+
+// port 57: a gap found by a read (UpdateGuestClock). Under the lock the gap is checked again (the first
+// thread to find it cuts it, the others find the mark moved), then the lock-free base goes on from the guest time at
+// mark + step (the latest any read can have returned) at host count now. The locked path's state too.
+[[gnu::noinline, gnu::cold]] void CutNap(uint64_t now) {
+  std::lock_guard<std::mutex> lock(tick_mutex_);
+  const uint64_t mark = clock_mark_.load(std::memory_order_relaxed);
+  if (now <= mark + nap_ticks_) return;
+  const uint64_t resume = mark + mark_step_ticks_;
+  const TickBase* old_base = tick_base_.load(std::memory_order_relaxed);
+  TickBase next = *old_base;
+  next.guest = GuestTicksAt(*old_base, resume);
+  next.host = now;
+  TickBase* slot = tick_base_slots_used_ < std::size(tick_base_slots_)
+                       ? &tick_base_slots_[tick_base_slots_used_++].base
+                       : new TickBase;  // a reader may still hold the old one: never freed (one per nap)
+  *slot = next;
+  tick_base_.store(slot, std::memory_order_release);
+  last_host_tick_count_ = now;
+  clock_mark_.store(now, std::memory_order_release);
+  static uint32_t naps = 0;
+  ++naps;
+  REXLOG_INFO("[clock] {} ms with no clock read cut out of the guest's time (the process suspended: asleep "
+              "or at HOME; or no reads yet, at the start) ({} so far; clock_nap_clamp)",
+              (now - resume) * 1000 / std::max<uint64_t>(1, Clock::QueryHostTickFrequency()), naps);
+}
+
+// port 57: a read's check against the mark (acquire: a base published by CutNap before the mark is seen with it).
+[[gnu::always_inline]] inline void NoteClockRead(uint64_t now) {
+  uint64_t mark = clock_mark_.load(std::memory_order_acquire);
+  if (now > mark + mark_step_ticks_) [[unlikely]] {
+    if (now - mark > nap_ticks_) {
+      CutNap(now);
+      return;
+    }
+    // Only forward: a thread holding an older count must not move it back.
+    while (now > mark && !clock_mark_.compare_exchange_weak(mark, now, std::memory_order_relaxed)) {
+    }
+  }
 }
 
 void RecomputeGuestTickScalar() {
@@ -216,14 +340,41 @@ void RecomputeGuestTickScalar() {
   // The lock-free base moves to now, so the count goes on from where the old ratio took it.
   const uint64_t host_now = Clock::QueryHostTickCount();
   const TickBase* old_base = tick_base_.load(std::memory_order_relaxed);
-  tick_base_.store(new TickBase{host_now, GuestTicksAt(*old_base, host_now), frac.first, frac.second,
-                                std::numeric_limits<uint64_t>::max() / frac.first},
+  const TickBase next{host_now, GuestTicksAt(*old_base, host_now), frac.first, frac.second,
+                      std::numeric_limits<uint64_t>::max() / frac.first, ReciprocalOf(frac.second)};
+  TickBase* slot = tick_base_slots_used_ < std::size(tick_base_slots_)
+                       ? &tick_base_slots_[tick_base_slots_used_++].base
+                       : new TickBase;
+  *slot = next;
+  tick_base_.store(slot, std::memory_order_release);
+#if REX_CLOCK_RAW_AVAILABLE
+  const bool raw = REXCVAR_GET(clock_source_raw);  // the fast read takes the platform's count
+#else
+  const bool raw = false;
+#endif
+  fast_read_.store(REXCVAR_GET(clock_lock_free) && !REXCVAR_GET(clock_no_scaling) &&
+                       !REXCVAR_GET(clock_count_calls) && !raw,
                    std::memory_order_release);
+  // port 57 (clock_nap_clamp): the steps in host ticks, the mark at now, then the switch.
+  const uint64_t host_frequency = std::max<uint64_t>(1, Clock::QueryHostTickFrequency());
+  mark_step_ticks_ = host_frequency / 200;
+  nap_ticks_ = host_frequency / 4;
+  clock_mark_.store(host_now, std::memory_order_release);
+  const bool clamp = REXCVAR_GET(clock_nap_clamp) && !REXCVAR_GET(clock_no_scaling);
+  nap_clamp_.store(clamp, std::memory_order_release);
 }
 
 // Update the guest timer for all threads.
 // Return a copy of the value so locking is reduced.
 uint64_t UpdateGuestClock() {
+  if (fast_read_.load(std::memory_order_relaxed)) [[likely]] {  // rr6-nx (2026-11-08, clock_count_calls)
+    const uint64_t now = HostTicksNow();
+    if (nap_clamp_.load(std::memory_order_relaxed)) [[likely]] {
+      NoteClockRead(now);  // port 57: before the base is loaded
+    }
+    const TickBase& base = *tick_base_.load(std::memory_order_acquire);
+    return GuestTicksAt(base, now);
+  }
   uint64_t host_tick_count = Clock::QueryHostTickCount();
 
   if (REXCVAR_GET(clock_no_scaling)) {
@@ -238,6 +389,9 @@ uint64_t UpdateGuestClock() {
       calls = 0;
       REX_SYS_COUNT(rex::syscount::kClockCall, 64);
     }
+    if (nap_clamp_.load(std::memory_order_relaxed)) {
+      NoteClockRead(host_tick_count);  // port 57
+    }
     return GuestTicksAt(*tick_base_.load(std::memory_order_acquire), host_tick_count);
   }
 
@@ -248,6 +402,10 @@ uint64_t UpdateGuestClock() {
     uint64_t host_tick_delta =
         host_tick_count > last_host_tick_count_ ? host_tick_count - last_host_tick_count_ : 0;
     last_host_tick_count_ = host_tick_count;
+    // ds3-nx (sdk-patches/0013; port 57): the locked path's own form: a delta longer than 250 ms is cut to it.
+    if (nap_clamp_.load(std::memory_order_relaxed) && host_tick_delta > nap_ticks_) {
+      host_tick_delta = nap_ticks_;
+    }
     uint64_t guest_tick_delta =
         host_tick_delta * guest_tick_ratio_.first / guest_tick_ratio_.second;
     const uint64_t guest_tick_count =
