@@ -1262,6 +1262,24 @@ _FC_GAMMA = re.compile(r'^(\s*uint (_\d+) = )(\(g_UboShared\.v\[(2[4-5])u\]\.([x
 _FC_EXP = re.compile(r'^(\s*int (_\d+) = )(int\(g_UboShared\.v\[([0-1])u\]\.([xyzw]) << 6u\) >> 26);$', re.M)
 # sasrt-nx (2026-11-09, sasrt_gpu_fetch_exp_3d_spec): the 3D (v[8 + r / 4]) and cube (v[16 + r / 4]) words' exponent
 _FC_EXP3 = re.compile(r'^(\s*int (_\d+) = )(int\(g_UboShared\.v\[(8|9|16|17)u\]\.([xyzw]) << 6u\) >> 26);$', re.M)
+# fc4-nx (2026-11-13, hw30): SPIRV-Cross's split form, `uint _a = v[24].x >> 16u;` then `_a & 15u` and `(_a & 1u)`:
+# the shifted word stays a variable when its bit tests read it as well as the masked field (5,019 of Far Cry 4's 6,523
+# shaders, its heaviest among them: ps_1CBF5202, ps_D51046C5). Taken only where every use masks the field's bits.
+_FC_SIGNS2 = re.compile(r'^(\s*uint (_\d+) = )(g_UboShared\.v\[(2[4-5])u\]\.([xyzw]) >> 16u);$', re.M)
+_FC_GAMMA2 = re.compile(r'^(\s*uint (_\d+) = )(g_UboShared\.v\[(2[4-5])u\]\.([xyzw]) >> 13u);$', re.M)
+
+
+def _fc_low_bits_only(text, var, limit):
+    """Every use of `var` but its declaration is `var & K` with K <= limit (the field's bits), so a value that differs
+    above them gives the same results."""
+    for m in re.finditer(r'\b' + re.escape(var) + r'\b', text):
+        rest = text[m.end():m.end() + 16]
+        if re.match(r'\s*=[^=]', rest):  # the declaration
+            continue
+        k = re.match(r'\s*&\s*(\d+)u\b', rest)
+        if not k or int(k.group(1)) > limit:
+            return False
+    return True
 
 
 def _fc_decl(r):
@@ -1278,7 +1296,7 @@ def pass_fetchconv(text):
     words in bits 0-3, 4-6 and 7-12; each read of them becomes the constant, so the selects fold to the conversions this
     draw's texture has on the channels that have them, and the block's condition to false where none (as pass plainfetch,
     which it runs after). Default 0: each read as it was. Same values: the same pixels."""
-    if 'SPIRV_CROSS_CONSTANT_ID_950' in text or '>> 16u) & 15u;' not in text:
+    if 'SPIRV_CROSS_CONSTANT_ID_950' in text or ('>> 16u) & 15u;' not in text and not _FC_SIGNS2.search(text)):
         return text
     used = set()
 
@@ -1318,8 +1336,24 @@ def pass_fetchconv(text):
         used3.add(cid)
         return f'{m.group(1)}((g_sasrtExp{cid} >> 7u) != 0u) ? (int(g_sasrtExp{cid} << 26u) >> 26) : ({m.group(3)});'
 
+    def signs2(m):
+        r = slot(m, 24)
+        if r >= 8 or not _fc_low_bits_only(text, m.group(2), 15):
+            return m.group(0)
+        used.add(r)
+        return f'{m.group(1)}g_sasrtConvKnown{r} ? (g_sasrtConv{r} & 15u) : ({m.group(3)});'
+
+    def gamma2(m):
+        r = slot(m, 24)
+        if r >= 8 or not _fc_low_bits_only(text, m.group(2), 7):
+            return m.group(0)
+        used.add(r)
+        return f'{m.group(1)}g_sasrtConvKnown{r} ? ((g_sasrtConv{r} >> 4u) & 7u) : ({m.group(3)});'
+
     text = _FC_SIGNS.sub(signs, text)
     text = _FC_GAMMA.sub(gamma, text)
+    text = _FC_SIGNS2.sub(signs2, text)  # fc4-nx (2026-11-13, hw30)
+    text = _FC_GAMMA2.sub(gamma2, text)
     text = _FC_EXP.sub(exp, text)
     text = _FC_EXP3.sub(exp3, text)
     if not used and not used3:

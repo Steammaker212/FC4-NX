@@ -1304,3 +1304,20 @@ the default settings on the base on as they are tuned for accuracy and performan
   anonymous) and sys-botbase 2.6-kill (430000000000000B, port 6000), from boot2 after a reboot. The Ryujinx fork
   (banjo-nx-2026-10-21) is in _tools/ryujinx-fork/build: Ryujinx.exe -r ryu-data/fc4 with the NRO in
   ryu-data/fc4/sdcard/switch/fc4-nx (game_root a junction to game/).
+- hw29b's run (handheld, GPU 768 MHz): gameplay 15-20 fps (hw29a ~14), render thread 26-53 ms (PGO), GPU 43-63 ms: the
+  GPU is the limit. Gameplay GPU (58 ms): 1280x704 draws 24.4, 1280x720 composites 7.0, resolves 6.2, colour to depth
+  5.6, 640x352 3.6, shadow map 3.5. ~117 fragment and ~12 full barriers a frame for ~900 draws.
+  banjo_renut_color_to_depth_target_bits: the 1280x704 target at EDRAM 0x560 needs bits 03 (2 of 8 passes), 0x580 none;
+  the 640x352 ones (0x758, 0x760) all eight (their draws test FF). Zcull off did not remove the black 16x16 blocks:
+  next test banjo_deko3d_depth_compression = false (the blocks are where a flat surface covers a whole tile).
+- tools/deko3d_shader_stats.py over hw28's per-shader profile (hw29b's pipeline list): pixel shaders weighted 975
+  instructions, of them int 286 and move 163 for 10 texture fetches. The fetchconv pass (sasrt_gpu_fetch_conversion_spec,
+  constants 950-957) had not applied to ps_1CBF5202, ps_D51046C5, ps_00C341C5, ps_86AF0088 (the heaviest): SPIRV-Cross
+  writes the sign and gamma reads split (`uint _a = v[24].x >> 16u;` then `_a & 15u`, `(_a & 1u)`) in 5,019 of the
+  6,523 shaders, and the pass returned early without its one-line form. hw30: _FC_SIGNS2 / _FC_GAMMA2, taken where
+  every use masks the field's bits (same values). out/deko3d_shaders/glsl_opt30 (all passes, --check: 0 failed):
+  weighted 975 -> 887 instructions (-9.0 %); ps_1CBF5202 597 -> 538, ps_D51046C5 1025 -> 880, ps_56B2C93B 2444 -> 1999.
+  Package out/deko3d_pkg30 (deko3d_glsl.bin and its DKSH cache from the console's and the PC's pipeline lists, merged
+  with the SD's cache). The NRO is unchanged (hw29b).
+- Machine copies: 8,447 in place (app/src/cpu/hot/localized_bulk.txt: every function with a sample in the console
+  stack profiles hw8-hw18). A list from the PGO counts (the guide's 2.2) needs a new PGO cycle after it.
