@@ -555,6 +555,11 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_discard_clears, true, "Banjo/Enhancements",
                     "Renut discards it (plume's deko3d discard did nothing). Images come from reused memory with "
                     "hardware compression, so a new target started with the old image's bytes and compression state, "
                     "and blends into it or reads of parts not yet drawn returned them. Read at start");
+REXCVAR_DEFINE_BOOL(banjo_deko3d_color_compression, true, "Banjo/Enhancements",
+                    "fc4-nx (2026-11-13, hw31): colour render targets with hardware compression (deko3d "
+                    "DkImageFlags_HwCompression), as the base always made them. false: a test of Far Cry 4's black "
+                    "16x16 tiles on the gun and the lake (whole tiles a flat surface covers: those compression packs)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_zcull, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-18): hierarchical depth culling (Zcull) on the queue: tiles a draw cannot "
                     "pass the depth test in are skipped before shading. Same pixels");
@@ -1656,6 +1661,7 @@ bool RecordWorkerAbOn() {
 
 
 bool Deko3DDepthCompressionOn() { return REXCVAR_GET(banjo_deko3d_depth_compression); }
+bool Deko3DColorCompressionOn() { return REXCVAR_GET(banjo_deko3d_color_compression); }  // fc4-nx (hw31)
 bool Deko3DZcullOn() { return REXCVAR_GET(banjo_deko3d_zcull); }
 bool Deko3DDiscardClearsOn() { return REXCVAR_GET(banjo_deko3d_discard_clears); }
 bool Deko3DMsaaPositionsOn() { return REXCVAR_GET(banjo_deko3d_msaa_positions); }  // 2026-10-30, from sasrt-nx

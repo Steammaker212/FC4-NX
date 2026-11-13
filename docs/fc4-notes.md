@@ -1321,3 +1321,20 @@ the default settings on the base on as they are tuned for accuracy and performan
   with the SD's cache). The NRO is unchanged (hw29b).
 - Machine copies: 8,447 in place (app/src/cpu/hot/localized_bulk.txt: every function with a sample in the console
   stack profiles hw8-hw18). A list from the PGO counts (the guide's 2.2) needs a new PGO cycle after it.
+- hw30's run (hw29b NRO, glsl_opt30 shaders, depth compression off): higher frame rate but a dark, teal picture, the sky
+  like a negative, white blocky rocks; the GPU channel failed again after the Stealth Fundamentals tip (Atmosphere
+  2359-0001 at the present). logQueueError: notification 0xEA01 (the ioctl timed out), error info type 1: 00000A00
+  00000000 00219000 00000001. Same memory governor steps and 1280x672 heights as hw29b. A/B next: the hw29b shaders
+  back (the hw30 ones kept as *.hw30.bin.bak), depth compression still off, logs/rex/stacks_profile.flag for the CPU
+  side.
+- The A/B run (hw29b shaders, depth compression off, stack samples): colours normal, no crash: the hw30 shaders caused
+  the dark teal picture and the GPU fault. The black blocks stayed: not depth compression either. Next: hw31's
+  banjo_deko3d_color_compression (plume Deko3DOptions::colorCompression; off in the SD's toml for the test), and the
+  hw30 shaders again with the in-run A/B banjo_renut_ab_targets "142,141" (10 s halves) to tell the exponent-3D/cube
+  part from the conversion part.
+- CPU (the A/B run's stack samples, out/switch_runs/hw30ab): game threads Core_0 / Core_1 ~25 % each and the main
+  XThread 14 % of samples, flat (top functions 2-4 %, machine copies already). The render thread: memmove 16 %,
+  armDCacheClean_L0 9.4 % (the upload ring; it cleans ~21 % of the ranges itself), ConvertVertices 6.2 %,
+  FastDrawLocked 5.8 %, free 4.2 %. Leaf callers: FlushVertexFillsLocked 59 % (the fetch data copies: 1.5-1.9 GB per
+  10 s), ConvertVertices 18 %, ReadLevel 10 %. Ranges copied mostly because the stream was "written lately" (~62k draws
+  per 10 s).

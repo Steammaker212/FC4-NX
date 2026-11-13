@@ -1127,6 +1127,9 @@ namespace plume {
     // 4x8 tiles with it).
     struct Deko3DOptions {
         bool depthCompression = false;
+        // fc4-nx (2026-11-13, hw31): colour targets with hardware compression (as before: on). Off: a test of Far Cry 4's
+        // black 16x16 tiles (where a flat surface covers a whole tile: the tiles compression packs).
+        bool colorCompression = true;
         // fc4-nx (2026-11-11): discardTexture clears a new render or depth target (bound alone, then the command
         // list's framebuffer again). Images are sub-allocated from reused memory with hardware compression: a target
         // held the bytes and compression state of whatever was there before, and a blend into it, or a read of a part
