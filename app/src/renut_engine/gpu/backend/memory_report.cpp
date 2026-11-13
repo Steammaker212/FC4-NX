@@ -173,9 +173,10 @@ void MaybeReportMemory() {
     plume::Deko3DGpuRegionFigures(r);
     if (r.on)
       RGPU_INFO("Memory: GPU region {:.0f} MB at the heap's top: {} blocks {:.0f} MB (peak {:.0f}), {:.0f} MB free in {} "
-                "ranges (largest {:.0f} MB); grown {} times, {} times given back ({:.0f} MB), {} blocks not placed in it",
+                "ranges (largest {:.0f} MB); grown {} times, {} times given back ({:.0f} MB), {} blocks not placed in it; "
+                "{:.0f} MB lent to the guest's commits (fc4-nx, RexGmSetBackingSource)",
                 Mb(r.size), r.blocks, Mb(r.used), Mb(r.peak), Mb(r.freeBytes), r.freeRanges, Mb(r.largestFree),
-                r.growths, r.givebacks, Mb(r.givenBack), r.refused);
+                r.growths, r.givebacks, Mb(r.givenBack), r.refused, Mb(r.lent));
     // sasrt-nx (2026-11-11, sasrt_target_block_cache_mb)
     plume::Deko3DTargetCacheInfo c;
     plume::Deko3DTargetCacheFigures(c);

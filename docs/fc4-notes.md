@@ -1216,3 +1216,37 @@ the default settings on the base on as they are tuned for accuracy and performan
   pipeline_list.bin still lacked); deko3d_glsl.bin unchanged; hw26c's NRO as fc4-nx.hw26c.nro.bak. The SD's
   katamari.toml: fc4_clock_mem_mhz 1600 and, for this run, banjo_renut_diag_gpu_shaders and
   banjo_renut_diag_resolve_trace (every 60 s). The ELF is out/switch_runs/renut_hw27.elf.
+
+## Console run hw27 (2026-11-12) and hw28
+- The user: "looking better"; it crashed after the stealth-fundamentals tips were closed. Logs in out/switch_runs/hw27
+  (the session in s27.log, from 22:17:30); no album captures; rex_crash.log is still hw26b's.
+- **The crash: the CPU side out of memory beside a GPU region with room.** The heap: 1,906 MB taken by newlib, 42 MB
+  never handed out; the GPU region at its 1,024 MB cap with 344-375 MB free in 37 ranges (largest 48 MB) after the
+  loading peak (images 666 MB at 22:18:36, 118 render targets 266 MB; then 27 targets 73 MB). Blocks still held at the
+  region's bottom kept it from giving any of that back (1 give-back, 2 MB); the governor read "41 MB free" from 22:19
+  on and the log stops at 22:20:22. The guest's commits (650 MB) take their backing from newlib (memalign).
+  Fix (hw28): RexGmSetBackingSource (sdk guest_memory_switch): a chunk newlib cannot back takes an aligned range of the
+  region's free space (plume Deko3DRegionLend: the highest that fits, never growing the region; returned through
+  Deko3DRegionTakeBack). The memory report's region line says how much is lent.
+- The memory clock: sys-clk held 1600, and switch_apm.cpp's watchdog (banjo_gpu_boost's) lowered it to 1331.2 three
+  times before giving up. hw28: RexSwitchApmAllowRam1600 when fc4_clock_mem_mhz is above 1331, and the watchdog
+  leaves a raised memory clock alone then.
+- Two "BaseHeap::Alloc failed to find contiguous range" / "PhysicalHeap::Alloc unable to alloc physical memory" during
+  the KYRAT load (22:18:40), as in hw25: the guest's own heap; the game went on.
+- GPU (720p, banjo_renut_diag_gpu_shaders): 53-72 ms a frame against 68-85 ms frames, the render thread 50 ms. Per
+  draw the full-screen passes cost most: ps_56B2C93BB63C7D3C 5.7 ms (0.2 a frame), ps_D51046C5FC985FD5 3.8 ms (the
+  1280x720 composite), ps_97F6587D89AD217A 2.3, ps_610E780973987514 1.15 (2.7 a frame, lighting), ps_6C05F76BAD1718C8
+  0.9; ps_1CBF5202693861BA 5.9 ms over 84 draws; resolves 5.9, colour to depth 5.4, shadow map 2.2, depth resolves
+  1.9, SMAA 2.4. uam: 35-44 registers (85 for 56B2C93B), no scratch: the cost is the translated code's length
+  (ps_D51046C5: 11.5 KB of Maxwell code for 9 fetches), no single fault.
+- The traced frame (22:19:36): ~55 colour and 5 depth resolves, 24 clears; the G-buffer (three 8_8_8_8 and the depth,
+  1280x704) in two predicated tiles (0-864 and 864-1280; BeginTiling), drawn once (banjo_renut_tile_replays) and
+  resolved per tile. The colour-to-depth transfers: the full-resolution one (depth and stencil) and the half-resolution
+  stencil-only ones.
+- banjo_renut_color_to_depth_stencil_bits (hw28, on): a stencil pass only for the bits the game's draws can set
+  (REPLACE: reference under the write mask; increments, decrements, invert: the write mask) or test (read mask of a test
+  that can fail), and its clears' values (NoteStencilState at each pipeline key, NoteStencilClear); the 10 s log line
+  "colour to depth: N transfers so far; stencil passes ... drawn, ... not (bits ..)" at powers of two.
+- PGO (the guide's first CPU step; SASRT +9.2 % fps): hw28's instrumented NRO (BANJO_PGO=generate, LTO off, copies in
+  place: app/out/switch-pgo-gen; "Far Cry 4 (profiling)" on the homebrew menu) streams its counts to pgo/ beside the
+  NRO; tools/pgo_merge.py into pgo-inplace/, then the optimised build (BANJO_PGO=use, LTO: app/out/switch-pgo-use).

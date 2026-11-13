@@ -14,6 +14,7 @@
 
 #if defined(__SWITCH__)
 extern "C" void RexGmSetMemoryPressureCallback(void (*callback)(void));  // fc4-nx: sdk core/guest_memory_switch.h
+extern "C" void RexGmSetBackingSource(void *(*lend)(size_t, size_t), bool (*take_back)(void *, size_t));  // hw27
 #endif
 
 #include <fmt/format.h>
@@ -536,6 +537,11 @@ void InstallShaderCache() {
   plume::Deko3DSetBindTrace(REXCVAR_GET(banjo_deko3d_bind_trace));  // fc4-nx (2026-11-10)
   plume::Deko3DSetGpuRegion(Deko3DGpuRegionOn());  // banjo-nx (2026-10-28, h10)
   plume::Deko3DSetGpuRegionMax(uint64_t(Deko3DGpuRegionMaxMb()) << 20);  // fc4-nx (2026-11-11)
+#if defined(__SWITCH__)
+  // fc4-nx (2026-11-12, hw27): the region's free ranges back the guest's commits the heap cannot (plume_deko3d.cpp,
+  // Deko3DRegionLend).
+  RexGmSetBackingSource(&plume::Deko3DRegionLend, &plume::Deko3DRegionTakeBack);
+#endif
   plume::Deko3DSetVertexBufferDedupe(Deko3DVtxDedupeOn());  // banjo-nx (2026-10-26, Unleashed-style step 2)
   plume::Deko3DSetTextureSkip(Deko3DTextureSkipOn());       // banjo-nx (2026-10-27, render thread night)
   plume::Deko3DSetProvisionalCount(Deko3DProvisionalCountOn());  // banjo-nx (2026-10-28, render-thread round)

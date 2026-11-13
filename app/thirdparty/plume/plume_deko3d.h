@@ -988,6 +988,7 @@ namespace plume {
     struct Deko3DGpuRegionInfo {
         bool on = false;
         uint64_t size = 0, used = 0, peak = 0, freeBytes = 0, largestFree = 0, givenBack = 0, refused = 0;
+        uint64_t lent = 0;  // fc4-nx (2026-11-12, hw27): of 'used', lent to the CPU side (Deko3DRegionLend)
         uint32_t freeRanges = 0, blocks = 0, growths = 0, givebacks = 0;
     };
     void Deko3DGpuRegionFigures(Deko3DGpuRegionInfo &out);
@@ -1030,6 +1031,11 @@ namespace plume {
     // kRegionGiveBackAt there is free); the bytes given. The region is carved from the heap's top and blocks pack at its
     // top, so its bottom is where freed GPU memory can become the CPU side's again.
     uint64_t Deko3DRegionGiveBack();
+    // fc4-nx (2026-11-12, hw27): a range of the region's free space for the CPU side (the guest's commits when newlib has
+    // no room; RexGmSetBackingSource), the highest that fits at 'align' (64 KB at least), never growing the region;
+    // nullptr when none fits. Deko3DRegionTakeBack returns it (false for memory that is not the region's).
+    void *Deko3DRegionLend(size_t size, size_t align);
+    bool Deko3DRegionTakeBack(void *p, size_t size);
     // fc4-nx (2026-11-11): the region's largest size in bytes (0: none); blocks past it take the heap path.
     void Deko3DSetGpuRegionMax(uint64_t bytes);
     // fc4-nx (2026-11-10): the last pipeline binds' shader names in a ring, logged when a fence does not signal in 2 s

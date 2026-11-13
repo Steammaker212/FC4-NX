@@ -472,10 +472,24 @@ void UnmapChunkFromViews(State& s, const Chunk& c) {
     }
 }
 
+/* fc4-nx (2026-11-12, hw27): RexGmSetBackingSource. */
+std::atomic<void* (*)(size_t, size_t)> g_lend{nullptr};
+std::atomic<bool (*)(void*, size_t)> g_take_back{nullptr};
+
+void* LendBacking(size_t size, size_t align) {
+    void* (*lend)(size_t, size_t) = g_lend.load(std::memory_order_acquire);
+    return lend ? lend(size, align) : nullptr;
+}
+
+void FreeBacking(void* backing, size_t size) {
+    bool (*take_back)(void*, size_t) = g_take_back.load(std::memory_order_acquire);
+    if (!take_back || !take_back(backing, size)) free(backing);
+}
+
 void ReleaseChunk(const Chunk& c) {
     svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(c.shadow),
                               reinterpret_cast<u64>(c.backing), c.length);
-    free(c.backing);
+    FreeBacking(c.backing, c.length);
 }
 
 }  // namespace
@@ -633,6 +647,10 @@ bool RexGmAddView(uint8_t* base, size_t offset, size_t length) {
 /* fc4-nx (2026-11-10): see RexGmSetMemoryPressureCallback. */
 static std::atomic<void (*)(void)> g_gm_pressure{nullptr};
 extern "C" void RexGmSetMemoryPressureCallback(void (*callback)(void)) { g_gm_pressure.store(callback); }
+extern "C" void RexGmSetBackingSource(void* (*lend)(size_t, size_t), bool (*take_back)(void*, size_t)) {
+    g_take_back.store(take_back, std::memory_order_release);
+    g_lend.store(lend, std::memory_order_release);
+}
 
 static bool CommitOnce(size_t offset, size_t length, RexGmAccess access);
 
@@ -706,6 +724,8 @@ static bool CommitOnce(size_t offset, size_t length, RexGmAccess access) {
                            ? kBlockSize : kPageSize;
 
         void* backing = memalign(align, sz);
+        /* fc4-nx (2026-11-12, hw27): the whole granule from the second source (RexGmSetBackingSource) first. */
+        if (!backing) backing = LendBacking(sz, align);
         if (!backing) {
             /*
              * fc4-nx (2026-11-10): no free piece for the whole granule (the heap was fragmented: ~170 MB free and no
@@ -715,6 +735,7 @@ static bool CommitOnce(size_t offset, size_t length, RexGmAccess access) {
             const size_t hi = std::min(gap_end, AlignUp(offset + length, kPageSize));
             if (lo < hi && (lo != cur || hi != gap_end || align != kPageSize)) {
                 backing = memalign(kPageSize, hi - lo);
+                if (!backing) backing = LendBacking(hi - lo, kPageSize);  /* fc4-nx (2026-11-12, hw27) */
                 if (backing) {
                     cur = lo;
                     gap_end = hi;
@@ -751,12 +772,12 @@ static bool CommitOnce(size_t offset, size_t length, RexGmAccess access) {
         }
 
         if (!shadow) {
-            free(backing);
+            FreeBacking(backing, sz);
             s.last_result = REX_GM_ERR_NOCODEVA;
             return false;
         }
         if (R_FAILED(rc)) {
-            free(backing);
+            FreeBacking(backing, sz);
             s.last_result = rc;
             return false;
         }
@@ -771,7 +792,7 @@ static bool CommitOnce(size_t offset, size_t length, RexGmAccess access) {
         if (R_FAILED(rc)) {
             svcUnmapProcessCodeMemory(Proc(), reinterpret_cast<u64>(shadow),
                                       reinterpret_cast<u64>(backing), sz);
-            free(backing);
+            FreeBacking(backing, sz);
             s.last_result = rc;
             return false;
         }

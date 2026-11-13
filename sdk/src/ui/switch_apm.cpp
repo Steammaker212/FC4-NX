@@ -315,7 +315,9 @@ extern "C" void RexSwitchApmApply(void) {
 
 extern "C" void RexSwitchApmWatch(void) {
   const u32 emc0 = g_emc_original.load(std::memory_order_relaxed);
-  if (emc0 == 0 || g_up_given_emc.load(std::memory_order_relaxed)) {
+  // fc4-nx (2026-11-12, hw27): a raised memory clock asked for (RexSwitchApmAllowRam1600, fc4_clock_mem_mhz through
+  // sys-clk) is not lowered again.
+  if (emc0 == 0 || g_up_given_emc.load(std::memory_order_relaxed) || g_allow_ram_1600.load(std::memory_order_relaxed)) {
     return;  // nothing changed, or we already know this firmware does not allow it
   }
 

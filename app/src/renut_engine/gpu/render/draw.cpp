@@ -7520,6 +7520,7 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.depth_control = depth_words ? u32(cp.DepthControl) : 0;
   key.stencil_ref_mask = depth_words ? u32(dev.m_ValuesPacket.StencilRefMask) & 0xFFFFFF : 0;
   key.stencil_ref_mask_bf = depth_words ? u32(dev.m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFF : 0;
+  NoteStencilState(key.depth_control, key.stencil_ref_mask, key.stencil_ref_mask_bf);  // fc4-nx (2026-11-12, hw28)
   key.mode_control = u32(cp.ModeControl) & 0x7;
   key.alpha_to_coverage = (u32(cp.ColorControl) >> 4) & 1;
   if (primitive == kRectangleList) {
@@ -14686,6 +14687,8 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
       ++g_clear_repeats;
     else
       cmd->clearDepthStencil(zc, sc, depth, stencil & 0xFF, &host_rect, 1);
+    if (sc)
+      NoteStencilClear(stencil & 0xFF);  // fc4-nx (2026-11-12, hw28): banjo_renut_color_to_depth_stencil_bits
     // banjo-nx (banjo_renut_clear_repeat): what the target holds now; a plane this clear left alone keeps what was known
     // of it only while the image and its writes are the ones that knowledge was of.
     if (!is_whole) {

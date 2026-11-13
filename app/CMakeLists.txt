@@ -826,8 +826,13 @@ if(REXGLUE_PLATFORM_SWITCH)
     if(EXISTS "${RENUT_ICON}")
         set(RENUT_ICON_ARG ICON "${RENUT_ICON}")
     endif()
+    # fc4-nx (2026-11-12, hw28): the instrumented build says so on the homebrew menu.
+    set(RENUT_NRO_NAME "Far Cry 4")
+    if(BANJO_PGO STREQUAL "generate")
+        set(RENUT_NRO_NAME "Far Cry 4 (profiling)")
+    endif()
     rexglue_switch_add_nro(renut
-        NAME "Far Cry 4"
+        NAME "${RENUT_NRO_NAME}"
         AUTHOR "ChanseyIsTheBest"
         VERSION "0.1.0"
         ${RENUT_ICON_ARG})

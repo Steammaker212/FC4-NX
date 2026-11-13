@@ -123,6 +123,36 @@ namespace plume {
         return g_region.giveBackBottom(kRegionStep, [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
     }
 
+    // fc4-nx (2026-11-12, hw27): the region's free ranges lent to the CPU side (the guest's commits, through
+    // RexGmSetBackingSource) when newlib has no room. hw27 ran out of the heap (42 MB never handed out, the CPU side
+    // 1,906 MB) beside 344-375 MB free in the region, in 37 ranges above blocks still held at its bottom: after the
+    // loading peak (images 666 MB, the region at its 1,024 MB cap) the region could give back only 2 MB, and the game
+    // died two minutes later. Taken from the top, as blocks are, so the bottom can still go back to newlib.
+    static uint64_t g_regionLent = 0;  // under g_regionMutex
+    void *Deko3DRegionLend(size_t size, size_t align) {
+        const uint64_t span = alignUp64(size, kRegionGrain);
+        const uint64_t boundary = std::max<uint64_t>(align, kRegionGrain);
+        std::lock_guard<std::mutex> lock(g_regionMutex);
+        if (!g_regionOn || !g_region.high)
+            return nullptr;
+        const uintptr_t at = g_region.allocAligned(span, boundary);
+        if (!at)
+            return nullptr;
+        g_regionLent += span;
+        return reinterpret_cast<void *>(at);
+    }
+    bool Deko3DRegionTakeBack(void *p, size_t size) {
+        const uintptr_t at = reinterpret_cast<uintptr_t>(p);
+        std::lock_guard<std::mutex> lock(g_regionMutex);
+        if (!g_region.high || at < g_region.low || at >= g_region.high)
+            return false;  // newlib's (below the region)
+        const uint64_t span = alignUp64(size, kRegionGrain);
+        g_regionLent -= std::min(g_regionLent, span);
+        g_region.release(at, span, kRegionGiveBackAt, kRegionKeep, kRegionStep,
+                         [](uintptr_t low) { return regionMoveHeapEnd(low, false); });
+        return true;
+    }
+
     static std::atomic<bool> g_imageBestFit{true};  // sasrt-nx (2026-11-09 night; port 58): Deko3DSetImageBestFit
     void Deko3DSetImageBestFit(bool on) { g_imageBestFit.store(on, std::memory_order_relaxed); }
 
@@ -145,6 +175,7 @@ namespace plume {
         out.givebacks = g_region.givebacks;
         out.givenBack = g_region.givenBack;
         out.refused = g_regionRefused;
+        out.lent = g_regionLent;  // fc4-nx (2026-11-12, hw27)
     }
 
     // FNV-1a 64: the variant cache key (tools/deko3d_shaders.py computes the same over the same text).

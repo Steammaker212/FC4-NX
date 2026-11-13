@@ -13,6 +13,7 @@
 #include "renut_engine/gpu/render/edram_transfer.h"
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 
@@ -52,6 +53,12 @@ REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth_mask, true, "Banjo/Renut",
                     "depth its downsample wrote (ps_0c610e898c7ca69a, SV_Depth); taken whole, the colour target's "
                     "never-written depth bytes replaced that depth and the half-resolution particles (smoke, steam, "
                     "fire) drew through every object");
+REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth_stencil_bits, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-12, hw28): banjo_renut_color_to_depth draws a stencil pass only for the bits the "
+                    "game's draws can set (REPLACE: the reference under the write mask; increments, decrements, invert: "
+                    "the write mask) or test (the read mask of a test that can fail), and its clears' values; the "
+                    "others stay 0 as the clear left them. hw27: colour to depth 5.4 ms a frame, mostly eight full-screen "
+                    "stencil passes per transfer. false: all eight");
 REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth, true, "Banjo/Renut",
                     "fc4-nx (2026-11-10): a depth target bound after the 8_8_8_8 colour target over its EDRAM was "
                     "written takes that target's words as its depth and stencil (Far Cry 4's depth restore before the "
@@ -197,6 +204,42 @@ HostSurface *TransferSourceLocked(HostSurface *depth) {
 }
 }  // namespace
 
+// fc4-nx (2026-11-12, hw28): see NoteStencilState (edram_transfer.h). Only grows.
+std::atomic<uint32_t> g_stencil_bits{0};
+std::atomic<uint64_t> g_stencil_passes{0}, g_stencil_passes_skipped{0};
+
+void NoteStencilBits(uint32_t bits) {
+  bits &= 0xFFu;
+  if ((g_stencil_bits.load(std::memory_order_relaxed) | bits) != g_stencil_bits.load(std::memory_order_relaxed))
+    g_stencil_bits.fetch_or(bits, std::memory_order_relaxed);
+}
+
+void NoteStencilState(uint32_t dc, uint32_t ref_mask, uint32_t ref_mask_bf) {
+  if (!(dc & 1))
+    return;  // the stencil off
+  uint32_t bits = 0;
+  // RB_DEPTHCONTROL: a face's function at 'func' (7 = always), its fail, pass and depth-fail operations from 'ops'
+  // (0 keep, 1 zero, 2 replace, 3-7 increments, decrements, invert).
+  const auto face = [&](uint32_t func, uint32_t ops, uint32_t rm) {
+    const uint32_t ref = rm & 0xFF, read = (rm >> 8) & 0xFF, write = (rm >> 16) & 0xFF;
+    if (((dc >> func) & 7) != 7)
+      bits |= read;
+    for (uint32_t k = 0; k < 3; ++k) {
+      const uint32_t op = (dc >> (ops + 3 * k)) & 7;
+      if (op == 2)
+        bits |= ref & write;
+      else if (op >= 3)
+        bits |= write;
+    }
+  };
+  face(8, 11, ref_mask);
+  if (dc & 0x80)
+    face(20, 23, ref_mask_bf);
+  NoteStencilBits(bits);
+}
+
+void NoteStencilClear(uint32_t value) { NoteStencilBits(value); }
+
 bool ColorToDepthDueLocked(HostSurface *depth) {
   return TransferSourceLocked(depth) != nullptr;
 }
@@ -260,7 +303,16 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   }
   if (stencil && (channels & 1)) {
     cmd->clearDepthStencil(false, true, 0.0f, 0);
+    // fc4-nx (2026-11-12, hw28, banjo_renut_color_to_depth_stencil_bits): a bit no game draw sets or tests and no clear
+    // holds stays 0, as this clear leaves it.
+    static const bool by_bits = REXCVAR_GET(banjo_renut_color_to_depth_stencil_bits);
+    const uint32_t wanted = by_bits ? g_stencil_bits.load(std::memory_order_relaxed) : 0xFFu;
     for (uint32_t bit = 0; bit < 8; ++bit) {
+      if (!(wanted & (1u << bit))) {
+        g_stencil_passes_skipped.fetch_add(1, std::memory_order_relaxed);
+        continue;
+      }
+      g_stencil_passes.fetch_add(1, std::memory_order_relaxed);
       plume::RenderPipeline *pipeline = Pipeline(s, depth->format, 1 + bit);
       if (!pipeline)
         break;
@@ -281,6 +333,12 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   // write as restored and leaves the depth as the transfer decoded it.
   depth->restored_from_seq = std::max(depth->restored_from_seq, color->write_seq);
   static uint32_t logged = 0;
+  static uint64_t transfers = 0;  // fc4-nx (2026-11-12, hw28): and at each power of two, with the stencil passes
+  ++transfers;
+  if ((transfers & (transfers - 1)) == 0 && transfers >= 16)
+    RGPU_INFO("[renut] colour to depth: {} transfers so far; stencil passes {} drawn, {} not (bits {:02X}: "
+              "banjo_renut_color_to_depth_stencil_bits)", transfers, g_stencil_passes.load(std::memory_order_relaxed),
+              g_stencil_passes_skipped.load(std::memory_order_relaxed), g_stencil_bits.load(std::memory_order_relaxed));
   if (logged++ < 4 || banjo::renut_gpu::ResolveTraceOn())  // fc4-nx (2026-11-12): every one in a traced frame
     RGPU_INFO("[renut] depth target {:08X} ({}x{}, EDRAM {:03X}) takes the words of colour target {:08X} ({}x{}, host "
               "format {}, channels {:X}) over its EDRAM (banjo_renut_color_to_depth)", depth->guest_va, depth->width,

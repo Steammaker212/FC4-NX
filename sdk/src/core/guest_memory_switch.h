@@ -118,6 +118,10 @@ bool RexGmCommit(size_t offset, size_t length, RexGmAccess access);
 /* fc4-nx (2026-11-10): called (any thread, no lock of the caller's held) when a commit cannot be backed, before it is
  * tried again: the application gives memory back. */
 void RexGmSetMemoryPressureCallback(void (*callback)(void));
+/* fc4-nx (2026-11-12, hw27): a second source of backing for a chunk the heap cannot back (Far Cry 4: the renderer's GPU
+ * region's free ranges, plume::Deko3DRegionLend). lend(size, align) gives memory or NULL; take_back(p, size) returns it
+ * and says true, or false for memory that is not its own (the heap's). */
+void RexGmSetBackingSource(void* (*lend)(size_t size, size_t align), bool (*take_back)(void* p, size_t size));
 
 /* The reverse. Frees the backing. */
 bool RexGmDecommit(size_t offset, size_t length);

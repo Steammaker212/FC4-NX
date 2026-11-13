@@ -71,6 +71,7 @@ REXCVAR_DECLARE(int32_t, fc4_clock_mem_mhz);
 extern "C" {
 void RexSwitchApmRequestGpuMhz(int mhz);  // sdk/src/ui/switch_apm.cpp
 void RexSwitchApmApply(void);
+void RexSwitchApmAllowRam1600(int allow);  // sdk/src/ui/switch_apm.cpp (fc4-nx: fc4_clock_mem_mhz)
 void RexSwitchClocksForce(unsigned cpu_mhz, unsigned gpu_mhz, unsigned mem_mhz);  // sdk/src/ui/switch_sysclk.cpp
 }
 #endif
@@ -193,6 +194,9 @@ public:
         // banjo_gpu_boost (from sa2-nx): the official handheld GPU profile; switch_apm.cpp logs what it did on stderr
         // (rex_stderr.log) and requests nothing when docked.
         if (banjo::EnhancementActive(banjo::EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_boost))) {
+            // fc4-nx (2026-11-12, hw27): with fc4_clock_mem_mhz above the handheld 1331 the memory may rise: hw27's
+            // watchdog lowered sys-clk's 1600 three times before giving up.
+            RexSwitchApmAllowRam1600(REXCVAR_GET(fc4_clock_mem_mhz) > 1331);
             RexSwitchApmRequestGpuMhz(460);
             RexSwitchApmApply();
         }

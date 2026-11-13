@@ -100,6 +100,31 @@ struct GpuRegionRanges {
         return 0;
     }
 
+    // fc4-nx (2026-11-12, hw27, Deko3DRegionLend): 'size' bytes at an 'align' boundary from the free ranges, never
+    // growing the region: the highest place that fits, so the free space keeps gathering at the bottom. 0 when none fits.
+    uintptr_t allocAligned(uint64_t size, uint64_t align) {
+        if (!size || !align)
+            return 0;
+        for (auto it = free.rbegin(); it != free.rend(); ++it) {
+            const uintptr_t lo = it->first, hi = it->first + it->second;
+            if (it->second < size)
+                continue;
+            const uintptr_t at = (hi - size) / align * align;
+            if (at < lo)
+                continue;
+            free.erase(std::next(it).base());
+            if (at > lo)
+                free.emplace(lo, at - lo);
+            if (at + size < hi)
+                free.emplace(at + size, hi - (at + size));
+            used += size;
+            if (used > peak)
+                peak = used;
+            return at;
+        }
+        return 0;
+    }
+
     // A block's range back. When the free range at the bottom reaches 'giveBackAt', all of it but 'keep' (in whole
     // 'step's) goes back to newlib, if raise(new low) allows it.
     template <typename Raise>
