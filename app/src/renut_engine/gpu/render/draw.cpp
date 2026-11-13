@@ -3810,6 +3810,85 @@ void PushSharedConstants(plume::RenderCommandList *cmd, const SharedConstants &s
   }
   banjo::renut_gpu::CountPushedConstants(pushed_bytes, 1);
 }
+
+// fc4-nx (2026-11-13, hw32, banjo_renut_held_texture_check): after a draw's push, the texture and sampler words (lines
+// 0-7) as the GPU reads them, the held copy (plume binds the draw's textures from it as well), against the draw's own
+// (sc). A push leaves those lines out where it takes them for held already (kTextureLines: texture_lines_held,
+// texture_words_held); where that is wrong the draw samples another draw's textures, and its pipeline's fetch constants
+// (950-973, SasrtSpecWordsOf: from sc) disagree with the words its shader reads. hw30: with 950-957 in the split-form
+// shaders (5,127 pixel shaders) a dark teal picture, normal with them off (A/B 141), then a GPU fault. Counted and
+// logged; with banjo_renut_held_texture_repush, the differing lines are pushed now (the GPU reads the draw's words; off
+// by default until a run says which side is right). 'why': bit 0 texture_lines_held, bit 1 texture_words_held, bit 2
+// fetch_slots_equal, bit 3 the fast path. The constants themselves: banjo_renut_spec_from_held.
+REXCVAR_DEFINE_BOOL(banjo_renut_held_texture_check, true, "Banjo/Diagnostics",
+                    "fc4-nx (2026-11-13, hw32): after each draw's push, its texture and sampler words as the GPU reads "
+                    "them (the held copy) compared with its own, differences counted and logged");
+REXCVAR_DEFINE_BOOL(banjo_renut_held_texture_repush, false, "Banjo/Renut",
+                    "fc4-nx (2026-11-13, hw32): banjo_renut_held_texture_check's differing lines pushed again, so the "
+                    "GPU reads the draw's own texture words. Off: as hw31");
+REXCVAR_DEFINE_BOOL(banjo_renut_spec_from_held, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-13, hw32): a pushed draw's fetch constants 950-973 (sign, gamma and exponent words) "
+                    "from the words the GPU reads (the held copy of the pushed block), not the draw's block: the same "
+                    "values its shader reads without them, so the same pixels. Off: from the draw's block (hw30-hw31)");
+uint64_t g_spec_held_differ = 0;
+[[gnu::cold, gnu::noinline]] void NoteSpecHeldDiffer(const ShaderCacheEntry *ps_entry, u32 r, u32 own, u32 gpu,
+                                                     const char *what) {
+  ++g_spec_held_differ;
+  static u32 logged = 0;
+  if (logged < 32 || std::has_single_bit(g_spec_held_differ)) {
+    ++logged;
+    RGPU_WARN("[renut] spec words from the GPU's: PS {:016X} fetch {} {} word {:08X}, the draw's {:08X} ({} so far; "
+              "banjo_renut_spec_from_held)", ps_entry ? ps_entry->hash : 0, r, what, gpu, own, g_spec_held_differ);
+  }
+}
+// The block a pushed draw's fetch constants are made from (null: sc itself).
+inline const SharedConstants *SpecWordsSource(bool pushed) {
+  static const bool on = REXCVAR_GET(banjo_renut_spec_from_held);
+  return on && pushed && g_bound.pushed_shared_valid ? &g_bound.pushed_shared : nullptr;
+}
+uint64_t g_held_tex_checks = 0, g_held_tex_differ = 0, g_held_tex_fetched = 0;
+void CheckHeldTextureWords(plume::RenderCommandList *cmd, SharedConstants &sc, const ShaderCacheEntry *vs_entry,
+                           const ShaderCacheEntry *ps_entry, u32 why) {
+  static const bool on = REXCVAR_GET(banjo_renut_held_texture_check);
+  if (!on || !g_bound.pushed_shared_valid)
+    return;
+  if (std::has_single_bit(++g_held_tex_checks) && g_held_tex_checks >= 65536) [[unlikely]]
+    RGPU_INFO("[renut] held texture words: {} draws checked, {} differed, {} in slots their shaders fetch "
+              "(banjo_renut_held_texture_check)", g_held_tex_checks, g_held_tex_differ, g_held_tex_fetched);
+  const SharedConstants &held = g_bound.pushed_shared;
+  const u32 lines = banjo::renut_gpu::Lines64DifferMask(reinterpret_cast<const u8 *>(&held),
+                                                        reinterpret_cast<const u8 *>(&sc), 8) & kTextureLines;
+  if (!lines) [[likely]]
+    return;
+  u32 slots = 0;
+  for (u32 r = 0; r < 32; ++r)
+    slots |= u32(held.texture_indices[0][r] != sc.texture_indices[0][r] ||
+                 held.texture_indices[1][r] != sc.texture_indices[1][r] ||
+                 held.texture_indices[2][r] != sc.texture_indices[2][r] ||
+                 held.sampler_indices[r] != sc.sampler_indices[r]) << r;
+  const u32 mask = (vs_entry ? vs_entry->textureFetchMask : 0u) | (ps_entry ? ps_entry->textureFetchMask : 0u);
+  const u32 fetched = (mask >> 31) ? slots : slots & mask;
+  ++g_held_tex_differ;
+  g_held_tex_fetched += fetched != 0;
+  static u32 logged = 0;
+  if (logged < 32 || std::has_single_bit(g_held_tex_differ)) {
+    ++logged;
+    const u32 r = u32(std::countr_zero(fetched ? fetched : slots));
+    RGPU_WARN("[renut] held texture words: draw {} (why {:X}) VS {:016X} PS {:016X}: lines {:02X}, slots {:08X} "
+              "({:08X} fetched) differ from the GPU's; slot {}: 2D {:08X} (GPU {:08X}) 3D {:08X} ({:08X}) cube {:08X} "
+              "({:08X}) sampler {:08X} ({:08X}); {} of {} draws, {} with fetched slots (banjo_renut_held_texture_check)",
+              g_held_tex_checks, why, vs_entry ? vs_entry->hash : 0, ps_entry ? ps_entry->hash : 0, lines, slots,
+              fetched, r, sc.texture_indices[0][r], held.texture_indices[0][r], sc.texture_indices[1][r],
+              held.texture_indices[1][r], sc.texture_indices[2][r], held.texture_indices[2][r], sc.sampler_indices[r],
+              held.sampler_indices[r], g_held_tex_differ, g_held_tex_checks, g_held_tex_fetched);
+  }
+  static const bool repush = REXCVAR_GET(banjo_renut_held_texture_repush);
+  if (!repush)
+    return;
+  if (&sc == &g_draw_sc)
+    g_sc_dirty |= lines;
+  PushSharedConstants(cmd, sc);
+}
 #endif  // PLUME_DEKO3D
 
 TextureFetch DeviceTextureFetch(const d3d::Device &dev, u32 r) {
@@ -7356,7 +7435,8 @@ static_assert(sizeof(SasrtSpecWords::w) == sizeof(PipelineKey::sasrt_words));
 [[gnu::always_inline]] inline SasrtSpecWords SasrtSpecWordsOf(const SharedConstants &sc, const ShaderCacheEntry *vs_entry,
                                                               const ShaderCacheEntry *ps_entry,
                                                               const FloatConstants *vsc = nullptr,
-                                                              const Targets *targets = nullptr) {
+                                                              const Targets *targets = nullptr,
+                                                              const SharedConstants *gpu = nullptr) {
   SasrtSpecWords s{};
   if (!IsDeko3D())
     return s;
@@ -7450,10 +7530,16 @@ static_assert(sizeof(SasrtSpecWords::w) == sizeof(PipelineKey::sasrt_words));
   // sasrt-nx (2026-11-09, sasrt_gpu_fetch_conversion_spec; the fifth round): [12]-[15]. The sampler word packs Xenos'
   // gamma at bits 16-19 and the biased signs at 13-15 below the sampler slot (bit 20), as sasrt-nx's tree does
   // (checked by rr6-nx, 2026-11-09).
+  // fc4-nx (2026-11-13, hw32, banjo_renut_spec_from_held): [12]-[19] from 'gpu' (the words the GPU reads) when given.
+  const SharedConstants &fw = gpu ? *gpu : sc;
   if (ps_entry && On(sasrt::gpu_round::kFetchConvSpec)) {
     for (u32 bits = ps_entry->textureFetchMask & 0xFFu; bits; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
-      const u32 sampler = sc.sampler_indices[r], word = sc.texture_indices[0][r];
+      const u32 sampler = fw.sampler_indices[r], word = fw.texture_indices[0][r];
+      if (gpu && ((sampler ^ sc.sampler_indices[r]) & 0xFE000u)) [[unlikely]]
+        NoteSpecHeldDiffer(ps_entry, r, sc.sampler_indices[r], sampler, "sampler");
+      if (gpu && ((word ^ sc.texture_indices[0][r]) & 0x3F00000u)) [[unlikely]]
+        NoteSpecHeldDiffer(ps_entry, r, sc.texture_indices[0][r], word, "2D");
       const u32 field = 0x8000u | ((sampler >> 16) & 15u) | ((sampler >> 13) & 7u) << 4 | ((word >> 20) & 63u) << 7;
       s.w[12 + r / 2] |= field << (16 * (r & 1));
     }
@@ -7462,8 +7548,8 @@ static_assert(sizeof(SasrtSpecWords::w) == sizeof(PipelineKey::sasrt_words));
   if (ps_entry && On(sasrt::gpu_round::kFetchExpSpec)) {
     for (u32 bits = ps_entry->textureFetchMask & 0xFFu; bits; bits &= bits - 1) {
       const u32 r = u32(std::countr_zero(bits));
-      s.w[16 + r / 4] |= (0x80u | ((sc.texture_indices[1][r] >> 20) & 63u)) << (8 * (r & 3));
-      s.w[18 + r / 4] |= (0x80u | ((sc.texture_indices[2][r] >> 20) & 63u)) << (8 * (r & 3));
+      s.w[16 + r / 4] |= (0x80u | ((fw.texture_indices[1][r] >> 20) & 63u)) << (8 * (r & 3));
+      s.w[18 + r / 4] |= (0x80u | ((fw.texture_indices[2][r] >> 20) & 63u)) << (8 * (r & 3));
     }
   }
   return s;
@@ -11145,6 +11231,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   SetShared(sc, sc.memexport_address, memexport_address);
   plume::Deko3DBindMemExport(cmd, memexport);
   PushSharedConstants(cmd, sc);
+  CheckHeldTextureWords(cmd, sc, vs->entry, ps ? ps->entry : nullptr, 8u);  // fc4-nx (2026-11-13, hw32)
   banjo::renut_gpu::CountSharedConstants(false);
 #endif
 
@@ -11180,7 +11267,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // mesh: a new address at 69 % of the shadow draws) keeps the key and the pipeline; compared with the key's own.
   const u32 plain_fetches = SasrtPlainFetchMask(sc, ps_entry, vs->entry);  // sasrt-nx (2026-11-08); vivapinata-nx: vs
   const u32 clip_bit = SasrtClipBit(sc);  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
-  const SasrtSpecWords spec_words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets);  // sasrt-nx (third round)
+  const SasrtSpecWords spec_words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets,  // sasrt-nx (third round)
+                                                     SpecWordsSource(true));  // fc4-nx (hw32)
   const bool key_inputs = f.key_rs_epoch != f.rs_epoch || !f.pipeline || !f.kp || depth_only != f.depth_only ||
                           std::memcmp(f.kp->sasrt_words, spec_words.w, sizeof(spec_words.w)) != 0 ||  // sasrt-nx
                           misc != f.key_misc || f.prebuild_epoch != prebuild_epoch ||
@@ -13264,6 +13352,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     PushSharedConstants(s.command_list, sc,
                         (texture_lines_held || texture_words_held ? kTextureLines : 0u) |
                             (fetch_slots_equal ? kFetchSlotLines : 0u));
+    CheckHeldTextureWords(s.command_list, sc, vs->entry, ps ? ps->entry : nullptr,  // fc4-nx (2026-11-13, hw32)
+                          u32(texture_lines_held) | u32(texture_words_held) << 1 | u32(fetch_slots_equal) << 2);
     held_texture_fill = textures_reused ? 0 : g_texture_fills;
     g_held_fetch_slots_zero = fetch_mask == 0;  // the buffer holds this draw's now
     texture_push_seq = chain.seq;
@@ -13368,7 +13458,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   }
   key.reserved = (key.reserved & ~8u) | SasrtClipBit(sc);  // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec)
   {  // sasrt-nx (2026-11-08, the third round: SasrtSpecWordsOf)
-    const SasrtSpecWords words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets);
+    const SasrtSpecWords words = SasrtSpecWordsOf(sc, vs->entry, ps_entry, &vs_constants, &targets,
+                                                  SpecWordsSource(pushed));  // fc4-nx (2026-11-13, hw32)
     std::memcpy(key.sasrt_words, words.w, sizeof(words.w));
   }
   if (reuse_on) {

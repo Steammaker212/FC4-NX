@@ -1338,3 +1338,18 @@ the default settings on the base on as they are tuned for accuracy and performan
   FastDrawLocked 5.8 %, free 4.2 %. Leaf callers: FlushVertexFillsLocked 59 % (the fetch data copies: 1.5-1.9 GB per
   10 s), ConvertVertices 18 %, ReadLevel 10 %. Ranges copied mostly because the stream was "written lately" (~62k draws
   per 10 s).
+- hw31's run (hw31 NRO, hw30 shaders, colour compression off, A/B "142,141"): the windows with 141 (950-957) on were
+  teal, the 141-off half of the 05:57:04 clip normal: the fetch conversion constants, not the 3D/cube exponents. The GPU
+  channel failed again at the present (error info type 1: 00000A00 00000000 00A22000 00000001; hw30: ...00219000...).
+  The clips show no healing, and every one had the broken shaders: the colour-compression test is still open.
+- The fetchconv pass checks out (the split form's uses all mask the field; ps_1CBF5202: `_245 & 1u` the PWL gamma,
+  `_247 & 1u` the signed conversion, both the same bits of the constant), as do the packing (SasrtSpecWordsOf), the
+  pipeline keys, the generic pipelines (sasrt_words zero: read at run time) and plume's variants. So the constants come
+  from words the GPU does not read: SasrtSpecWordsOf reads sc, the shaders and plume's bound textures the held copy of
+  the pushed block, and a push leaves the texture lines out where it takes them for held (kTextureLines).
+- hw32: banjo_renut_spec_from_held (on): a pushed draw's constants 950-973 from the held copy (the words its shader and
+  plume's texture binds read), so a specialised shader computes what the unspecialised one does; differences from sc
+  logged ("[renut] spec words from the GPU's"). banjo_renut_held_texture_check (on): after each push, lines 0-7 of the
+  held copy against sc, logged ("[renut] held texture words", with the held cases that applied);
+  banjo_renut_held_texture_repush (off) would push them again. Test: the hw30 shaders, A/B "141" (both halves should
+  look the same), colour compression still off.
