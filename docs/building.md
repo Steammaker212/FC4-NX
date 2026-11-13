@@ -22,6 +22,20 @@ The second does what the disc's installer does on the console: the files of `ins
 
 ## 2. Code generation and the PC build
 
+**Code generation again.** The PC build regenerates by itself when the generator (`sdk/out/win-amd64/rexglue.exe`)
+relinks. A change to a post-codegen tool, to a header the generated code includes, or a port that says "take it with a
+code generation" needs it by hand: `powershell -ExecutionPolicy Bypass -File tools/codegen.ps1`, then
+`python tools/post_codegen.py` in full (never one of its steps alone on a finished tree: tools/localize_native.py
+refuses copies there), then the builds. Its log names what each step did; `reg_liveness` and `localize_native` print
+what the machine copies leave out.
+
+**A new game's calling convention.** Port 121's register liveness (tools/reg_liveness.py) relies on the 360 convention
+(v1 is the first vector argument and result; v0 and v32-v63 are scratch; a function reached through a pointer returns
+to a caller that reads only results). Check it on each game before trusting it: `python tools/cc_entry_census.py` must
+end with "none", and every read `python tools/cc_exit_census.py` lists must be value-independent. If a game breaks it,
+generate with `SASRT_REG_LIVENESS_EXIT_ABI=0` (and `SASRT_REG_LIVENESS_HOOKS_ABI=0` for a vector hit).
+
+
 ```bat
 tools\fc4_build_rexglue.bat   :: the code generator (ReXGlue)
 tools\fc4_codegen.bat         :: code generation on app\renut_manifest.toml (game.xex -> app\generated)
