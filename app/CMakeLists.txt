@@ -833,7 +833,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     endif()
     rexglue_switch_add_nro(renut
         NAME "${RENUT_NRO_NAME}"
-        AUTHOR "ChanseyIsTheBest"
+        AUTHOR "Steam_DuB"
         VERSION "0.1.0"
         ${RENUT_ICON_ARG})
 endif()

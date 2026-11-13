@@ -1250,3 +1250,28 @@ the default settings on the base on as they are tuned for accuracy and performan
 - PGO (the guide's first CPU step; SASRT +9.2 % fps): hw28's instrumented NRO (BANJO_PGO=generate, LTO off, copies in
   place: app/out/switch-pgo-gen; "Far Cry 4 (profiling)" on the homebrew menu) streams its counts to pgo/ beside the
   NRO; tools/pgo_merge.py into pgo-inplace/, then the optimised build (BANJO_PGO=use, LTO: app/out/switch-pgo-use).
+
+## Console run hw28 (2026-11-13) and the crash's real cause
+- The user: it "eventually" crashed again; black frames; fc4-nx-pgo.nro not on the homebrew menu. Logs in
+  out/switch_runs/hw28 (fc4.log from 01:05, the Atmosphere report 02615090957_03db12780bd84000.log).
+- **Both crashes (hw27 at 22:20:22, hw28 at 01:09:16) are the same: Atmosphere 2359-0001, a user break on the render
+  thread: PresentLocked -> dkQueuePresentImage -> dk::detail::RaiseError(DkResult_Fail) -> diagAbortWithResult.**
+  dkQueuePresentImage raises it when the queue is in its error state (Queue +16 == 2), which Queue::checkError sets
+  when the GPU channel's error notifier fires: a GPU fault, not the CPU side out of memory (the hw27 reading above
+  was wrong: its crash report was not read). hw28's lend never ran ("0 MB lent").
+- Each came within a second of the governor giving empty image chunks back ("image heap: 19 MiB / 103 MiB of empty
+  chunks given back"). The cause in plume's retirement: an object retired took the *next* submission's serial, but with
+  banjo_deko3d_kick_submit the next submission is often the list ended at the previous kick, while the list that drew
+  with the object (still open) goes out a kick later. The image was freed when the earlier list's fence signalled:
+  its memory reused by another image (garbage, black frames) or, its chunk empty, unmapped by the governor; the late
+  list then faulted the channel.
+- Fix (hw29): plume_deko3d Deko3DDevice::openLists. begin() gives each list a sequence number; what is retired while a
+  list is open waits unstamped and takes the serial of the submission after which no list begun before it is still
+  open (executeCommandLists closes the lists it put in the queue before noteSubmission's fence); a list open for 512
+  submissions is taken as abandoned (logged). The record worker that would delay begin() is Vulkan-only.
+- Diagnostic: Deko3DDevice::logQueueError logs the channel's error notification and info (deko3d 0.5's NvGpuChannel at
+  DkQueue +0x18) once, at the failed submission or present, before deko3d's abort.
+- NRO author Steam_DuB (app/CMakeLists.txt; the user's request). On the SD both NROs sit in /switch/fc4-nx as
+  fc4-nx-hw28.nro and fc4-nx-pgo.nro, with no fc4-nx.nro: hbmenu shows a folder holding <folder>.nro as that NRO only,
+  so the folder is now browsable. The game finds game_root and its data beside the NRO, so a second folder would need
+  the 11 GB copied.

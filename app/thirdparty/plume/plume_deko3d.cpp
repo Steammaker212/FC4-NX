@@ -1609,7 +1609,26 @@ namespace plume {
 
     void Deko3DDevice::retire(const Deko3DImageAlloc &image, DkMemBlock block) {
         std::lock_guard<std::mutex> lock(retireMutex);
-        retired.push_back({submitSerial.load(std::memory_order_acquire), image, block});
+        // fc4-nx (2026-11-13, hw29): a list still open may draw with it (openLists, plume_deko3d.h)
+        const bool waits = !openLists.empty();
+        retired.push_back({waits ? kUnstamped : submitSerial.load(std::memory_order_acquire), image, block, lastListSeq});
+        if (waits)
+            ++unstamped;
+    }
+
+    void Deko3DDevice::listOpened(uint64_t &seq) {
+        std::lock_guard<std::mutex> lock(retireMutex);
+        if (seq)
+            openLists.erase(seq);  // begun again without a submission
+        seq = ++lastListSeq;
+        openLists.insert(seq);
+    }
+
+    void Deko3DDevice::listClosed(uint64_t seq) {
+        if (!seq)
+            return;
+        std::lock_guard<std::mutex> lock(retireMutex);
+        openLists.erase(seq);
     }
 
     void Deko3DDevice::noteSubmission() {
@@ -1622,6 +1641,28 @@ namespace plume {
             // The ring wrapped: that older submission must be finished before its fence is reused.
             dkFenceWait(&fence, -1);
             completedSerial.store(std::max(completedSerial.load(), serialFenceValue[serial % SerialFences]));
+        }
+        // fc4-nx (2026-11-13, hw29): what waited for the lists submitted just before this fence (openLists)
+        if (unstamped) {
+            uint64_t oldest = openLists.empty() ? 0 : *openLists.begin();
+            if (oldest != oldestOpenSeq) {
+                oldestOpenSeq = oldest;
+                oldestOpenSince = serial;
+            } else if (oldest && serial - oldestOpenSince > 512) {
+                // never submitted nor begun again: its objects are not held for ever
+                if (abandonedLogged++ < 8)
+                    logf("command list %" PRIu64 " open for 512 submissions: what was retired is freed without it",
+                         oldest);
+                openLists.erase(oldest);
+                oldestOpenSeq = 0;
+            }
+            const uint64_t minOpen = openLists.empty() ? kUnstamped : *openLists.begin();
+            for (Retired &r : retired) {
+                if (r.serial == kUnstamped && r.afterList < minOpen) {
+                    r.serial = serial;
+                    --unstamped;
+                }
+            }
         }
         dkQueueSignalFence(queue, &fence, false);
         serialFenceValue[serial % SerialFences] = serial;

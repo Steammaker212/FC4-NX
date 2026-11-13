@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>  // fc4-nx (2026-11-13, hw29): Deko3DDevice::openLists
 #include <memory>
 #include <mutex>
 #include <string>
@@ -445,6 +446,7 @@ namespace plume {
         DkCmdBuf cmd = nullptr;
         DkCmdList list = 0;
         bool open = false;
+        uint64_t seq = 0;  // fc4-nx (2026-11-13, hw29): Deko3DDevice::openLists (0: not begun)
         // Command memory: blocks reused from the start at each begin() (the application waits for the list's last
         // submission before it begins it again, as Vulkan requires).
         std::vector<std::pair<DkMemBlock, uint32_t>> memory;
@@ -778,8 +780,22 @@ namespace plume {
             uint64_t serial;
             Deko3DImageAlloc image;
             DkMemBlock block;
+            uint64_t afterList;  // fc4-nx (2026-11-13, hw29): the last list begun when it was retired
         };
         std::vector<Retired> retired;
+        // fc4-nx (2026-11-13, hw29; the hw27 and hw28 crashes): the command lists begun and not yet submitted (their
+        // begin() sequence numbers). What is retired while one is open waits, unstamped, for the submission after which
+        // no list begun before the retirement is still open, and takes that submission's serial. With
+        // banjo_deko3d_kick_submit a frame's lists go out a kick late, so "the next submission" could be an earlier
+        // list: an image was freed (and its chunk given back by the governor) before the list that drew with it ran;
+        // the GPU channel's error, then dkQueuePresentImage's abort (Atmosphere: 2359-0001, the render thread).
+        static constexpr uint64_t kUnstamped = UINT64_MAX;
+        uint64_t lastListSeq = 0;
+        std::set<uint64_t> openLists;
+        size_t unstamped = 0;
+        uint64_t oldestOpenSeq = 0, oldestOpenSince = 0;
+        uint32_t abandonedLogged = 0;
+        bool queueErrorLogged = false;
         std::atomic<uint64_t> submitSerial{1};
         std::atomic<uint64_t> completedSerial{0};
         static constexpr uint32_t SerialFences = 16;
@@ -859,6 +875,9 @@ namespace plume {
         void retire(const Deko3DImageAlloc &image, DkMemBlock block);
         void collectRetired();
         void noteSubmission(); // after a submission: a fence for its serial
+        void listOpened(uint64_t &seq);  // fc4-nx (2026-11-13, hw29): openLists
+        void listClosed(uint64_t seq);   // submitted or destroyed
+        void logQueueError(const char *where);  // fc4-nx (2026-11-13, hw29): the channel's error, once
         // banjo-nx (2026-10-21): 'pendingKey' set (asyncVariants): a variant neither loaded nor in the cache is queued
         // for the uam thread and the shader's generic one is returned, its key in *pendingKey (0 otherwise).
         // banjo-nx (2026-10-23): 'noCompile': nullptr instead of compiling a variant neither loaded nor in the cache.

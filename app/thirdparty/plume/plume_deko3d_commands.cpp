@@ -84,6 +84,7 @@ namespace plume {
     }
 
     Deko3DCommandList::~Deko3DCommandList() {
+        device->listClosed(seq);  // fc4-nx (2026-11-13, hw29)
         if (device->queue)
             dkQueueWaitIdle(device->queue);
         if (cmd)
@@ -133,6 +134,7 @@ namespace plume {
         // transient memory is free again. dkCmdBufClear rewinds into the memory fed last, so the first block is fed
         // explicitly (SwitchWakerHD: deko3d 0.5.0's clear keeps the old position).
         dkCmdBufClear(cmd);
+        device->listOpened(seq);  // fc4-nx (2026-11-13, hw29): Deko3DDevice::openLists
         pendingBarrier = false;  // banjo-nx (2026-10-19): nothing held over from the list before
         pendingBarrierMode = DkBarrier_None;
         pendingBarrierInvalidate = 0;
@@ -2277,6 +2279,33 @@ namespace plume {
         device->destroyBlock(out);
     }
 
+    // fc4-nx (2026-11-13, hw29): the GPU channel's error notification and info, once. deko3d 0.5's queue keeps its
+    // NvGpuChannel at +0x18 (Queue::checkError reads the notification there before it marks the queue failed).
+    void Deko3DDevice::logQueueError(const char *where) {
+        if (queueErrorLogged || !queue)
+            return;
+        queueErrorLogged = true;
+        NvGpuChannel *channel = reinterpret_cast<NvGpuChannel *>(reinterpret_cast<char *>(queue) + 0x18);
+        NvNotification n{};
+        NvError e{};
+        const Result rn = nvGpuChannelGetErrorNotification(channel, &n);
+        const Result re = nvGpuChannelGetErrorInfo(channel, &e);
+        size_t pending = 0, waiting = 0, lists = 0;
+        {
+            std::lock_guard<std::mutex> lock(retireMutex);
+            pending = retired.size();
+            waiting = unstamped;
+            lists = openLists.size();
+        }
+        logf("GPU queue failed (seen at the %s): notification %08X info32 %08X info16 %04X status %04X; error info "
+             "%08X type %u: %08X %08X %08X %08X %08X %08X %08X %08X; submission %" PRIu64 ", completed %" PRIu64
+             "; retired %zu (%zu waiting for open lists, %zu open)", where, unsigned(rn), unsigned(n.info32),
+             unsigned(n.info16), unsigned(n.status), unsigned(re), unsigned(e.type), unsigned(e.info[0]),
+             unsigned(e.info[1]), unsigned(e.info[2]), unsigned(e.info[3]), unsigned(e.info[4]), unsigned(e.info[5]),
+             unsigned(e.info[6]), unsigned(e.info[7]), submitSerial.load(), completedSerial.load(), pending, waiting,
+             lists);
+    }
+
     Deko3DCommandQueue::Deko3DCommandQueue(Deko3DDevice *device, RenderCommandListType type) : device(device), type(type) {
 #if defined(PLUME_DEKO3D_GUARDS)
         readbackSelfTest(device);
@@ -2299,6 +2328,8 @@ namespace plume {
             const Deko3DCommandList *cl = static_cast<const Deko3DCommandList *>(commandLists[i]);
             if (cl && cl->list)
                 dkQueueSubmitCommands(device->queue, cl->list);
+            if (cl)
+                device->listClosed(cl->seq);  // fc4-nx (2026-11-13, hw29): in the queue before noteSubmission's fence
         }
         if (signalFence) {
             Deko3DCommandFence *f = static_cast<Deko3DCommandFence *>(signalFence);
@@ -2309,6 +2340,8 @@ namespace plume {
         }
         device->noteSubmission();
         dkQueueFlush(device->queue);
+        if (dkQueueIsInErrorState(device->queue))
+            device->logQueueError("submission");  // fc4-nx (2026-11-13, hw29)
         device->checkGuards();
         device->collectRetired();
     }
@@ -2462,6 +2495,9 @@ namespace plume {
     bool Deko3DSwapChain::present(uint32_t textureIndex, RenderCommandSemaphore **, uint32_t) {
         if (!swapchain)
             return false;
+        // fc4-nx (2026-11-13, hw29): deko3d aborts a present on a failed queue (hw27, hw28): what failed, first
+        if (dkQueueIsInErrorState(device->queue))
+            device->logQueueError("present");
         dkQueuePresentImage(device->queue, swapchain, int(textureIndex));
         return true;
     }
