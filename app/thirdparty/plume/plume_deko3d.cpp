@@ -1405,10 +1405,19 @@ namespace plume {
     // banjo-nx (2026-10-28, the console's OOM): what the heap's room is short of: the image heap's empty chunks go back
     // below it (the application's rule for its own spares, f7b), and kept above it (a chunk given back is made again by
     // the next texture: a 64 MB allocation and a GPU mapping).
-    static bool heapRoomShort() {
+    // fc4-nx (2026-11-12, hw26c): with the GPU region's free bytes and the kept target blocks, as the governor counts
+    // its room (renut surfaces.cpp, sasrt_memory_governor). The chunks and target blocks live in the region, so giving
+    // them back never raised sbrk's room: Far Cry 4 at 720p has ~200 MB of it and ~120 MB free in the region, and every
+    // frame that retired an image gave back its chunks and the target-block cache (19 MiB), made again the next frame
+    // (the log's "image heap: 19 MiB of empty chunks given back" each frame; 7,434 target blocks made in 4 minutes).
+    static bool heapRoomShort(uint64_t kept) {
         char *brk = static_cast<char *>(sbrk(0));
-        const uint64_t room = (brk && fake_heap_end > brk) ? uint64_t(fake_heap_end - brk) : 0;
-        return room < (uint64_t(256) << 20);
+        uint64_t room = (brk && fake_heap_end > brk) ? uint64_t(fake_heap_end - brk) : 0;
+        Deko3DGpuRegionInfo region{};
+        Deko3DGpuRegionFigures(region);
+        if (region.on)
+            room += region.freeBytes;
+        return room + kept < (uint64_t(256) << 20);
     }
 
     uint64_t Deko3DDevice::releaseEmptyChunksLocked() {
@@ -1628,9 +1637,10 @@ namespace plume {
         const bool freed_images = kept != retired.size();
         retired.resize(kept);
         // banjo-nx (2026-10-28, the console's OOM): chunks emptied by those, back to the heap while its room is short.
-        if (freed_images && heapRoomShort()) {
+        if (freed_images) {
             std::lock_guard<std::mutex> heap(heapMutex);
-            releaseEmptyChunksLocked();
+            if (heapRoomShort(targetCacheBytes))
+                releaseEmptyChunksLocked();
         }
     }
 

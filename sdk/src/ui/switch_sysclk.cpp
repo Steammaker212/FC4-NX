@@ -410,18 +410,20 @@ void Enable(bool enabled) {
  * like the Reverse-NX override. On the console Far Cry 4's renderer thread took ~45 ms a frame and the GPU ~32 ms at the
  * stock handheld 1020 / 460.8 MHz: 1785 MHz (the CPU boost clock games use while loading) and 768 MHz (the docked GPU
  * clock) bring both under 33 ms. Nothing happens without sys-clk (or a fork) installed: the log says so.
+ * fc4-nx (2026-11-12, hw26c, fc4_clock_mem_mhz): and the memory (module 2): at 720p the GPU's resolves, colour-to-depth
+ * copies and full-screen passes are bandwidth-bound, and handheld leaves it at 1331.2 MHz (the docked 1600).
  */
-void Force(uint32_t cpu_mhz, uint32_t gpu_mhz) {
-  if (!cpu_mhz && !gpu_mhz) {
+void Force(uint32_t cpu_mhz, uint32_t gpu_mhz, uint32_t mem_mhz) {
+  if (!cpu_mhz && !gpu_mhz && !mem_mhz) {
     return;
   }
   if (!Open()) {
     std::fprintf(stderr, "[clocks] fc4_clock_*: no sys-clk sysmodule answers: the clocks stay the system's\n");
     return;
   }
-  const uint32_t hz[2] = {cpu_mhz * 1000000u, gpu_mhz * 1000000u};
-  Result rc[2] = {0, 0};
-  for (unsigned m = 0; m < 2; ++m) {
+  const uint32_t hz[kModules] = {cpu_mhz * 1000000u, gpu_mhz * 1000000u, mem_mhz * 1000000u};
+  Result rc[kModules] = {0, 0, 0};
+  for (unsigned m = 0; m < kModules; ++m) {
     if (hz[m]) {
       rc[m] = PutOverride(m, hz[m]);
       if (R_SUCCEEDED(rc[m])) {
@@ -429,8 +431,10 @@ void Force(uint32_t cpu_mhz, uint32_t gpu_mhz) {
       }
     }
   }
-  std::fprintf(stderr, "[clocks] fc4_clock_*: CPU %u MHz (0x%X), GPU %u MHz (0x%X) held by sys-clk until exit\n",
-               cpu_mhz, unsigned(rc[0]), gpu_mhz, unsigned(rc[1]));
+  std::fprintf(stderr,
+               "[clocks] fc4_clock_*: CPU %u MHz (0x%X), GPU %u MHz (0x%X), memory %u MHz (0x%X) held by sys-clk until "
+               "exit (0 = the system's)\n",
+               cpu_mhz, unsigned(rc[0]), gpu_mhz, unsigned(rc[1]), mem_mhz, unsigned(rc[2]));
 }
 
 }  // namespace rex::ui::switch_sysclk
@@ -439,8 +443,8 @@ extern "C" void RexSwitchClocksReverseEnable(int enabled) {
   rex::ui::switch_sysclk::Enable(enabled != 0);
 }
 
-extern "C" void RexSwitchClocksForce(unsigned cpu_mhz, unsigned gpu_mhz) {
-  rex::ui::switch_sysclk::Force(cpu_mhz, gpu_mhz);
+extern "C" void RexSwitchClocksForce(unsigned cpu_mhz, unsigned gpu_mhz, unsigned mem_mhz) {
+  rex::ui::switch_sysclk::Force(cpu_mhz, gpu_mhz, mem_mhz);
 }
 
 #endif  // REX_PLATFORM_SWITCH

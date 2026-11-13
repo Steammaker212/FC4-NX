@@ -4,9 +4,11 @@
 # Clocks held through sys-clk while the game runs (released when it exits; nothing happens without sys-clk).
 # CPU: 1785 (the boost clock games use while loading), 1020 (stock), 0 = leave it to the system.
 # GPU: 768 (the docked clock), 460 (stock handheld), 0 = leave it to the system.
+# Memory: 1600 (the docked clock), 1331 (stock handheld), 0 = leave it to the system.
 # The stock handheld clocks hold the gameplay near 15 fps; these bring it toward 30, using more battery.
 fc4_clock_cpu_mhz = 1785
 fc4_clock_gpu_mhz = 768
+fc4_clock_mem_mhz = 1600
 
 # The 3D image's height, handheld and docked: 720 (native), or 540 for less GPU work (scaled up to the screen).
 banjo_renut_render_height_handheld = 720

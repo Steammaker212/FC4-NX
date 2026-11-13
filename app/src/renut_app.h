@@ -66,11 +66,12 @@ REXCVAR_DECLARE(bool, banjo_gpu_zcull_greater);
 namespace fc4 { void StartStackReport(); }  // src/fc4_stack_report.cpp (PC: fc4_stack_report_s)
 REXCVAR_DECLARE(int32_t, fc4_clock_cpu_mhz);  // src/fc4_switch_settings.cpp
 REXCVAR_DECLARE(int32_t, fc4_clock_gpu_mhz);
+REXCVAR_DECLARE(int32_t, fc4_clock_mem_mhz);
 #if REX_PLATFORM_SWITCH
 extern "C" {
 void RexSwitchApmRequestGpuMhz(int mhz);  // sdk/src/ui/switch_apm.cpp
 void RexSwitchApmApply(void);
-void RexSwitchClocksForce(unsigned cpu_mhz, unsigned gpu_mhz);  // sdk/src/ui/switch_sysclk.cpp
+void RexSwitchClocksForce(unsigned cpu_mhz, unsigned gpu_mhz, unsigned mem_mhz);  // sdk/src/ui/switch_sysclk.cpp
 }
 #endif
 
@@ -195,8 +196,9 @@ public:
             RexSwitchApmRequestGpuMhz(460);
             RexSwitchApmApply();
         }
-        // fc4-nx (2026-11-10): Far Cry 4's clocks held through sys-clk (fc4_clock_cpu_mhz / fc4_clock_gpu_mhz).
-        RexSwitchClocksForce(unsigned(REXCVAR_GET(fc4_clock_cpu_mhz)), unsigned(REXCVAR_GET(fc4_clock_gpu_mhz)));
+        // fc4-nx (2026-11-10): Far Cry 4's clocks held through sys-clk (fc4_clock_cpu_mhz / _gpu_mhz / _mem_mhz).
+        RexSwitchClocksForce(unsigned(REXCVAR_GET(fc4_clock_cpu_mhz)), unsigned(REXCVAR_GET(fc4_clock_gpu_mhz)),
+                             unsigned(REXCVAR_GET(fc4_clock_mem_mhz)));
 #endif
 #if BANJO_RENUT_RENDERER
         if (banjo::renut_gpu::Active()) {

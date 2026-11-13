@@ -15,3 +15,9 @@ REXCVAR_DEFINE_INT32(fc4_clock_gpu_mhz, 768, "FC4/Switch",
                      "0 = leave it to the system and sys-clk's own profile")
     .range(0, 1305)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fc4-nx (2026-11-12, hw26c): at 720p the GPU's copies and full-screen passes wait on memory (81-95 ms a frame).
+REXCVAR_DEFINE_INT32(fc4_clock_mem_mhz, 1600, "FC4/Switch",
+                     "Memory clock held through sys-clk while the game runs: 1600 (the docked clock), 1331 (stock "
+                     "handheld), 0 = leave it to the system and sys-clk's own profile")
+    .range(0, 2133)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);

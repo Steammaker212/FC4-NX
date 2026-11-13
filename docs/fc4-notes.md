@@ -1173,3 +1173,46 @@ the default settings on the base on as they are tuned for accuracy and performan
   fails it if the entry needs a veneer or comes before _start (tested: fails on hw26's ELF and on the .crt0 try,
   passes hw25's). hw26c: the entry 46 KB after _start, a direct branch. Ryubing boots it past the old crash point
   (emu26c). On the SD: fc4-nx.nro (hw26c); the ELF is out/switch_runs/renut_hw26c.elf.
+
+## Console run hw26c (2026-11-12) and hw27
+- The user: hw26c starts; a few graphical issues at the start, "the rocks appear weird", and it crashed later. No
+  captures. Logs in out/switch_runs/hw26c (fc4.log from 19:57; the session alone in s26c.log). The log stops at
+  20:00:54 mid-gameplay with nothing after it, and rex_crash.log is hw26b's: no CPU exception reached the handler (a
+  GPU fault or the system ending the process; the heap was nearly full).
+- Frame rate: menus 25-28 fps, gameplay 10-13 fps (hw25 at 960x528: 15-17). GPU 80-95 ms a frame at 1280x704
+  (renut_gpu_profile): main pass 38 ms (359 draws), the 1280x720 composites 9 ms (4 draws), resolves 8, colour to
+  depth 7 (flat in every line: a fixed cost, the depth pass plus eight stencil-bit passes per transfer), the 4x half-res
+  target 4 (msaa_level 4: the SD's katamari.toml, as in hw25), shadow map 4, depth resolves 2, SMAA 3. hw25's per-shader
+  profile: ps_1CBF5202693861BA 16 ms of 30 in the main pass (117 draws; 26 KB of GLSL, 5 fetches).
+- Memory: heap 2,969 MB (hw25 3,028: 60 MB more code), ~200 MB of it never handed out; the GPU region 1,024 MB with
+  ~120 MB free in 41 ranges; 141 render targets 311 MB (hw25 184 MB at 0.75x). The deko3d retire path gave the image
+  heap's empty chunks and the target-block cache back whenever sbrk's room was under 256 MB (heapRoomShort), which it
+  always was, though those blocks live in the GPU region and giving them back never raised that room: "image heap: 19
+  MiB of empty chunks given back" every frame and 7,434 target blocks made again in 4 minutes. Fix (hw27):
+  heapRoomShort counts the region's free bytes and the kept target blocks, as the governor does.
+- Dropped draws (a vertex shader the renderer does not know, words 00000006 00000001): ~500 in the session, as in
+  hw23-hw25 (not new).
+- The base moved on (ports 118-129, 93892326; applied as a patch over the scrubbed base, README.md left out): 118 MSAA
+  off and SMAA on by default (the SD's msaa_level 4 is the player's), 119 dynamic resolution's step-up rule, 120 the
+  XMA kick without the lock (off), 121 whole-program register liveness and stack-store forwarding for the machine
+  copies (with a code generation), 122 pgo_merge's guard, 123 one FP flush mode (off), 124 leaf_dead_stores' address-
+  taken targets, 125 no user clip for pipelines without clip distances, 127 the EDRAM tricks kept when msaa_level
+  lowers samples, 128 SMAA on RGBA16F composites, 129 the deferred depth decompress kept the command list's targets
+  (with SMAA on, a framebuffer bound again after it was taken as bound already: draws with no targets).
+- fc4_clock_mem_mhz (new, 1600): the memory clock held through sys-clk with the CPU and GPU (hw26c ran at the handheld
+  1331.2 MHz while the GPU was at 768): the resolves, the colour-to-depth passes and the composites are bandwidth-bound.
+- Port 121 on Far Cry 4: tools/cc_entry_census.py "none" (70,898 pointer-reached functions; the entry rule holds);
+  tools/cc_exit_census.py 468 of 61,088 indirect call sites read a register of EXIT_DEAD after the call (Katamari: 6,
+  all debug traps), too many to prove value-independent one by one: the code generation of hw27 runs post_codegen.py
+  with SASRT_REG_LIVENESS_EXIT_ABI=0 (everything live after an indirect call, as before port 121), the entry rule on.
+- The rocks (the user: "too groovy and flat", the cliffs and stone walls too): on PC (ug5, rocknosigns, rocknoint at
+  the bell-tower frame, 160 s) the user finds them right. sasrt_renut_texture_signs and _int_format off change nothing
+  there; _exp_adjust off whites the picture (FC4's HDR needs the exponent adjust). On deko3d the signs ride in the
+  sampler word (bits 13-19), the handle masks them out ((texture & 0xFFFFF) | (sampler & 0xFFF00000)) and the GLSL
+  reads them from the shared constants: the same as PC. To check on hw27 with a capture.
+- **hw27 on the SD** (2026-11-12): fc4-nx.nro (hw27: the base's ports 118-129, the code generation with port 121
+  (exit rule off), 8,441 copies in place, the heap-room fix, fc4_clock_mem_mhz 1600; the crt0 entry check passes,
+  46,560 bytes), deko3d_shaders.bin (13,222 variants: the SD's hw26c cache plus the 22 the console's hw26c
+  pipeline_list.bin still lacked); deko3d_glsl.bin unchanged; hw26c's NRO as fc4-nx.hw26c.nro.bak. The SD's
+  katamari.toml: fc4_clock_mem_mhz 1600 and, for this run, banjo_renut_diag_gpu_shaders and
+  banjo_renut_diag_resolve_trace (every 60 s). The ELF is out/switch_runs/renut_hw27.elf.
