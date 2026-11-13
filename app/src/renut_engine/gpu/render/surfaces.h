@@ -138,6 +138,11 @@ struct HostSurface {
   std::vector<DepthImage::View> handover_views;
   uint32_t handed = 0;
   bool stencil_used = false;
+  // fc4-nx (2026-11-13, hw29b, banjo_renut_color_to_depth_target_bits): the stencil bits draws on this depth target read
+  // (the read masks of tests that can fail) or count with (the write masks of increments and decrements), and the
+  // colour-to-depth transfers into it so far.
+  uint8_t stencil_needed_bits = 0;
+  uint32_t stencil_transfers = 0;
   // banjo-nx (2026-10-28, banjo_renut_clear_repeat; from sa2-nx's sa2_renut_clear_repeat, credit sa2-nx; render/draw.cpp
   // ClearTargets): the last whole clear's values and the image (generation) and writes it left; a whole clear of the same
   // values while these still hold writes nothing new.

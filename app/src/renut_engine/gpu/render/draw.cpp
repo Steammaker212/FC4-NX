@@ -7521,6 +7521,7 @@ PipelineKey MakeKey(const GuestDevice &device, const ShaderRecord *vs, const Sha
   key.stencil_ref_mask = depth_words ? u32(dev.m_ValuesPacket.StencilRefMask) & 0xFFFFFF : 0;
   key.stencil_ref_mask_bf = depth_words ? u32(dev.m_ValuesPacket.StencilRefMaskBF) & 0xFFFFFF : 0;
   NoteStencilState(key.depth_control, key.stencil_ref_mask, key.stencil_ref_mask_bf);  // fc4-nx (2026-11-12, hw28)
+  NoteStencilUse(t.depth, key.depth_control, key.stencil_ref_mask, key.stencil_ref_mask_bf);  // fc4-nx (hw29b)
   key.mode_control = u32(cp.ModeControl) & 0x7;
   key.alpha_to_coverage = (u32(cp.ColorControl) >> 4) & 1;
   if (primitive == kRectangleList) {
@@ -16550,6 +16551,10 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                   surface->width, surface->height);
     }
   }
+  // fc4-nx (2026-11-13, hw29b, banjo_renut_color_to_depth_target_bits): a resolved depth target's stencil leaves it in
+  // the words: every bit counts from now on.
+  if (surface && surface->depth)
+    surface->stencil_needed_bits = 0xFF;
   if (banjo::renut_gpu::ResolveTraceOn() && surface) {
     const ClearRect r = source_rect ? *source_rect : ClearRect{0, 0, -1, -1};
     RGPU_INFO("[trace] resolve {} {:08X} ({}x{} fmt {} samples {}) -> texture {:08X} at ({},{}) level {} slice {}, "

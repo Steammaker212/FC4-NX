@@ -59,6 +59,12 @@ REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth_stencil_bits, true, "Banjo/Renut"
                     "the write mask) or test (the read mask of a test that can fail), and its clears' values; the "
                     "others stay 0 as the clear left them. hw27: colour to depth 5.4 ms a frame, mostly eight full-screen "
                     "stencil passes per transfer. false: all eight");
+REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth_target_bits, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-13, hw29b): banjo_renut_color_to_depth restores only the stencil bits the draws on "
+                    "that depth target read (the read masks of its tests that can fail) or count with (the write masks "
+                    "of its increments and decrements); a bit nothing there looks at stays 0 (from its third transfer: "
+                    "the first two restore every bit the game uses, while the draws are seen). hw28: all eight bits "
+                    "(the game as a whole uses all of them), colour to depth 6.8 ms a frame");
 REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth, true, "Banjo/Renut",
                     "fc4-nx (2026-11-10): a depth target bound after the 8_8_8_8 colour target over its EDRAM was "
                     "written takes that target's words as its depth and stencil (Far Cry 4's depth restore before the "
@@ -240,6 +246,30 @@ void NoteStencilState(uint32_t dc, uint32_t ref_mask, uint32_t ref_mask_bf) {
 
 void NoteStencilClear(uint32_t value) { NoteStencilBits(value); }
 
+void NoteStencilUse(HostSurface *depth, uint32_t dc, uint32_t ref_mask, uint32_t ref_mask_bf) {
+  if (!depth || !(dc & 1))
+    return;
+  uint32_t bits = 0;
+  // Compare functions 0 (never) and 7 (always) read nothing; operations 3, 4, 6, 7 (increments and decrements, with
+  // saturation or wrapping) depend on every bit they write; keep, zero, replace and invert on none of the old value
+  // that a test does not read already.
+  const auto face = [&](uint32_t func, uint32_t ops, uint32_t rm) {
+    const uint32_t read = (rm >> 8) & 0xFF, write = (rm >> 16) & 0xFF;
+    const uint32_t f = (dc >> func) & 7;
+    if (f != 0 && f != 7)
+      bits |= read;
+    for (uint32_t k = 0; k < 3; ++k) {
+      const uint32_t op = (dc >> (ops + 3 * k)) & 7;
+      if (op >= 3 && op != 5)
+        bits |= write;
+    }
+  };
+  face(8, 11, ref_mask);
+  if (dc & 0x80)
+    face(20, 23, ref_mask_bf);
+  depth->stencil_needed_bits |= uint8_t(bits);
+}
+
 bool ColorToDepthDueLocked(HostSurface *depth) {
   return TransferSourceLocked(depth) != nullptr;
 }
@@ -306,7 +336,18 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
     // fc4-nx (2026-11-12, hw28, banjo_renut_color_to_depth_stencil_bits): a bit no game draw sets or tests and no clear
     // holds stays 0, as this clear leaves it.
     static const bool by_bits = REXCVAR_GET(banjo_renut_color_to_depth_stencil_bits);
-    const uint32_t wanted = by_bits ? g_stencil_bits.load(std::memory_order_relaxed) : 0xFFu;
+    uint32_t wanted = by_bits ? g_stencil_bits.load(std::memory_order_relaxed) : 0xFFu;
+    // fc4-nx (2026-11-13, hw29b, banjo_renut_color_to_depth_target_bits): the bits this target's draws look at
+    static const bool by_target = REXCVAR_GET(banjo_renut_color_to_depth_target_bits);
+    if (by_target && depth->stencil_transfers >= 2)
+      wanted &= depth->stencil_needed_bits;
+    static uint32_t target_logged = 0;
+    if (depth->stencil_transfers == 2 && target_logged++ < 16)
+      RGPU_INFO("[renut] colour to depth into {:08X} ({}x{}, EDRAM {:03X}): its draws look at stencil bits {:02X}, the "
+                "game's at {:02X}: {} of 8 passes (banjo_renut_color_to_depth_target_bits)", depth->guest_va,
+                depth->width, depth->height, u32(depth->key & 0xFFF), depth->stencil_needed_bits,
+                g_stencil_bits.load(std::memory_order_relaxed), __builtin_popcount(wanted));
+    ++depth->stencil_transfers;
     for (uint32_t bit = 0; bit < 8; ++bit) {
       if (!(wanted & (1u << bit))) {
         g_stencil_passes_skipped.fetch_add(1, std::memory_order_relaxed);

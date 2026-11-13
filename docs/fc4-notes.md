@@ -1275,3 +1275,32 @@ the default settings on the base on as they are tuned for accuracy and performan
   fc4-nx-hw28.nro and fc4-nx-pgo.nro, with no fc4-nx.nro: hbmenu shows a folder holding <folder>.nro as that NRO only,
   so the folder is now browsable. The game finds game_root and its data beside the NRO, so a second folder would need
   the 11 GB copied.
+
+## hw29a on the console (2026-11-13) and hw29b
+- The user: no crash with hw29a (past the Stealth Fundamentals tip); black pixels around the gun and the arm while
+  healing; wants a stable 30 fps without quality loss.
+- hw28's frame (docked, GPU profile on): GPU 69-76 ms, render thread 51-60 ms, 13-14 fps. GPU by pass: resolves 7.3 ms
+  (55 a frame, mostly small bloom chains; six are the G-buffer's two predicated tiles of three targets), colour to depth
+  6.8 ms (two transfers a frame: 1280x704 into EDRAM 0x540, depth and eight stencil passes; 640x352 into 0x750, stencil
+  only), the G-buffer's PS 1CBF5202 7.2 ms over 123 draws, depth resolves 2.3, the shadow map 3.2, SMAA 2.8, the
+  1280x720 composite D51046C5 3.8. msaa_level 4 makes only one 640x352 target 4x: not the cost.
+- banjo_renut_color_to_depth_stencil_bits saved nothing: the game's draws use all eight bits ("bits FF").
+  hw29b banjo_renut_color_to_depth_target_bits: per depth target (HostSurface::stencil_needed_bits, NoteStencilUse at
+  each pipeline key): the read masks of its tests that can fail and the write masks of its increments and decrements;
+  from its third transfer only those bits are restored. A depth target that is resolved counts every bit. The log says
+  per target which bits its draws look at.
+- The deko3d guides the user sent (sa2-nx, nfsmw-nx): depth and colour compression, Zcull, resolves as draws, deferred
+  and discarded clears, barriers only on a hazard: all already in the ultimate base (banjo_deko3d_*). The stack sampler
+  (nfsmw-nx's perfil_pilas.flag) is the SDK's switch_profile_stacks / logs/rex/stacks_profile.flag.
+- hw29a's run (handheld, GPU 768 MHz): gameplay 13.5-14 fps, render thread 63 ms a frame, GPU 58-60 ms (the GPU
+  profile split off): the render thread is now the limit. The black pixels (album 02:26-02:27): the gun's barrel and
+  hand drawn black in 16x16 tiles, a staircase along its outline (whole tiles inside the silhouette black, edge tiles
+  right), and a black band over the lake: Zcull culling whole tiles. Far Cry 4 uses reversed Z (GEQUAL) and deko3d's
+  Zcull is only invalidated after copies and shader-written depth (Deko3DInvalidateZcull). Test: banjo_deko3d_zcull =
+  false in the SD's katamari.toml with hw29b (backup katamari.hw29a.toml.bak).
+- A crash at 02:22 under "fc4-forward" (the home-menu forwarder, title 01FC4F00C4000000): __appInit's
+  appletInitialize failed (LibnxError_InitFail_AM, 2345-0031) before the game ran; the next launch worked.
+- The SD now has sys-ftpd-light 1.0.5-thorhax1 (420000000000000E; the user's config/sys-ftpd-10k kept: port 5000,
+  anonymous) and sys-botbase 2.6-kill (430000000000000B, port 6000), from boot2 after a reboot. The Ryujinx fork
+  (banjo-nx-2026-10-21) is in _tools/ryujinx-fork/build: Ryujinx.exe -r ryu-data/fc4 with the NRO in
+  ryu-data/fc4/sdcard/switch/fc4-nx (game_root a junction to game/).

@@ -16,4 +16,6 @@ bool ColorToDepthDueLocked(HostSurface *depth);
 // transfer draws the stencil passes of those bits only.
 void NoteStencilState(uint32_t depth_control, uint32_t ref_mask, uint32_t ref_mask_bf);
 void NoteStencilClear(uint32_t value);
+// fc4-nx (2026-11-13, hw29b): the same state, per depth target (HostSurface::stencil_needed_bits).
+void NoteStencilUse(HostSurface *depth, uint32_t depth_control, uint32_t ref_mask, uint32_t ref_mask_bf);
 } // namespace renut::gpu
