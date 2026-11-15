@@ -1353,3 +1353,20 @@ the default settings on the base on as they are tuned for accuracy and performan
   held copy against sc, logged ("[renut] held texture words", with the held cases that applied);
   banjo_renut_held_texture_repush (off) would push them again. Test: the hw30 shaders, A/B "141" (both halves should
   look the same), colour compression still off.
+- hw32's run (hw30 shaders, A/B "141", colour compression off): the held copy never differed from sc (524,288 draws
+  checked, 0 differed; no "spec words from the GPU's" line): the constants are the words the push sends. The 141-on
+  halves were still teal with zebra-striped rock and whole black frames, the off halves normal; the GPU channel failed
+  again at the present (error info type 1: 00000700 00000000 00B1E000 00000001). A/B, same scenes: on 16.8-21.1 fps, GPU
+  47-60 ms a frame; off (no 950-957 at all, hw29b's 1,995 old-form shaders included) 12.5-15.3 fps, GPU 65-80 ms.
+- On the PC (tools/difftest, shtool built against _tools/ryujinx-fork/build with HintPaths changed, DIFFTEST_FLAGS=1471;
+  tools/difftest/fetchconv_variants.py): each of the 16 run-time variants with 950-973 that hw31 and hw32 logged, with its
+  constants, against the same shader without them and the constant buffer's fields pinned to the same values: 16 ok, 0
+  mismatch (every output, 120 trials each; a wrong field in every slot is caught: 5 of 6). The console's own compiles
+  (the SD cache's entries for the 20 logged variants) differ in bytes from the PC uam's of the same text (12 to 5,373
+  bytes, statement counts within 8) and give the same outputs (20 ok). Two 16 MiB shader code blocks in every run, the
+  ones that crashed or not. So the pass, uam and the cache are right, and what differs exists on the console only: the
+  words a shader reads there at run time against the constants, or the GPU's execution of the folded code.
+- Decision (2026-11-15): the hw30 shaders are set aside (-9 % weighted shader instructions; three runs of three with
+  wrong colours and a GPU fault). The SD is back on the hw29b shaders (hw32 NRO, banjo_renut_held_texture_check off,
+  colour compression still off for the black-block test). To take it up again: a debug pass that writes magenta where
+  a known constant differs from the word read at run time, one run.
