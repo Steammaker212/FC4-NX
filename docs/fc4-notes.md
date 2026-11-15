@@ -1370,3 +1370,13 @@ the default settings on the base on as they are tuned for accuracy and performan
   wrong colours and a GPU fault). The SD is back on the hw29b shaders (hw32 NRO, banjo_renut_held_texture_check off,
   colour compression still off for the black-block test). To take it up again: a debug pass that writes magenta where
   a known constant differs from the word read at run time, one run.
+- hw32b's run (hw32 NRO, hw29b shaders, colour compression off): no crash, 14-17 fps. GPU 62-68 ms a frame (hw29b
+  55-60: colour compression off costs ~7 ms; back on in the SD's toml), and the gun is still black with 16-pixel steps,
+  so not colour compression either: the near-camera blur layer (the 80x44 chain) comes out black. GPU profile, 65 ms:
+  1280x704 colour+depth draws 27.2, resolves 8.2 (51 a frame), 1280x720 full-screen 6.5, colour to depth 5.6, 640x352
+  4.0, shadows 2.7, SMAA 2.7, depth resolves 2.0. The colour hand-over never runs (SMAA on and
+  sasrt_gpu_handover_with_smaa off): 33 whole same-size resolves a frame are drawn. CPU: 3 cores at 250-290 % of 300:
+  render thread 44-57 %, ring cleaner 24 %, game threads ~155 %, audio ~15 %. Fetch copies 320-460 MB a second (the
+  flush runs ~104 times a frame), cleaned again (435-812 MB a second).
+- Next (not built yet): banjo_renut_diag_fetch_copies (draw.cpp, uncommitted: the fetch copies by size and buffer, pages
+  changed between flushes), sasrt_gpu_handover_with_smaa with A/B 135, then the copies themselves.
