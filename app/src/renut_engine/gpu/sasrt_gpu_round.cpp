@@ -484,7 +484,9 @@ REXCVAR_DEFINE_BOOL(sasrt_gpu_export_no_point_gs, true, "SASRT/GPU",
                     "cost ~120 ns a point whatever their vertex shader did. The vertex shader runs once a point either way: "
                     "the same exports, and no pixel either way. Its vertex variant then gets constant 905 (no outputs)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(sasrt_gpu_handover_with_smaa, false, "SASRT/GPU",
+// fc4-nx (2026-11-16, hw33): on. Far Cry 4 draws ~34 whole same-size colour resolves a frame that the hand-over leaves
+// out (hw32b: resolves 8.2 ms of a 65 ms GPU frame, 0 handed over with SMAA on).
+REXCVAR_DEFINE_BOOL(sasrt_gpu_handover_with_smaa, true, "SASRT/GPU",
                     "deko3d renderer (fourth GPU round, item 45, A/B 135): banjo's colour hand-over "
                     "(banjo_deko3d_color_handover: a whole resolve into a texture of its size and format left in the "
                     "target's image, not copied) was off whenever SMAA was on, so every resolve was drawn since the SMAA "

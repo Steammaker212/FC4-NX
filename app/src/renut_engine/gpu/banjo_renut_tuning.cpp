@@ -1140,6 +1140,7 @@ const char *AbName(int target) {
   case 231: return "banjo_deko3d_barrier_merge";
   case 232: return "banjo_deko3d_draw_resolves (off half: copied)";
   case 233: return "banjo_deko3d_discard_clears";
+  case 234: return "the tile grid's ranges made conservative (banjo_renut_readback_grid_conservative)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

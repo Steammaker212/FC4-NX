@@ -1380,3 +1380,16 @@ the default settings on the base on as they are tuned for accuracy and performan
   flush runs ~104 times a frame), cleaned again (435-812 MB a second).
 - Next (not built yet): banjo_renut_diag_fetch_copies (draw.cpp, uncommitted: the fetch copies by size and buffer, pages
   changed between flushes), sasrt_gpu_handover_with_smaa with A/B 135, then the copies themselves.
+- hw33 (2026-11-16): sasrt_gpu_handover_with_smaa on by default (it was off as neutral in Ridge Racer 6; FC4 draws ~34
+  whole same-size colour resolves a frame the hand-over leaves out; A/B 135 in the SD's toml measures it).
+  banjo_renut_readback_grid_conservative (on; A/B 234): the black 16x16 tiles on near objects that move (the arm when
+  healing, the gun, a thrown rock) fit the late tile grid: interior tiles of a moving near object get a narrow range from
+  the frame before, the object's pixels fall outside it, and the tile is drawn unlit; edge tiles (near and far in one
+  tile) stay right. After the widening, each tile's nearest is at most the grid's nearest halved, and a near tile's
+  farthest (under a quarter of the grid's farthest) gets ~19 % more (FP16 bits + 0x100, capped at the grid's farthest).
+  Uniform tiles (0/0, 1/1, 1/0) are left alone and never made. banjo_renut_held_texture_check off by default.
+  banjo_renut_diag_fetch_copies (the census; pages hashed 2 flushes in 64). The fetch cache's own line: every copy it
+  makes is dropped (96 of 96 in 10 s): FC4 rewrites its fetch buffers within the frame. Run with the census, the
+  per-shader GPU profile (1 frame in 8) and banjo_renut_diag_grid_dump 20.
+- hw29b's per-shader profile (66 gameplay blocks): PS 1CBF5202 (the lighting, five fetches with PWL gamma decode)
+  4.5 ms a frame, PS D51046C5 at 1280x720 1.6 ms, PS 56B2C93B 1.2 ms; the rest spread thin.

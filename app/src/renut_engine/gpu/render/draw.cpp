@@ -128,6 +128,13 @@ REXCVAR_DEFINE_INT32(banjo_renut_readback_grid_widen, 3, "Banjo/Renut",
                      "kept), the farthest the most. A late range had left out the sky and the lights the view had "
                      "turned to: black blocks in the sky, lights in boxes. 0: off")
     .range(0, 16);
+REXCVAR_DEFINE_BOOL(banjo_renut_readback_grid_conservative, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-16, hw33; A/B 234): after banjo_renut_readback_grid_widen, each tile's nearest is "
+                    "at most the nearest of the whole grid (this one and the one before) halved, and a near tile's "
+                    "farthest gets a fifth more (tiles under a quarter of the grid's farthest). The grid is a frame or "
+                    "more late: a near object that moved (the arm when healing, the gun, a thrown rock) fell outside its "
+                    "tiles' old ranges and those 16x16 tiles were drawn black. A wider range only adds work the tile "
+                    "did not need (a light whose range misses the pixels adds nothing). 0: as hw32");
 REXCVAR_DEFINE_BOOL(banjo_renut_resolve_readback_any_size, true, "Banjo/Renut",
                     "fc4-nx (2026-11-11, the console's white picture): a destination of a size no readback has finished "
                     "for yet gets the newest of its formats and width, resampled. FC4's dynamic resolution "
@@ -3820,7 +3827,7 @@ void PushSharedConstants(plume::RenderCommandList *cmd, const SharedConstants &s
 // logged; with banjo_renut_held_texture_repush, the differing lines are pushed now (the GPU reads the draw's words; off
 // by default until a run says which side is right). 'why': bit 0 texture_lines_held, bit 1 texture_words_held, bit 2
 // fetch_slots_equal, bit 3 the fast path. The constants themselves: banjo_renut_spec_from_held.
-REXCVAR_DEFINE_BOOL(banjo_renut_held_texture_check, true, "Banjo/Diagnostics",
+REXCVAR_DEFINE_BOOL(banjo_renut_held_texture_check, false, "Banjo/Diagnostics",  // hw32b: 0 of 524,288 differed
                     "fc4-nx (2026-11-13, hw32): after each draw's push, its texture and sampler words as the GPU reads "
                     "them (the held copy) compared with its own, differences counted and logged");
 REXCVAR_DEFINE_BOOL(banjo_renut_held_texture_repush, false, "Banjo/Renut",
@@ -6045,6 +6052,114 @@ CachedIndices *WholeIndexCopy(const IndexKey &key) {
 uint64_t g_whole_draws = 0, g_range_draws = 0;  // the 10 s line's (WholeBuffersReport)
 uint64_t g_base_draws = 0;  // banjo-nx (2026-10-27): of the whole draws, those drawn with their base vertex (FastDrawLocked)
 uint64_t g_fetch_fill_bytes = 0;  // banjo-nx (2026-10-27): fetch copies' bytes copied at the kicks (FlushVertexFillsLocked)
+
+// fc4-nx (2026-11-15, hw33, banjo_renut_diag_fetch_copies): the fetch copies' census (the 10 s line's). Far Cry 4 copies
+// 320-460 MB of fetch buffers a second (hw32b: 22-31 MB a frame over ~104 flushes, each cleaned again by the ring
+// cleaner), the fetch cache keeping almost none (90 draws in 10 s). By size class, the buffers that weigh most, and how
+// many of a buffer's pages differ from its copy one flush before (two flushes in 64 hash their pages).
+REXCVAR_DEFINE_BOOL(banjo_renut_diag_fetch_copies, false, "Banjo/Diagnostics",
+                    "fc4-nx (2026-11-15, hw33): the fetch copies of the last 10 s by size and by buffer, with the share "
+                    "of pages that changed from one flush to the next (sampled)");
+struct FetchCensusEntry {
+  const u8 *src = nullptr;
+  u32 size = 0, copies = 0;
+  uint64_t bytes = 0;
+  uint64_t hashed_flush = UINT64_MAX;  // the flush its pages were hashed at
+  u32 pages_compared = 0, pages_changed = 0;
+  std::vector<uint64_t> page_hash;
+};
+constexpr u32 kFetchCensusSlots = 1024;
+FetchCensusEntry g_fetch_census[kFetchCensusSlots];
+uint64_t g_fetch_census_other_copies = 0, g_fetch_census_other_bytes = 0;
+uint64_t g_fetch_census_class[6][2] = {};  // copies and bytes: up to 4 KB, 16 KB, 64 KB, 256 KB, 1 MB, more
+uint64_t g_fetch_census_draws = 0, g_fetch_census_reused = 0;
+inline bool FetchCensusOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_diag_fetch_copies);
+  return on;
+}
+[[gnu::noinline]] void FetchCensusCopy(const u8 *src, u32 size) {
+  const u32 cls = size <= 4096 ? 0 : size <= 16384 ? 1 : size <= 65536 ? 2 : size <= 262144 ? 3 : size <= 1048576 ? 4 : 5;
+  ++g_fetch_census_class[cls][0];
+  g_fetch_census_class[cls][1] += size;
+  const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(src)) ^ (uint64_t(size) << 40);
+  u32 at = u32((key * 0x9E3779B97F4A7C15ull) >> 54);
+  FetchCensusEntry *e = nullptr;
+  for (u32 probe = 0; probe < 8 && !e; ++probe, at = (at + 1) % kFetchCensusSlots) {
+    FetchCensusEntry &c = g_fetch_census[at];
+    if (!c.src) {
+      c.src = src;
+      c.size = size;
+    }
+    if (c.src == src && c.size == size)
+      e = &c;
+  }
+  if (!e) {
+    ++g_fetch_census_other_copies;
+    g_fetch_census_other_bytes += size;
+    return;
+  }
+  ++e->copies;
+  e->bytes += size;
+  // Pages changed between two flushes in a row: hashed at a flush number that is a multiple of 16, compared at the next.
+  const u32 pages = std::min<u32>((size + 4095u) / 4096u, 256u);
+  const auto page_bytes = [&](u32 p) { return std::min<u32>(4096u, size - p * 4096u); };
+  if ((g_flush_serial & 63) == 0) {
+    e->page_hash.resize(pages);
+    for (u32 p = 0; p < pages; ++p)
+      e->page_hash[p] = banjo::renut_gpu::ContentHash64(src + size_t(p) * 4096u, page_bytes(p));
+    e->hashed_flush = g_flush_serial;
+  } else if ((g_flush_serial & 63) == 1 && e->hashed_flush + 1 == g_flush_serial && e->page_hash.size() == pages) {
+    for (u32 p = 0; p < pages; ++p)
+      e->pages_changed += banjo::renut_gpu::ContentHash64(src + size_t(p) * 4096u, page_bytes(p)) != e->page_hash[p];
+    e->pages_compared += pages;
+  }
+}
+std::string FetchCensusReport() {
+  if (!FetchCensusOn())
+    return {};
+  u32 used = 0;
+  FetchCensusEntry *top[8] = {};
+  for (FetchCensusEntry &c : g_fetch_census) {
+    if (!c.src)
+      continue;
+    ++used;
+    for (u32 k = 0; k < 8; ++k) {
+      if (!top[k] || c.bytes > top[k]->bytes) {
+        for (u32 j = 7; j > k; --j)
+          top[j] = top[j - 1];
+        top[k] = &c;
+        break;
+      }
+    }
+  }
+  uint64_t compared = 0, changed = 0;
+  for (const FetchCensusEntry &c : g_fetch_census) {
+    compared += c.pages_compared;
+    changed += c.pages_changed;
+  }
+  const auto &k = g_fetch_census_class;
+  std::string out = fmt::format(
+      "fetch copies (banjo_renut_diag_fetch_copies): {} draws with fetch data, {} of their buffers read from a copy "
+      "already queued; copies by size: up to 4 KB {} ({:.1f} MB), 16 KB {} ({:.1f}), 64 KB {} ({:.1f}), 256 KB {} "
+      "({:.1f}), 1 MB {} ({:.1f}), more {} ({:.1f}); {} buffers (address and size){}; pages changed from one flush to "
+      "the next: {} of {} sampled",
+      g_fetch_census_draws, g_fetch_census_reused, k[0][0], double(k[0][1]) / 1048576.0, k[1][0],
+      double(k[1][1]) / 1048576.0, k[2][0], double(k[2][1]) / 1048576.0, k[3][0], double(k[3][1]) / 1048576.0, k[4][0],
+      double(k[4][1]) / 1048576.0, k[5][0], double(k[5][1]) / 1048576.0, used,
+      g_fetch_census_other_copies ? fmt::format(" and {} copies ({:.1f} MB) of others", g_fetch_census_other_copies,
+                                                double(g_fetch_census_other_bytes) / 1048576.0)
+                                  : std::string(),
+      changed, compared);
+  for (u32 i = 0; i < 8 && top[i]; ++i)
+    out += fmt::format("\n  fetch buffer {:08X} + {} bytes: {} copies, {:.1f} MB; pages changed {} of {}",
+                       PhysicalOf(top[i]->src), top[i]->size, top[i]->copies, double(top[i]->bytes) / 1048576.0,
+                       top[i]->pages_changed, top[i]->pages_compared);
+  for (FetchCensusEntry &c : g_fetch_census)
+    c = {};
+  std::memset(g_fetch_census_class, 0, sizeof(g_fetch_census_class));
+  g_fetch_census_other_copies = g_fetch_census_other_bytes = g_fetch_census_draws = g_fetch_census_reused = 0;
+  return "\n" + out;  // (after KindWhyReport's line)
+}
 uint64_t g_fetch_kept_draws = 0;  // banjo-nx (2026-10-27): draws that kept the fetch data of the draw before (A/B 36)
 bool AnyPendingExports();
 u32 PendingExportSlotsMemo(u32 which, u32 address, u32 size);
@@ -7121,6 +7236,11 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
   }
   if (!alloc)
     return alloc;
+  if (FetchCensusOn()) [[unlikely]] {  // fc4-nx (2026-11-15, hw33, banjo_renut_diag_fetch_copies)
+    ++g_fetch_census_draws;
+    for (u32 i = 0; i < copy_count; ++i)
+      g_fetch_census_reused += reused[i];
+  }
   const uint64_t chunk_offset = shared ? alloc.ref.offset : 0;
   u32 offset = 0;
   for (u32 i = 0; i < copy_count; ++i) {
@@ -9510,6 +9630,8 @@ void FlushVertexFillsLocked() {
     if (readable < c.size) [[unlikely]]
       std::memset(c.dst + readable, 0, c.size - readable);
     g_fetch_fill_bytes += c.size;  // banjo-nx (2026-10-27): the 10 s line's
+    if (FetchCensusOn() && readable == c.size) [[unlikely]]
+      FetchCensusCopy(c.src, c.size);  // fc4-nx (2026-11-15, hw33)
   }
   g_copy_fills.clear();
   ++g_fetch_copy_generation;
@@ -14261,7 +14383,7 @@ std::string WholeBuffersReport() {
                      whole, range, 100.0 * double(whole) / double(whole + range), base_draws, merged_draws, merged_ops, fetch_fill_mb, fetch_kept, literals_resident,
                      double(g_stream_cache_bytes) / 1048576.0, made_mb, dropped_mb, w[0], w[1], w[2], w[3], w[4], w[5],
                      w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13]) +
-         KindWhyReport();
+         KindWhyReport() + FetchCensusReport();
 }
 
 std::string RepeatCensusReport() {
@@ -16348,6 +16470,58 @@ void WidenGridLocked(std::vector<uint8_t> &texels, std::vector<uint8_t> &previou
               "grid (banjo_renut_readback_grid_widen)", w, h, radius);
 }
 
+// fc4-nx (2026-11-16, hw33, banjo_renut_readback_grid_conservative): see the cvar. Halves as bits: non-negative FP16
+// orders as its bits, and 0x0400 less is half the value (for normal numbers), 0x0100 more ~1.19 times.
+uint64_t g_grid_conservative_tiles = 0, g_grid_conservative_grids = 0;
+void ConservativeGridLocked(std::vector<uint8_t> &texels, std::vector<uint8_t> &previous, u32 w, u32 h) {
+  const size_t n = size_t(w) * h;
+  if (texels.size() < n * 4)
+    return;
+  const auto uniform = [](uint16_t lo, uint16_t hi) {  // sub_838B6B48's uniform tiles: 0 / 0, 1 / 1, 1 / 0
+    return (lo == 0 && hi == 0) || (lo == 0x3C00u && (hi == 0x3C00u || hi == 0));
+  };
+  uint16_t nearest = 0x7BFFu, farthest = 0;
+  const auto scan = [&](const std::vector<uint8_t> &g) {
+    if (g.size() < n * 4)
+      return;
+    for (size_t i = 0; i < n; ++i) {
+      uint16_t c[2];
+      std::memcpy(c, g.data() + i * 4, 4);
+      const uint16_t lo = c[0] & 0x7FFFu, hi = c[1] & 0x7FFFu;
+      if (uniform(lo, hi) || lo >= 0x7C00u || hi >= 0x7C00u)
+        continue;
+      nearest = std::min(nearest, lo);
+      farthest = std::max(farthest, hi);
+    }
+  };
+  scan(texels);
+  scan(previous);  // the grid as read before this one (WidenGridLocked keeps it)
+  if (farthest == 0)
+    return;
+  const uint16_t floor = nearest >= 0x0800u ? uint16_t(nearest - 0x0400u) : uint16_t(nearest >> 1);
+  const uint16_t near_tile = farthest >= 0x0800u ? uint16_t(farthest - 0x0800u) : 0;  // under a quarter of the farthest
+  uint64_t changed = 0;
+  for (size_t i = 0; i < n; ++i) {
+    uint16_t c[2];
+    std::memcpy(c, texels.data() + i * 4, 4);
+    const uint16_t sign = c[0] & 0x8000u, lo = c[0] & 0x7FFFu, hi = c[1] & 0x7FFFu;
+    if (uniform(lo, hi) || lo >= 0x7C00u || hi >= 0x7C00u)
+      continue;
+    const uint16_t nlo = std::min(lo, floor);
+    const uint16_t nhi = hi < near_tile ? std::min<uint16_t>(uint16_t(hi + 0x0100u), farthest) : hi;
+    if (uniform(nlo, nhi) || (nlo == lo && nhi == hi))
+      continue;
+    const uint16_t out[2] = {uint16_t(sign | nlo), nhi};
+    std::memcpy(texels.data() + i * 4, out, 4);
+    ++changed;
+  }
+  g_grid_conservative_tiles += changed;
+  if (++g_grid_conservative_grids % 600 == 1)
+    RGPU_INFO("[renut] tile grid {}x{}: nearest at most {:04X} (the grid's nearest {:04X} halved), near tiles' farthest "
+              "+19 % under {:04X}: {} tiles of {} changed here, {} in {} grids (banjo_renut_readback_grid_conservative)",
+              w, h, floor, nearest, near_tile, changed, n, g_grid_conservative_tiles, g_grid_conservative_grids);
+}
+
 // A readback whose frame has passed becomes its kind's latest.
 void StoreReadbackLocked(ResolveReadback &r) {
   const uint32_t host_bytes = ReadbackHostBytes(r.host_format);
@@ -16382,6 +16556,11 @@ void StoreReadbackLocked(ResolveReadback &r) {
   static const int32_t grid_widen = REXCVAR_GET(banjo_renut_readback_grid_widen);
   if (grid_widen > 0 && r.guest_format == 31 && r.host_format == plume::RenderFormat::R16G16_FLOAT && r.w == 80)
     WidenGridLocked(l.texels, l.previous, r.w, r.h, grid_widen);
+  // fc4-nx (2026-11-16, hw33, banjo_renut_readback_grid_conservative; A/B 234)
+  static const bool grid_conservative = REXCVAR_GET(banjo_renut_readback_grid_conservative);
+  if (grid_conservative && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 234 && r.guest_format == 31 &&
+      r.host_format == plume::RenderFormat::R16G16_FLOAT && r.w == 80)
+    ConservativeGridLocked(l.texels, l.previous, r.w, r.h);
   static uint64_t stored = 0;
   if (REXCVAR_GET(banjo_renut_diag_readback_stats) && stored++ % 97 < 12) {
     // fc4-nx (2026-11-10, diagnostic): the values written back, per channel (floats decoded; unorm/snorm normalised).
