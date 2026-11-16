@@ -1440,3 +1440,38 @@ the default settings on the base on as they are tuned for accuracy and performan
   colour-to-depth transfer logs the draws into its 8_8_8_8 view since the last one: count, VS / PS / channel mask of
   the first four kinds; the 640x352 transfers take channel R only: FC4 writes stencil through the view), and with
   banjo_renut_diag_gpu_shaders the resolves, depth resolves and colour-to-depth transfers timed by size.
+
+## Console run hw36 (2026-11-16) and hw37: the depth restore copied, the water probe
+- The user: rock, gun and healing good; minor stutters / black frames between frames (clips in
+  out/switch_runs/hw36/album); then: remove the framebuffer emulation, and the dark swimmable water.
+- hw36 gameplay profiles (fc4.log there, 10 profiles 07:38:42-07:43:14, timed frames 67.7 ms): colour to depth 6.91
+  (1280x704 5.59, 640x352 1.32), resolves 6.29 (1280x704 colour 3.21, 1280x720 1.20), depth resolves 2.20 (768x768
+  shadow 1.15, 1280x704 1.05), the restore draw (PS 1999728A, 1280x704) 1.28, PS 73757ECE 0.34. The full-resolution
+  depth restore alone 6.9 ms a frame.
+- The writers (banjo_renut_diag_alias_writers): the 1280x704 / 960x608 views (EDRAM 540 / 560 / 580) get one draw per
+  transfer, VS A15B99F007CD2D98 + PS 1999728A06A0C2BB, mask F (the depth texture's words copied, an in-shader alpha
+  test on v[34]); the 640x352 / 480x304 views get PS 73757ECE81680F5E, mask R: R = (texture 0's z > 0) ? texture 1's z
+  (through the conversion block) : 0, alpha-tested: the half-resolution stencil marks, a value per pixel (no constant
+  reference to draw them with).
+- hw37: banjo_renut_color_to_depth_copy (A/B 236; banjo_renut_depth_restore_ps lists the copying shaders): a draw of
+  such a shader writing all four channels of its one colour target, alpha test off, sampling one depth resolve's words,
+  is noted on the target (NoteRestoreDraw); at the depth bind, if nothing wrote the view since, all four channels were
+  written, the destination still holds that whole resolve (signature) and the resolve's source depth target is
+  unchanged (generation, writes) and of the depth target's format, size, scale and samples, the depth target takes the
+  source's image by a copy-engine copy (dkCmdBufCopyImage: raw, depth and all eight stencil bits) instead of the decode
+  pass and up to eight stencil passes; the same target: nothing to do. The depth is the source's as drawn, not rounded
+  through the 24-bit words (the words the game samples are unchanged). Each decision is logged (the first ones, then
+  at powers of two), with why a restore was decoded after all.
+- Dark water: the cave pool in hw36's screenshot 07:42:54 is near black with ripple glints in it (brightened): the
+  specular comes through, the refraction / reflection terms read black. Rivers look right. hw37's
+  banjo_renut_diag_water_probe logs once each pixel shader that draws into a scene-sized target while sampling a depth
+  resolve (or a resolved scene-sized texture with depth bound), with its textures; banjo_renut_diag_skip_cycle leaves
+  the mesh ones (more than 6 vertices) out one at a time for N seconds each, each change logged: a clip at the water
+  says which shader the surface is and what it samples.
+- The black frames (every frame of the 9 clips scanned at 128x72): three single frames in clip 07:42:55 (about
+  07:42:36 and 07:42:52) with the whole scene black and the HUD drawn. The 10 s windows around them dropped 7 and 4
+  draws for "no shader record": vertex shader 42EA3AC0 (words 00000006 00000001: a vertex shader object of one
+  reference, as XGRegisterVertexShader leaves it) that no record answers (810 such drops in the run, 487 of them at
+  the first load). hw37: banjo_renut_adopt_guest_shaders: FindShaderLocked registers such an object at its first
+  draw from its own words (type word, container flags and sizes, physical part), the record RegisterGuestShader's
+  queued work makes; logged as it happens.

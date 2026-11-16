@@ -6149,6 +6149,73 @@ void NoteAliasWriter(HostSurface *c, uint64_t vs, uint64_t ps, u32 mask) {
   }
 }
 
+// fc4-nx (2026-11-16, hw37, banjo_renut_diag_water_probe): which draw is the swimmable water's surface (dark on the
+// Switch since hw22, underwater fine; its glints show through, the rest near black). Each pixel shader drawing into a
+// scene-sized colour target (960 wide or more) that samples a depth resolve (words, float or a hand-over) or, with a
+// depth target bound, a resolved scene-sized texture is logged once with its targets and textures; with
+// banjo_renut_diag_skip_cycle, those shaders are left out one at a time for that many seconds each (and one period with
+// none), each change logged: a clip of the water and the log's times say which one it is.
+REXCVAR_DEFINE_BOOL(banjo_renut_diag_water_probe, false, "Banjo/Diagnostics",
+                    "fc4-nx (2026-11-16, hw37): log once each pixel shader drawing into a scene-sized colour target "
+                    "while sampling a depth resolve (or a resolved scene-sized texture with depth bound), with its "
+                    "targets and textures");
+REXCVAR_DEFINE_DOUBLE(banjo_renut_diag_skip_cycle, 0.0, "Banjo/Diagnostics",
+                      "fc4-nx (2026-11-16, hw37): with banjo_renut_diag_water_probe, the probe's shaders are not drawn, "
+                      "one at a time for this many seconds each, then a period with all drawn (0 = off)");
+bool WaterProbeOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_diag_water_probe);
+  return on;
+}
+std::vector<uint64_t> g_water_probe_ps;
+// The ones whose first draw had more than 6 vertices or indices (a mesh, not a full-screen pass): the skip cycle's.
+std::vector<uint64_t> g_water_skip_ps;
+
+void NoteWaterProbe(const Targets &t, uint64_t vs, uint64_t ps, u32 mask, const BindEffects *fx, const u32 *va,
+                    u32 texture_mask, u32 count) {
+  if (!ps || !fx || !t.color_count || !t.colors[0] || t.colors[0]->width < 960 || g_water_probe_ps.size() >= 64)
+    return;
+  bool depth_read = false, scene_read = false;
+  for (u32 bits = texture_mask; bits; bits &= bits - 1) {
+    const BindEffects &e = fx[std::countr_zero(bits)];
+    depth_read |= e.depth_source || e.float_sampled || e.handover_image;
+    const HostTexture *x = e.transition[0];
+    scene_read |= x && x->gpu_written && x->width >= 960;
+    scene_read |= e.handover_surface && e.handover_surface->width >= 960;
+  }
+  if (!depth_read && !(scene_read && t.depth))
+    return;
+  if (std::find(g_water_probe_ps.begin(), g_water_probe_ps.end(), ps) != g_water_probe_ps.end())
+    return;
+  g_water_probe_ps.push_back(ps);
+  if (count > 6)
+    g_water_skip_ps.push_back(ps);
+  std::string slots;
+  for (u32 bits = texture_mask; bits; bits &= bits - 1) {
+    const u32 r = u32(std::countr_zero(bits));
+    const BindEffects &e = fx[r];
+    const HostTexture *words = e.depth_source ? DepthWordsDestinationOfLocked(e) : nullptr;
+    const HostTexture *x = words ? words : e.transition[0];
+    slots += fmt::format("; slot {} {:08X}", r, va ? va[r] : 0u);
+    if (x)
+      slots += fmt::format(" {}x{} fmt {}", x->width, x->height, u32(x->guest_format));
+    if (e.depth_source)
+      slots += words ? fmt::format(" depth words of {:08X}", words->guest_va) : std::string(" depth words");
+    if (e.float_sampled)
+      slots += " depth float";
+    if (e.handover_image)
+      slots += " depth hand-over";
+    if (e.handover_surface)
+      slots += fmt::format(" colour hand-over of {}x{}", e.handover_surface->width, e.handover_surface->height);
+    if (x && x->gpu_written && !e.depth_source)
+      slots += " resolved";
+  }
+  const HostSurface *c = t.colors[0];
+  RGPU_INFO("[water probe] #{} PS {:016X} VS {:016X} into {}x{} (host format {}, mask {:X}, {} targets, depth {}), "
+            "{} vertices{}{}", g_water_probe_ps.size(), ps, vs, c->width, c->height, u32(c->format), mask,
+            t.color_count, t.depth ? fmt::format("{}x{}", t.depth->width, t.depth->height) : std::string("none"),
+            count, count > 6 ? " (skip cycle)" : "", slots);
+}
+
 // fc4-nx (2026-11-15, hw33, banjo_renut_diag_fetch_copies): the fetch copies' census (the 10 s line's). Far Cry 4 copies
 // 320-460 MB of fetch buffers a second (hw32b: 22-31 MB a frame over ~104 flushes, each cleaned again by the ring
 // cleaner), the fetch cache keeping almost none (90 draws in 10 s). By size class, the buffers that weigh most, and how
@@ -11681,7 +11748,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       targets.colors[i]->written_channels |= (f.kp_hot.color_mask >> (4 * i)) & 0xF;  // fc4-nx (2026-11-12)
       if (AliasWritersOn()) [[unlikely]]  // fc4-nx (2026-11-16, hw36)
         NoteAliasWriter(targets.colors[i], vs ? vs->hash : 0, ps ? ps->hash : 0, (f.kp_hot.color_mask >> (4 * i)) & 0xF);
+      NoteRestoreDraw(targets.colors[i], ps ? ps->hash : 0, (f.kp_hot.color_mask >> (4 * i)) & 0xF,
+                      targets.color_count, sc.alpha_test_func, f.fx, f.texture_mask);  // fc4-nx (2026-11-16, hw37)
     }
+  if (WaterProbeOn()) [[unlikely]]  // fc4-nx (2026-11-16, hw37)
+    NoteWaterProbe(targets, vs ? vs->hash : 0, ps ? ps->hash : 0, f.kp_hot.color_mask & 0xF, f.fx, f.texture_va,
+                   f.texture_mask, call.count);
   if (targets.depth) {
     const u32 dc = f.kp_hot.depth_control;
     if (((dc & 2) && (dc & 4)) || ((dc & 1) && ((f.kp_hot.stencil_ref_mask >> 16) & 0xFF) != 0)) {
@@ -12326,10 +12398,28 @@ bool DiagSkipDraw(const GuestDevice &device) {
   }
   const bool trace = banjo::renut_gpu::ResolveTraceOn();
   static const bool snapshot = !REXCVAR_GET(banjo_renut_diag_snapshot).empty();
-  if (skip.empty() && !trace && !snapshot)
+  // fc4-nx (2026-11-16, hw37, banjo_renut_diag_skip_cycle): the water probe's shaders left out one at a time.
+  static const double cycle = WaterProbeOn() ? REXCVAR_GET(banjo_renut_diag_skip_cycle) : 0.0;
+  if (skip.empty() && !trace && !snapshot && !(cycle > 0.0 && !g_water_skip_ps.empty()))
     return false;
   const ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
   const uint64_t hash = ps ? ps->hash : 0;
+  if (cycle > 0.0 && !g_water_skip_ps.empty()) {
+    static const auto start = std::chrono::steady_clock::now();
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const size_t n = g_water_skip_ps.size();
+    const size_t at = size_t(t / cycle) % (n + 1);  // n: none left out
+    static size_t last = SIZE_MAX;
+    if (at != last) {
+      last = at;
+      if (at < n)
+        RGPU_INFO("[water probe] skip cycle: PS {:016X} not drawn ({} of {})", g_water_skip_ps[at], at + 1, n);
+      else
+        RGPU_INFO("[water probe] skip cycle: all drawn ({} shaders)", n);
+    }
+    if (at < n && hash == g_water_skip_ps[at])
+      return true;
+  }
   if (snapshot)
     DiagSnapshotLocked(device, hash);
   if (trace) {
@@ -13969,7 +14059,12 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       targets.colors[i]->written_channels |= (key.color_mask >> (4 * i)) & 0xF;  // fc4-nx (2026-11-12)
       if (AliasWritersOn()) [[unlikely]]  // fc4-nx (2026-11-16, hw36)
         NoteAliasWriter(targets.colors[i], vs ? vs->hash : 0, ps ? ps->hash : 0, (key.color_mask >> (4 * i)) & 0xF);
+      NoteRestoreDraw(targets.colors[i], ps ? ps->hash : 0, (key.color_mask >> (4 * i)) & 0xF, targets.color_count,
+                      sc.alpha_test_func, targets_reuse_on ? treuse.fx : nullptr, texture_mask);  // fc4-nx (hw37)
     }
+  if (WaterProbeOn() && targets_reuse_on) [[unlikely]]  // fc4-nx (2026-11-16, hw37)
+    NoteWaterProbe(targets, vs ? vs->hash : 0, ps ? ps->hash : 0, key.color_mask & 0xF, treuse.fx, treuse.va,
+                   texture_mask, call.count);
   if (targets.depth) {
     const u32 dc = key.depth_control;
     const bool depth_writes = (dc & 2) && (dc & 4);

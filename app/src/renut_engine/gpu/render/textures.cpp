@@ -1094,6 +1094,26 @@ HostTexture *ResolveTarget(u32 texture_va, plume::RenderFormat format, RenderSca
 
 } // namespace
 
+bool IsDepthWordsDestinationLocked(const HostTexture *t) {  // fc4-nx (2026-11-16, hw37)
+  for (const auto &[page, d] : g_depth_words)
+    if (d == t)
+      return true;
+  return false;
+}
+
+HostTexture *DepthWordsDestinationOfLocked(const BindEffects &fx) {  // fc4-nx (2026-11-16, hw37)
+  if (!fx.depth_source || !fx.transition[0])
+    return nullptr;
+  for (const auto &[page, d] : g_depth_words)
+    if (d && d->words.get() == fx.transition[0])
+      return d;  // the words themselves (banjo_gpu_depth_words_view)
+  for (const auto &[page, d] : g_depth_words)
+    if (d && d->words && fx.transition[0] != d && fx.transition[0]->copied_resolve != 0 &&
+        fx.transition[0]->base_page == d->base_page)
+      return d;  // a copy of them in the texture over its memory (CopyDepthWords)
+  return nullptr;
+}
+
 namespace {
 
 // Marks the host textures of the resources unlocked since the last call.

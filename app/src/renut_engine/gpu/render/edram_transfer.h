@@ -20,4 +20,10 @@ void NoteStencilClear(uint32_t value);
 void NoteStencilUse(HostSurface *depth, uint32_t depth_control, uint32_t ref_mask, uint32_t ref_mask_bf);
 // fc4-nx (2026-11-16, hw36): banjo_renut_diag_alias_writers.
 bool AliasWritersOn();
+// fc4-nx (2026-11-16, hw37, banjo_renut_color_to_depth_copy): at each colour target a draw writes (after its write_seq):
+// a draw of banjo_renut_depth_restore_ps writing all four channels of its one target, alpha test off, sampling one
+// depth resolve's words (BindEffects::depth_words of the bound slots, texture_mask's bits) is noted on that target.
+struct BindEffects;
+void NoteRestoreDraw(HostSurface *color, uint64_t ps_hash, uint32_t mask, uint32_t color_count, uint32_t alpha_func,
+                     const BindEffects *fx, uint32_t texture_mask);
 } // namespace renut::gpu

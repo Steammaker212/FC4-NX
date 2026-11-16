@@ -12,10 +12,15 @@
 // cleared, then each bit set with REPLACE through its write mask where the word has it): no shader stencil export.
 #include "renut_engine/gpu/render/edram_transfer.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
+#include <cstdlib>
 #include <memory>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <plume_render_interface.h>
 
@@ -69,6 +74,17 @@ REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth, true, "Banjo/Renut",
                     "fc4-nx (2026-11-10): a depth target bound after the 8_8_8_8 colour target over its EDRAM was "
                     "written takes that target's words as its depth and stencil (Far Cry 4's depth restore before the "
                     "lighting: without it the lighting is black and the sky covers the screen)");
+
+REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth_copy, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-16, hw37, A/B 236): when the colour words banjo_renut_color_to_depth would decode are "
+                    "FC4's depth restore of a whole depth resolve (banjo_renut_depth_restore_ps) and that resolve's source "
+                    "depth target is unchanged since, the depth target takes that source's image by a copy-engine copy "
+                    "(depth and all eight stencil bits) instead of the decode pass and the stencil passes. hw36: the "
+                    "1280x704 restore's transfer 5.6 ms a frame in gameplay. Its depth is the source's as drawn, not "
+                    "rounded through the 24-bit words");
+REXCVAR_DEFINE_STRING(banjo_renut_depth_restore_ps, "1999728A06A0C2BB", "Banjo/Renut",
+                      "fc4-nx (2026-11-16, hw37): the pixel shaders (hex hashes, comma-separated) that copy a texture's "
+                      "texels unchanged (FC4's depth restore through its 8_8_8_8 view; banjo_renut_color_to_depth_copy)");
 
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_color_to_depth, false, "Banjo/Diagnostics",
                     "fc4-nx (2026-11-10): log the stencil bytes (histogram) of some colour words banjo_renut_color_to_depth "
@@ -282,6 +298,76 @@ bool ColorToDepthDueLocked(HostSurface *depth) {
   return TransferSourceLocked(depth) != nullptr;
 }
 
+// fc4-nx (2026-11-16, hw37, banjo_renut_color_to_depth_copy)
+namespace {
+bool RestoreCopyOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_color_to_depth_copy);
+  return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 236;
+}
+bool RestorePs(uint64_t hash) {
+  static const std::vector<uint64_t> list = [] {
+    std::vector<uint64_t> out;
+    const std::string v = REXCVAR_GET(banjo_renut_depth_restore_ps);
+    size_t at = 0;
+    while (at < v.size()) {
+      const size_t end = std::min(v.find(',', at), v.size());
+      if (end > at)
+        out.push_back(std::strtoull(v.substr(at, end - at).c_str(), nullptr, 16));
+      at = end + 1;
+    }
+    return out;
+  }();
+  return hash && std::find(list.begin(), list.end(), hash) != list.end();
+}
+uint64_t g_restore_copies = 0, g_restore_same = 0, g_restore_not = 0;
+// The depth target whose image the restore's words came from, unchanged since its resolve, or null ('why' says why).
+HostSurface *RestoreCopySourceLocked(const HostSurface *color, const HostSurface *depth, const char *&why) {
+  const HostTexture *t = color->restore_src;
+  why = "no restore draw";
+  if (!t || color->restore_seq != color->write_seq)
+    return nullptr;
+  why = "not all channels written";
+  if (color->written_channels != 0xFu)
+    return nullptr;
+  why = "the resolve changed";
+  if (!IsDepthWordsDestinationLocked(t) || t->resolve_signature != color->restore_sig || t->depth_skipped)
+    return nullptr;
+  why = "a part resolved";
+  if (t->last_dest_x || t->last_dest_y || t->last_src[0] || t->last_src[1] || t->last_src[2] != int32_t(depth->width) ||
+      t->last_src[3] != int32_t(depth->height) || t->width != depth->width || t->height != depth->height)
+    return nullptr;
+  why = "the source changed";
+  HostSurface *s = SurfaceByGenerationLocked(t->last_source_generation);
+  if (!s || s->writes != t->last_source_writes)
+    return nullptr;
+  why = "another kind of source";
+  if (!s->depth || !s->texture || s->format != depth->format || s->samples != depth->samples ||
+      s->scale != depth->scale || s->width != depth->width || s->height != depth->height ||
+      (s->format_word & 0x3F) != (depth->format_word & 0x3F))
+    return nullptr;
+  return s;
+}
+}  // namespace
+
+void NoteRestoreDraw(HostSurface *color, uint64_t ps_hash, uint32_t mask, uint32_t color_count, uint32_t alpha_func,
+                     const BindEffects *fx, uint32_t texture_mask) {
+  if (mask != 0xFu || color_count != 1 || alpha_func != 7 || !fx || !RestoreCopyOn() || !RestorePs(ps_hash))
+    return;
+  HostTexture *src = nullptr;
+  for (uint32_t bits = texture_mask; bits; bits &= bits - 1) {
+    HostTexture *t = DepthWordsDestinationOfLocked(fx[std::countr_zero(bits)]);
+    if (t && src && t != src)
+      return;
+    if (t)
+      src = t;
+  }
+  if (!src || !IsDepthWordsDestinationLocked(src))
+    return;
+  color->restore_src = src;
+  color->restore_sig = src->resolve_signature;
+  color->restore_seq = color->write_seq;
+}
+
 bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   HostSurface *color = TransferSourceLocked(depth);
   if (!color)
@@ -290,6 +376,58 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   if (!s.command_list)
     return false;
   const bool stencil = plume::RenderFormatIsStencil(depth->format);
+  // fc4-nx (2026-11-16, hw37, banjo_renut_color_to_depth_copy): the words are the restore of an unchanged depth target's
+  // whole resolve: that target's image, copied (or, the same target, nothing to do).
+  if (color->restore_src && RestoreCopyOn()) {
+    const char *why = "";
+    HostSurface *src = RestoreCopySourceLocked(color, depth, why);
+    static uint32_t logged = 0;
+    if (src) {
+      static const uint32_t kCopyLabel = gpu_profile::Label("colour to depth (restore copied)");
+      gpu_profile::Mark(s, kCopyLabel);
+      if (src != depth) {
+        TransitionSurfaceLocked(src, plume::RenderTextureLayout::COPY_SOURCE);
+        TransitionSurfaceLocked(depth, plume::RenderTextureLayout::COPY_DEST);
+        const uint32_t w = depth->scale.Size(depth->width), h = depth->scale.Size(depth->height);
+        const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
+        s.command_list->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(depth->texture.get(), 0, 0),
+                                          plume::RenderTextureCopyLocation::Subresource(src->texture.get(), 0, 0), 0, 0,
+                                          0, &box);
+#if defined(PLUME_DEKO3D)
+        plume::Deko3DInvalidateZcull(s.command_list);
+#endif
+        ++g_restore_copies;
+      } else {
+        ++g_restore_same;
+      }
+      if (stencil)
+        depth->stencil_used = true;
+      color->written_channels = 0;
+      color->alias_draws = color->alias_kinds = 0;
+      color->restore_src = nullptr;
+      ++depth->writes;
+      depth->write_seq = NextSurfaceWriteSeq();
+      depth->transfer_seq = color->write_seq;
+      depth->restored_from_seq = std::max(depth->restored_from_seq, color->write_seq);
+      const uint64_t n = g_restore_copies + g_restore_same;
+      if (logged < 6 || (n & (n - 1)) == 0) {
+        ++logged;
+        RGPU_INFO("[renut] colour to depth into {:08X} ({}x{}, EDRAM {:03X}): the restore of {:08X}'s resolve, "
+                  "{} ({} copied, {} the same target, {} decoded so far; banjo_renut_color_to_depth_copy)",
+                  depth->guest_va, depth->width, depth->height, u32(depth->key & 0xFFF), src->guest_va,
+                  src != depth ? "copied from it" : "already there", g_restore_copies, g_restore_same,
+                  g_restore_not);
+      }
+      return true;
+    }
+    ++g_restore_not;
+    if (logged < 12 || (g_restore_not & (g_restore_not - 1)) == 0) {
+      ++logged;
+      RGPU_INFO("[renut] colour to depth into {:08X} ({}x{}, EDRAM {:03X}): a restore draw's words decoded: {} "
+                "(banjo_renut_color_to_depth_copy, {} so far)", depth->guest_va, depth->width, depth->height,
+                u32(depth->key & 0xFFF), why, g_restore_not);
+    }
+  }
   plume::RenderPipeline *depth_pipeline = Pipeline(s, depth->format, 0);
   if (!depth_pipeline)
     return false;

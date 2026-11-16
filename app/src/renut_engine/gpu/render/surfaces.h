@@ -26,6 +26,8 @@
 
 namespace renut::gpu {
 
+struct HostTexture;  // render/textures.h
+
 // banjo-nx (2026-10-19, banjo_deko3d_depth_handover): a depth target's image and what is made over it (its generation,
 // layout, sample and stencil views), which moves between a surface and a depth resolve destination that holds the
 // surface's content (render/draw.cpp, "Depth hand-over"). 'views' are a destination's views of it, by component
@@ -111,6 +113,11 @@ struct HostSurface {
   u32 alias_kinds = 0;
   uint64_t alias_vs[4] = {}, alias_ps[4] = {};
   u32 alias_mask[4] = {};
+  // fc4-nx (2026-11-16, hw37, banjo_renut_color_to_depth_copy): FC4's depth restore drew a depth resolve's words into
+  // this colour target (banjo_renut_depth_restore_ps): that destination, its resolve signature then, and this target's
+  // write_seq after the draw (the words are still all it holds while write_seq is that).
+  HostTexture *restore_src = nullptr;
+  uint64_t restore_sig = 0, restore_seq = 0;
   // blur-nx (2026-11-10, port 76; its key 216: blur_renut_sample_grid_resolve): g_surface_write_seq at the last draw into
   // it (not its clears).
   uint64_t blur_draw_seq = 0;

@@ -57,6 +57,13 @@ REXCVAR_DEFINE_BOOL(banjo_renut_recorded_binds, true, "Banjo/Renut",
                     "so at a replay the last bind queued may be another mesh's layout. Off: the last bind queued")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(banjo_renut_adopt_guest_shaders, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-16, hw37): a shader address no record answers whose object is laid out as "
+                    "XGRegisterVertexShader / XGRegisterPixelShader leave one (its type word, a valid container and a "
+                    "physical part) is registered at that draw from the object's own words. hw36: draws of vertex "
+                    "shader 42EA3AC0 (type 6, one reference) dropped, 1-7 every 10 s in gameplay: single black frames "
+                    "with the HUD drawn");
+
 namespace {
 
 // banjo-nx (2026-10-23, batch 6, banjo_renut_shader_reuse): host shaders of destroyed shader records, by their cache
@@ -216,6 +223,8 @@ void ForgetShader(u32 shader_va) {
   }
 }
 
+ShaderRecord *AdoptGuestShaderLocked(u32 shader_va, bool pixel);  // below
+
 } // namespace
 
 namespace renut::gpu {
@@ -309,6 +318,8 @@ ShaderRecord *FindShaderLocked(u32 shader_va, RecordKind kind) {
       auto it = g_guest_shaders.find(shader_va);
       record = it != g_guest_shaders.end() && it->second->kind == kind ? it->second.get() : nullptr;
     }
+    if (!record)  // fc4-nx (2026-11-16, hw37, banjo_renut_adopt_guest_shaders)
+      record = AdoptGuestShaderLocked(shader_va, kind == RecordKind::PixelShader);
     found = {shader_va, record};
   }
   for (u32 i = hit; i > 0; --i)
@@ -682,6 +693,67 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
     shader->export_only = export_only;  // vivapinata-nx (2026-11-03)
     PipelineShaderLoaded(shader->entry);
   });
+}
+
+namespace {
+uint64_t g_adopted = 0;
+}
+
+// fc4-nx (2026-11-16, hw37, banjo_renut_adopt_guest_shaders): the render thread's own registration of an object set up
+// in place without the hooked XGRegister*Shader (or before its queued registration ran): the same record
+// RegisterGuestShader's queued work makes. Null when the object is not one.
+ShaderRecord *AdoptGuestShaderLocked(u32 shader_va, bool pixel) {
+  static const bool on = REXCVAR_GET(banjo_renut_adopt_guest_shaders);
+  if (!on)
+    return nullptr;
+  const auto *w = GuestPtr<const be_u32>(shader_va);
+  if (!w || u32(w[0]) != (pixel ? 7u : 6u) || u32(w[1]) == 0)
+    return nullptr;
+  const u32 physical_va = u32(w[(pixel ? kPixelShaderPhysical : kVertexShaderPhysical) / 4]);
+  const u32 container_va = shader_va + (pixel ? kPixelShaderContainer : kVertexShaderContainer);
+  const auto *header = GuestPtr<const d3d::ShaderContainer>(container_va);
+  const u8 *physical = !physical_va                 ? nullptr
+                       : physical_va < 0x20000000u ? GuestPhysicalPtr<const u8>(physical_va)
+                                                   : GuestPtr<const u8>(physical_va);
+  if (!header || !physical)
+    return nullptr;
+  const u32 flags = header->flags;
+  const u32 virtual_size = header->virtualSize;
+  const u32 physical_size = header->physicalSize;
+  if (((flags & 0xFFFFFF00u) != 0x102A1100u && (flags & 0xFFFFFF00u) != 0x102A0E00u) || ((flags & 1) != 0) == pixel ||
+      virtual_size < sizeof(d3d::ShaderContainer) || virtual_size > 0x10000 || physical_size == 0 ||
+      physical_size > 0x100000)
+    return nullptr;
+  std::vector<uint8_t> container(size_t(virtual_size) + physical_size);
+  std::memcpy(container.data(), header, virtual_size);
+  std::memcpy(container.data() + virtual_size, physical, physical_size);
+  const uint64_t hash = HashShaderContainer(container.data());
+  const RecordKind kind = pixel ? RecordKind::PixelShader : RecordKind::VertexShader;
+  auto &shader = g_guest_shaders[shader_va];
+  if (shader && shader->hash == hash && shader->kind == kind)
+    return shader.get();
+  if (shader) {
+    std::lock_guard shader_lock(shader->host_mutex);
+    ReleaseHostShader(shader.get());
+  }
+  const ShaderCacheEntry *const entry = FindShaderEntry(hash);
+  if (!entry)
+    CaptureMissingShader(container.data(), pixel, hash);
+  NoteShaderSortKey(shader_va, hash, ShaderSortableByHash(hash, entry, pixel));
+  shader = std::make_unique<ShaderRecord>();
+  shader->kind = kind;
+  shader->self_va = shader_va;
+  shader->hash = hash;
+  shader->entry = entry;
+  shader->fetch_3d_mask = Fetch3DMask(container.data());
+  shader->export_only = !pixel && ContainerIsExportOnly(container.data());
+  PipelineShaderLoaded(shader->entry);
+  ++g_adopted;
+  if (g_adopted <= 16 || (g_adopted & (g_adopted - 1)) == 0)
+    RGPU_INFO("[renut] {} shader {:08X} (hash {:016X}{}) registered at its first draw: its object laid out in place, "
+              "no XGRegister call seen ({} so far; banjo_renut_adopt_guest_shaders)", pixel ? "pixel" : "vertex",
+              shader_va, hash, entry ? "" : ", not in the shader cache", g_adopted);
+  return shader.get();
 }
 
 // void XGRegisterVertexShader(D3DVertexShader *pShader, void *pPhysicalPart) [0x826376C8]

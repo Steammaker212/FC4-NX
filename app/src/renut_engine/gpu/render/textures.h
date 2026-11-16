@@ -321,6 +321,11 @@ void RequestTextureRelief();
 // fc4-nx: the last resolve destination into this base page (virtual pages of the physical heaps mapped back).
 HostTexture *FindResolveTargetLocked(u32 base_page);
 bool IsLiveTextureLocked(const HostTexture *texture);  // fc4-nx (2026-11-10, diagnostic)
+// fc4-nx (2026-11-16, hw37): 't' is still a depth resolve destination with words (banjo_renut_color_to_depth_copy).
+bool IsDepthWordsDestinationLocked(const HostTexture *t);
+// fc4-nx (2026-11-16, hw37): the depth resolve destination whose words a bind with fx.depth_source read (its words
+// texture, or a texture over its memory, in fx.transition[0]), or null.
+HostTexture *DepthWordsDestinationOfLocked(const BindEffects &fx);
 // vivapinata-nx (2026-11-11): 't''s texels as stored (no swizzle, no red-blue swap), or kInvalidDescriptor.
 uint32_t RawViewSlotLocked(HostTexture &t);
 
