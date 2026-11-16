@@ -210,6 +210,14 @@ HostSurface *TransferSourceLocked(HostSurface *depth) {
 }
 }  // namespace
 
+REXCVAR_DEFINE_BOOL(banjo_renut_diag_alias_writers, false, "Banjo/Diagnostics",
+                    "fc4-nx (2026-11-16, hw36): each colour-to-depth transfer logs the draws into its colour view since "
+                    "the last one (count, VS, PS and channel mask of the first four kinds)");
+bool AliasWritersOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_diag_alias_writers);
+  return on;
+}
+
 // fc4-nx (2026-11-12, hw28): see NoteStencilState (edram_transfer.h). Only grows.
 std::atomic<uint32_t> g_stencil_bits{0};
 std::atomic<uint64_t> g_stencil_passes{0}, g_stencil_passes_skipped{0};
@@ -298,7 +306,10 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   if (REXCVAR_GET(banjo_renut_diag_color_to_depth))
     ProbeWordsLocked(s, color);
   static const uint32_t kLabel = gpu_profile::Label("colour to depth");
-  gpu_profile::Mark(s, kLabel);
+  // fc4-nx (2026-11-16, hw36): by size in the per-shader breakdown (banjo_renut_diag_gpu_shaders)
+  gpu_profile::Mark(s, gpu_profile::Timed() && banjo::renut_gpu::DiagGpuShadersOn()
+                           ? gpu_profile::Label(fmt::format("colour to depth {}x{}", depth->width, depth->height))
+                           : kLabel);
   TransitionSurfaceLocked(color, plume::RenderTextureLayout::SHADER_READ);
   TransitionSurfaceLocked(depth, plume::RenderTextureLayout::DEPTH_WRITE);
   plume::RenderCommandList *cmd = s.command_list;
@@ -326,6 +337,23 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   static const bool by_mask = REXCVAR_GET(banjo_renut_color_to_depth_mask);
   const u32 channels = by_mask && color->written_channels ? color->written_channels : 0xFu;
   color->written_channels = 0;
+  // fc4-nx (2026-11-16, hw36, banjo_renut_diag_alias_writers)
+  if (renut::gpu::AliasWritersOn()) {
+    static uint32_t logged = 0;
+    static uint64_t seen = 0;
+    if (logged < 40 || (++seen & 511) == 0) {
+      ++logged;
+      std::string kinds;
+      for (u32 k = 0; k < color->alias_kinds; ++k)
+        kinds += fmt::format("{}VS {:016X} PS {:016X} mask {:X}", k ? "; " : "", color->alias_vs[k], color->alias_ps[k],
+                             color->alias_mask[k]);
+      RGPU_INFO("[renut] colour to depth into {:08X} ({}x{}, EDRAM {:03X}) from {:08X}: channels {:X}, {} draws since "
+                "the last ({} kinds{}{}) (banjo_renut_diag_alias_writers)", depth->guest_va, depth->width,
+                depth->height, u32(depth->key & 0xFFF), color->guest_va, channels, color->alias_draws,
+                color->alias_kinds, kinds.empty() ? "" : ": ", kinds);
+    }
+  }
+  color->alias_draws = color->alias_kinds = 0;
   if (channels & 0xE) {
     cmd->setPipeline(depth_pipeline);
     cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));

@@ -6134,6 +6134,21 @@ uint64_t g_whole_draws = 0, g_range_draws = 0;  // the 10 s line's (WholeBuffers
 uint64_t g_base_draws = 0;  // banjo-nx (2026-10-27): of the whole draws, those drawn with their base vertex (FastDrawLocked)
 uint64_t g_fetch_fill_bytes = 0;  // banjo-nx (2026-10-27): fetch copies' bytes copied at the kicks (FlushVertexFillsLocked)
 
+// fc4-nx (2026-11-16, hw36, banjo_renut_diag_alias_writers): the draws into a colour target, for the colour-to-depth
+// transfer's log (render/edram_transfer.cpp): which shaders write FC4's stencil and depth through its 8_8_8_8 views.
+void NoteAliasWriter(HostSurface *c, uint64_t vs, uint64_t ps, u32 mask) {
+  ++c->alias_draws;
+  for (u32 k = 0; k < c->alias_kinds; ++k)
+    if (c->alias_vs[k] == vs && c->alias_ps[k] == ps && c->alias_mask[k] == mask)
+      return;
+  if (c->alias_kinds < 4) {
+    c->alias_vs[c->alias_kinds] = vs;
+    c->alias_ps[c->alias_kinds] = ps;
+    c->alias_mask[c->alias_kinds] = mask;
+    ++c->alias_kinds;
+  }
+}
+
 // fc4-nx (2026-11-15, hw33, banjo_renut_diag_fetch_copies): the fetch copies' census (the 10 s line's). Far Cry 4 copies
 // 320-460 MB of fetch buffers a second (hw32b: 22-31 MB a frame over ~104 flushes, each cleaned again by the ring
 // cleaner), the fetch cache keeping almost none (90 draws in 10 s). By size class, the buffers that weigh most, and how
@@ -11664,6 +11679,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       g_blur_color_write_last = g_surface_write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
       targets.colors[i]->written_format = targets.colors[i]->format_word & 0x3F;  // fc4-nx (2026-11-11, banjo_renut_resolve_7e3_bits)
       targets.colors[i]->written_channels |= (f.kp_hot.color_mask >> (4 * i)) & 0xF;  // fc4-nx (2026-11-12)
+      if (AliasWritersOn()) [[unlikely]]  // fc4-nx (2026-11-16, hw36)
+        NoteAliasWriter(targets.colors[i], vs ? vs->hash : 0, ps ? ps->hash : 0, (f.kp_hot.color_mask >> (4 * i)) & 0xF);
     }
   if (targets.depth) {
     const u32 dc = f.kp_hot.depth_control;
@@ -13950,6 +13967,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
       g_blur_color_write_last = g_surface_write_seq;  // blur-nx (2026-11-11, port 76; its key 220)
       targets.colors[i]->written_format = targets.colors[i]->format_word & 0x3F;  // fc4-nx (2026-11-11, banjo_renut_resolve_7e3_bits)
       targets.colors[i]->written_channels |= (key.color_mask >> (4 * i)) & 0xF;  // fc4-nx (2026-11-12)
+      if (AliasWritersOn()) [[unlikely]]  // fc4-nx (2026-11-16, hw36)
+        NoteAliasWriter(targets.colors[i], vs ? vs->hash : 0, ps ? ps->hash : 0, (key.color_mask >> (4 * i)) & 0xF);
     }
   if (targets.depth) {
     const u32 dc = key.depth_control;
@@ -15048,7 +15067,11 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   }
   plume::RenderCommandList *cmd = s.command_list;
   static const uint32_t kProfileLabel = gpu_profile::Label("depth resolves");
-  gpu_profile::Mark(s, kProfileLabel);
+  // fc4-nx (2026-11-16, hw36): by size in the per-shader breakdown (banjo_renut_diag_gpu_shaders)
+  gpu_profile::Mark(s, gpu_profile::Timed() && banjo::renut_gpu::DiagGpuShadersOn()
+                           ? gpu_profile::Label(fmt::format("depth resolves {}x{}{}", surface->width, surface->height,
+                                                            variant ? " MSAA" : ""))
+                           : kProfileLabel);
   TransitionSurfaceLocked(surface, plume::RenderTextureLayout::SHADER_READ);
   TransitionTextureLocked(dest, plume::RenderTextureLayout::COLOR_WRITE);
   TransitionTextureLocked(dest->words.get(), plume::RenderTextureLayout::COLOR_WRITE);
@@ -15260,6 +15283,15 @@ uint32_t ResolveCoverPixels(const HostSurface *surface, const ClearRect *source_
   return w > 0 && h > 0 ? uint32_t(w) * uint32_t(h) : 0;
 }
 
+// fc4-nx (2026-11-16, hw36): a destination banjo_renut_resolve_readback writes back for the CPU (QueueResolveReadbackLocked
+// runs only where the resolve is drawn). sasrt_gpu_handover_with_smaa (on since hw33) left FC4's 80xN tile grid (a new
+// page each frame) in its target's image: no readback, the CPU kept an old grid and whole regions of 16x16 tiles were
+// lit as another view's (hw34 / hw35: black rectangles; hw33's A/B had the hand-over off half the time).
+bool FcReadbackDestination(const HostTexture *d) {
+  static const int32_t limit = REXCVAR_GET(banjo_renut_resolve_readback_texels);
+  return limit > 0 && d && int64_t(d->width) * d->height <= limit;
+}
+
 // A resolve into 'd' left in the target's image when it can be (true). Otherwise (false, the resolve is drawn) a
 // destination still holding other content gets it first when the resolve does not cover it.
 bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src, i32 dest_x, i32 dest_y,
@@ -15272,7 +15304,8 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
                                        sasrt::gpu_round::On(sasrt::gpu_round::kHandoverSmaa)) &&
                                       ResolveCopyPossible(s, d) &&
                                       !(s->sasrt_fixed16 && banjo::renut_gpu::Fixed16ClampOn()) &&  // its resolve clamps
-                                      !detail::ReadbackDestination(d);  // the CPU reads it (sasrt_renut_resolve_readback)
+                                      !detail::ReadbackDestination(d) &&  // the CPU reads it (sasrt_renut_resolve_readback)
+                                      !FcReadbackDestination(d);  // fc4-nx (2026-11-16, hw36): the CPU reads it too
   const bool can = IsDeko3D() && kind_on && whole && s->texture &&
                    s->samples == plume::RenderSampleCount::COUNT_1 && d->width == s->width &&
                    d->height == s->height && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
@@ -16870,6 +16903,12 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   const u32 source_va = source == 4 ? device.U32(d3d::kDeviceOffsetDepthStencil)
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = source <= 4 ? DeviceSurfaceLocked(device, source) : GetHostSurfaceLocked(source_va);
+  // fc4-nx (2026-11-16, hw36): the resolves by source size and kind in the per-shader breakdown
+  if (surface && gpu_profile::Timed() && banjo::renut_gpu::DiagGpuShadersOn()) [[unlikely]]
+    gpu_profile::Mark(s, gpu_profile::Label(fmt::format("resolves from {}x{} {}{}", surface->width, surface->height,
+                                                        surface->depth ? "depth" : "colour",
+                                                        surface->samples != plume::RenderSampleCount::COUNT_1 ? " MSAA"
+                                                                                                              : "")));
   if (source < 4 && source_va) {  // fc4-nx (2026-11-11, diagnostic): resolves of fixed 2_10_10_10 views, header vs device
     const auto *h = static_cast<const d3d::SurfaceDesc *>(SurfaceHeaderLocked(source_va));
     if (h && (u32(h->Format) & 0x3F) == 54) {

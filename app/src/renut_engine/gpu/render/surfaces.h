@@ -105,6 +105,12 @@ struct HostSurface {
   // fc4-nx (2026-11-12, banjo_renut_color_to_depth_mask): a colour target's channels (RB_COLOR_MASK bits, R = 1) its
   // draws and clears wrote since banjo_renut_color_to_depth last took its words; 0: none recorded.
   u32 written_channels = 0;
+  // fc4-nx (2026-11-16, hw36, banjo_renut_diag_alias_writers): the draws into this colour target since
+  // banjo_renut_color_to_depth last took its words: how many, and the first four distinct (VS, PS, channel mask).
+  u32 alias_draws = 0;
+  u32 alias_kinds = 0;
+  uint64_t alias_vs[4] = {}, alias_ps[4] = {};
+  u32 alias_mask[4] = {};
   // blur-nx (2026-11-10, port 76; its key 216: blur_renut_sample_grid_resolve): g_surface_write_seq at the last draw into
   // it (not its clears).
   uint64_t blur_draw_seq = 0;

@@ -18,4 +18,6 @@ void NoteStencilState(uint32_t depth_control, uint32_t ref_mask, uint32_t ref_ma
 void NoteStencilClear(uint32_t value);
 // fc4-nx (2026-11-13, hw29b): the same state, per depth target (HostSurface::stencil_needed_bits).
 void NoteStencilUse(HostSurface *depth, uint32_t depth_control, uint32_t ref_mask, uint32_t ref_mask_bf);
+// fc4-nx (2026-11-16, hw36): banjo_renut_diag_alias_writers.
+bool AliasWritersOn();
 } // namespace renut::gpu

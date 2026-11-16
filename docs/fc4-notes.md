@@ -1428,3 +1428,15 @@ the default settings on the base on as they are tuned for accuracy and performan
   DIFFTEST_FLAGS=1471): 36 shaders (D51046C5, 97F6587D, 1CBF5202, 33 others), random flags and flags forced to 0,
   every output bit equal; a deliberately wrong fast path is caught (22 of 70). Package out/deko3d_pkg35 (DKSH cache
   from the hw33 / hw34 / PC pipeline lists and run-time logs, merged with the SD's cache, pruned).
+- hw35's run (out/switch_runs/hw35): zebra rock cliff again and a GPU fault (error info 00000A00 00000000 00406000):
+  the PC-built pkg35 package. The faults so far: hw30-32 (pkg30), hw35 (pkg35), hw34 (misaligned fetch tails); none
+  with the hw29b package and correct fetch data. The user: leave the shaders. The SD is back on the hw29b package.
+- The black rectangles (hw34, hw35): sasrt_gpu_handover_with_smaa (on since hw33) left resolves into FC4's CPU-read
+  destinations in their target's image, and QueueResolveReadbackLocked runs only where a resolve is drawn: the 80xN
+  tile grid (a new page each frame) was never read back in gameplay (3 grid dumps a run against hw33's 152; hw33's
+  A/B had the hand-over off half the time), the CPU kept an old grid, regions of tiles lit as another view's. hw36:
+  FcReadbackDestination (at most banjo_renut_resolve_readback_texels texels) keeps those resolves drawn.
+- hw36 diagnostics for the EDRAM emulation (12.3 ms of the GPU frame): banjo_renut_diag_alias_writers (each
+  colour-to-depth transfer logs the draws into its 8_8_8_8 view since the last one: count, VS / PS / channel mask of
+  the first four kinds; the 640x352 transfers take channel R only: FC4 writes stencil through the view), and with
+  banjo_renut_diag_gpu_shaders the resolves, depth resolves and colour-to-depth transfers timed by size.
