@@ -1924,16 +1924,22 @@ inline bool FetchTailsOn() {
   static const bool on = REXCVAR_GET(banjo_renut_fetch_tails);
   return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 235;
 }
-inline FetchCopy &FetchTailFor(const u8 *end) {
-  const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(end));
+// hw34b (2026-11-16): by the end and the start's 16-byte phase. A slot must stay a multiple of 16 bytes: the GLSL pass
+// aw4 loads a bone row as one uvec4 at the slot base >> 4 (tools/deko3d_glsl_opt.py pass_aw4), and hw34 gave slots
+// like +0x24: those shaders read the wrong rows (FC4's tiled lighting drawn as black bars and boxes) and past the
+// copy (the GPU channel's fault at the present). A copy serves only ranges starting a multiple of 16 bytes after it.
+inline FetchCopy &FetchTailFor(const u8 *src, u32 size) {
+  const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(src + size)) ^
+                       (uint64_t(reinterpret_cast<uintptr_t>(src) & 15u) << 58);
   return g_fetch_tails[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchCopyBits)];
 }
 // The copy holding [src, src + size) for a draw whose fetch slots count from 'chunk', and the slot offset there.
 bool FetchTailHeld(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 &at) {
   if (!src || !size || !FetchTailsOn())
     return false;
-  const FetchCopy &t = FetchTailFor(src + size);
-  if (!t.src || t.buffer != chunk || t.src > src || t.src + t.size != src + size)
+  const FetchCopy &t = FetchTailFor(src, size);
+  if (!t.src || t.buffer != chunk || t.src > src || t.src + t.size != src + size || ((src - t.src) & 15) != 0 ||
+      (t.offset & 15u) != 0)
     return false;
   const u32 delta = u32(src - t.src);
   if (t.generation != g_fetch_copy_generation) {
@@ -1957,8 +1963,8 @@ bool FetchTailHeld(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u3
 void NoteFetchTail(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 at, const u8 *host) {
   if (!src || !size || !FetchTailsOn())
     return;
-  FetchCopy &t = FetchTailFor(src + size);
-  if (t.src && t.buffer == chunk && t.src + t.size == src + size && t.src <= src &&
+  FetchCopy &t = FetchTailFor(src, size);
+  if (t.src && t.buffer == chunk && t.src + t.size == src + size && t.src <= src && ((src - t.src) & 15) == 0 &&
       t.generation == g_fetch_copy_generation)
     return;
   t = {src, size, g_fetch_copy_generation, chunk, at, g_flush_serial + 1, UploadRing::Resets(), 0, host};

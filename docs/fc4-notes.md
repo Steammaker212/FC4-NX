@@ -1412,3 +1412,19 @@ the default settings on the base on as they are tuned for accuracy and performan
   largest subnormal) as its farthest, before the widening.
 - The grid is rarely the frame before's (2-6 % of grids; GPU-bound frames): usually 2-3 frames old.
 - The console runs at CPU 1785 / GPU 768 / RAM 1600 MHz (the overlay); a higher GPU clock is the user's choice.
+- hw34's run (out/switch_runs/hw34): black vertical bars and black boxes on screen, and a GPU fault at the present
+  near a reload (error info type 1: 00000700 00000006 05242000 00000001). A/B 235 (fetch tails) in gameplay: render
+  thread 33.4 ms a frame on against 41.6 off, 19.0 against 17.8 fps; fetch copies 155-185 MB per 10 s on against
+  2.3-4.9 GB off. The bars: the tails gave slots like +0x24, and the GLSL pass aw4 loads a bone row as one uvec4 at the
+  slot base >> 4 (it relies on every copy starting at a 16-byte multiple): FC4's per-tile lighting data read from the
+  wrong rows. hw35: a copy serves only ranges starting a multiple of 16 bytes after it (tails keyed by the end and the
+  start's 16-byte phase). GPU (52.1 ms): 1280x704 draws 18.3, 1280x720 draws 6.0, colour to depth 5.9, resolves 4.2,
+  640x352 3.8, shadow map 3.3, depth resolves 2.0: the EDRAM emulation (resolves, colour to depth, depth resolves,
+  uploads) 12.3 ms of it.
+- hw35 shaders: tools/deko3d_expfast.py over out/deko3d_shaders/glsl_opt (the hw29b package's own folder: its
+  package rebuilt byte for byte equal to the SD's) -> glsl_opt35: a conversion block's exponent-only case (no sign or
+  gamma flag) as `T * exp2(float(E))` before the decode, the value the selects give then. 9,166 blocks in 3,576 pixel
+  shaders (D51046C5: all of its fetches). PC differential tests (shtool built against _tools/ryujinx-fork/build,
+  DIFFTEST_FLAGS=1471): 36 shaders (D51046C5, 97F6587D, 1CBF5202, 33 others), random flags and flags forced to 0,
+  every output bit equal; a deliberately wrong fast path is caught (22 of 70). Package out/deko3d_pkg35 (DKSH cache
+  from the hw33 / hw34 / PC pipeline lists and run-time logs, merged with the SD's cache, pruned).
