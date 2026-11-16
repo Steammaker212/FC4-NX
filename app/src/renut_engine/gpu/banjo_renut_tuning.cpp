@@ -1141,6 +1141,7 @@ const char *AbName(int target) {
   case 232: return "banjo_deko3d_draw_resolves (off half: copied)";
   case 233: return "banjo_deko3d_discard_clears";
   case 234: return "the tile grid's ranges made conservative (banjo_renut_readback_grid_conservative)";
+  case 235: return "a fetch range inside an earlier copy read there (banjo_renut_fetch_tails)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).
     const char *name = sasrt::gpu_round::AbName(target);

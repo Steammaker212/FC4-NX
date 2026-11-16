@@ -1393,3 +1393,22 @@ the default settings on the base on as they are tuned for accuracy and performan
   per-shader GPU profile (1 frame in 8) and banjo_renut_diag_grid_dump 20.
 - hw29b's per-shader profile (66 gameplay blocks): PS 1CBF5202 (the lighting, five fetches with PWL gamma decode)
   4.5 ms a frame, PS D51046C5 at 1280x720 1.6 ms, PS 56B2C93B 1.2 ms; the rest spread thin.
+- hw33's run (out/switch_runs/hw33: run.log, 16 clips, 152 grid dumps, pipeline_list.bin): 16-20 fps, GPU 47-62 ms,
+  render thread 28-61 ms. A/B 135 (hand-over with SMAA): on 17.5 fps / GPU 55.4 ms, off 17.1 / 57.1: ~1.7 ms. Most
+  hand-overs are drawn later anyway (6,251 left out, 5,624 drawn after all: FC4 draws into the target again).
+  Gameplay GPU (54.7 ms): resolves 6.0, colour to depth 6.0 (2 transfers a frame at 640x352, 8 stencil passes each:
+  mostly waiting, the passes are trivial), PS 1CBF5202 4.7 (83 draws), PS D51046C5 2.7 (one 1280x720 pass), depth
+  resolves 2.2, shadow map 2.6, PS ECF970E2 2.0 (21 blended), PS 56B2C93B 1.8.
+- The fetch census: per 10 s ~57,000 draws with fetch data, ~50,000 copies, 2,000-2,300 MB, 85 % in the 16-256 KB
+  classes. The heavy buffers: 0x1283F000, 0x1285F000, 0x12880000 (three 128 KB buffers), each draw's fetch constant
+  at its own offset there and running to the buffer's end (sizes 130,560-131,072). hw34: banjo_renut_fetch_tails
+  (A/B 235): a range ending where a copy ends and starting at or after it reads that copy at its offset (same flush:
+  the same flush-time bytes; earlier flush: while the range's own pages are unwritten, as KickHeld).
+- The black tiles found (grid dumps): on the console the grid's first half is 0 in every tile, and the gun's and arms'
+  tiles are 0 / 0 (190-780 tiles a grid, exactly the gun's silhouette in the hip-fire, healing and aiming frames).
+  Their values are below FP16's smallest normal: the 360 keeps them, the Switch's GPU flushes them to 0, and
+  sub_838B6B48 takes 0 / 0 for a uniform tile: unlit, black. hw33's conservative widening only reached the tiles near
+  the edge (why it helped for a while). hw34: banjo_renut_readback_grid_denormals: a 0 / 0 tile gets 0x03FF (FP16's
+  largest subnormal) as its farthest, before the widening.
+- The grid is rarely the frame before's (2-6 % of grids; GPU-bound frames): usually 2-3 frames old.
+- The console runs at CPU 1785 / GPU 768 / RAM 1600 MHz (the overlay); a higher GPU clock is the user's choice.

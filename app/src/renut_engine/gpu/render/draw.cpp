@@ -128,6 +128,13 @@ REXCVAR_DEFINE_INT32(banjo_renut_readback_grid_widen, 3, "Banjo/Renut",
                      "kept), the farthest the most. A late range had left out the sky and the lights the view had "
                      "turned to: black blocks in the sky, lights in boxes. 0: off")
     .range(0, 16);
+REXCVAR_DEFINE_BOOL(banjo_renut_readback_grid_denormals, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-16, hw34): a tile of Far Cry 4's read-back grid whose two halves are both 0 gets "
+                    "FP16's largest subnormal (0x03FF) as its farthest. The first-person gun's and arms' tiles hold "
+                    "values below FP16's smallest normal: the 360 keeps them, the Switch's GPU writes them as 0, and "
+                    "sub_838B6B48 takes a 0 / 0 tile for a uniform one: those tiles were drawn black (hw33's grid dumps: "
+                    "the 0 / 0 tiles are the gun's silhouette, 190-780 a grid). The largest value that becomes 0 keeps "
+                    "the tile's range at least as wide as the true one. 0: as hw33");
 REXCVAR_DEFINE_BOOL(banjo_renut_readback_grid_conservative, true, "Banjo/Renut",
                     "fc4-nx (2026-11-16, hw33; A/B 234): after banjo_renut_readback_grid_widen, each tile's nearest is "
                     "at most the nearest of the whole grid (this one and the one before) halved, and a near tile's "
@@ -1896,6 +1903,74 @@ bool FetchCopyHeld(FetchCopy &known, const u8 *src, u32 size, const plume::Rende
     banjo::renut_gpu::CountKickReuse(0, size);
   }
   return true;
+}
+
+// fc4-nx (2026-11-16, hw34, banjo_renut_fetch_tails; A/B 235): a fetch range inside one an earlier draw copied, read
+// there at its offset. Far Cry 4 keeps per-draw vertex fetch data (bones and the like) in three 128 KB buffers; each
+// draw's fetch constant starts at its own data and runs to the buffer's end (hw33's census: copies of 130,560-131,072
+// bytes from 0x1283F000 / 0x1285F000 / 0x12880000 plus a few hundred bytes), so every draw copied ~128 KB of its own:
+// 16-22 MB a frame, cleaned again for the GPU. The copies by their end address: a draw whose range ends where a copy
+// ends and starts at or after its start takes that copy (queued in this flush: read at the same flush, the same bytes;
+// from an earlier flush of the frame: while the upload rings were not reset and the range's own pages were not written
+// since, as KickHeld). Same bytes at the offsets the draw reads.
+REXCVAR_DEFINE_BOOL(banjo_renut_fetch_tails, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-16, hw34; A/B 235): a draw's vertex fetch range that lies inside a copy an earlier "
+                    "draw made (same end, later start) reads that copy at its offset instead of copying again: queued "
+                    "in the same flush, or kept from an earlier one while its pages are unwritten. Far Cry 4's fetch "
+                    "ranges all run to the end of 128 KB buffers. Same bytes. false: as hw33");
+FetchCopy g_fetch_tails[1u << kFetchCopyBits];
+uint64_t g_fetch_tail_queued = 0, g_fetch_tail_kept = 0, g_fetch_tail_bytes = 0;
+inline bool FetchTailsOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_fetch_tails);
+  return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 235;
+}
+inline FetchCopy &FetchTailFor(const u8 *end) {
+  const uint64_t key = uint64_t(reinterpret_cast<uintptr_t>(end));
+  return g_fetch_tails[(key * 0x9E3779B97F4A7C15ull) >> (64 - kFetchCopyBits)];
+}
+// The copy holding [src, src + size) for a draw whose fetch slots count from 'chunk', and the slot offset there.
+bool FetchTailHeld(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 &at) {
+  if (!src || !size || !FetchTailsOn())
+    return false;
+  const FetchCopy &t = FetchTailFor(src + size);
+  if (!t.src || t.buffer != chunk || t.src > src || t.src + t.size != src + size)
+    return false;
+  const u32 delta = u32(src - t.src);
+  if (t.generation != g_fetch_copy_generation) {
+    // Kept from an earlier flush: the range's own pages unwritten since the interval before the one it was made in.
+    if (!KickReuseOn() || t.ring_resets != UploadRing::Resets() || !banjo::renut_gpu::StoreCardsOn() ||
+        t.made_serial == 0 || t.made_serial > g_flush_serial || !PagesClean(src, size, t.made_serial - 1))
+      return false;
+    if (banjo::renut_gpu::StoreCardsVerifyOn() && t.host && std::memcmp(t.host + delta, src, size) != 0) {
+      banjo::renut_gpu::CountKickReuse(2, size);
+      return false;
+    }
+    ++g_fetch_tail_kept;
+  } else {
+    ++g_fetch_tail_queued;
+  }
+  g_fetch_tail_bytes += size;
+  at = t.offset + delta;
+  return true;
+}
+// A copy queued now: the tail entry for its end, unless one starting lower is still usable.
+void NoteFetchTail(const u8 *src, u32 size, const plume::RenderBuffer *chunk, u32 at, const u8 *host) {
+  if (!src || !size || !FetchTailsOn())
+    return;
+  FetchCopy &t = FetchTailFor(src + size);
+  if (t.src && t.buffer == chunk && t.src + t.size == src + size && t.src <= src &&
+      t.generation == g_fetch_copy_generation)
+    return;
+  t = {src, size, g_fetch_copy_generation, chunk, at, g_flush_serial + 1, UploadRing::Resets(), 0, host};
+}
+std::string FetchTailsReport() {
+  if (!g_fetch_tail_queued && !g_fetch_tail_kept)
+    return {};
+  std::string out = fmt::format("\nfetch tails (banjo_renut_fetch_tails, A/B 235): {} fetch ranges read inside a copy "
+                                "queued in the same flush, {} inside one kept from an earlier flush ({:.1f} MB not "
+                                "copied)", g_fetch_tail_queued, g_fetch_tail_kept, double(g_fetch_tail_bytes) / 1048576.0);
+  g_fetch_tail_queued = g_fetch_tail_kept = g_fetch_tail_bytes = 0;
+  return out;
 }
 
 bool QueuedStillHeld(QueuedStream &q) {
@@ -7223,6 +7298,8 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         FetchCopy &known = FetchCopyFor(c.src, c.size);
         reused[i] = FetchCopyHeld(known, c.src, c.size, chunk);
         reused_offset[i] = known.offset;
+        if (!reused[i])  // fc4-nx (2026-11-16, hw34, banjo_renut_fetch_tails)
+          reused[i] = FetchTailHeld(c.src, c.size, chunk, reused_offset[i]);
       }
       if (!reused[i])
         needed += (c.size + 15u) & ~15u;
@@ -7257,12 +7334,17 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         std::memcpy(dst, c.src, c.size);
       } else if (shared) {
         FetchCopy &known = FetchCopyFor(c.src, c.size);
+        u32 tail_at = 0;
         if (FetchCopyHeld(known, c.src, c.size, alloc.ref.ref)) {
           at = known.offset;
+        } else if (FetchTailHeld(c.src, c.size, alloc.ref.ref, tail_at)) {  // fc4-nx (2026-11-16, hw34)
+          sc.vertex_fetch_slots[c.index] = tail_at | c.endian;
+          continue;  // no room taken: 'offset' stays
         } else {
           g_copy_fills.push_back({c.src, dst, c.size});
           known = {c.src, c.size, g_fetch_copy_generation, alloc.ref.ref, at, g_flush_serial + 1, UploadRing::Resets(),
                    0, dst};
+          NoteFetchTail(c.src, c.size, alloc.ref.ref, at, dst);  // fc4-nx (2026-11-16, hw34)
         }
       } else {
         g_copy_fills.push_back({c.src, dst, c.size});
@@ -14383,7 +14465,7 @@ std::string WholeBuffersReport() {
                      whole, range, 100.0 * double(whole) / double(whole + range), base_draws, merged_draws, merged_ops, fetch_fill_mb, fetch_kept, literals_resident,
                      double(g_stream_cache_bytes) / 1048576.0, made_mb, dropped_mb, w[0], w[1], w[2], w[3], w[4], w[5],
                      w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13]) +
-         KindWhyReport() + FetchCensusReport();
+         KindWhyReport() + FetchCensusReport() + FetchTailsReport();
 }
 
 std::string RepeatCensusReport() {
@@ -16551,6 +16633,26 @@ void StoreReadbackLocked(ResolveReadback &r) {
       std::fclose(f);
       RGPU_INFO("[renut] grid dump {} ({}x{}, texture frame {})", name, r.w, r.h, r.frame);
     }
+  }
+  // fc4-nx (2026-11-16, hw34, banjo_renut_readback_grid_denormals): the halves the GPU flushed to 0, before the widening.
+  static const bool grid_denormals = REXCVAR_GET(banjo_renut_readback_grid_denormals);
+  if (grid_denormals && r.guest_format == 31 && r.host_format == plume::RenderFormat::R16G16_FLOAT && r.w == 80 &&
+      l.texels.size() >= size_t(r.w) * r.h * 4) {
+    static uint64_t grids = 0, tiles = 0;
+    uint32_t fixed = 0;
+    for (size_t i = 0, n = size_t(r.w) * r.h; i < n; ++i) {
+      uint16_t c[2];
+      std::memcpy(c, l.texels.data() + i * 4, 4);
+      if ((c[0] & 0x7FFFu) == 0 && (c[1] & 0x7FFFu) == 0) {
+        c[1] = uint16_t((c[1] & 0x8000u) | 0x03FFu);
+        std::memcpy(l.texels.data() + i * 4, c, 4);
+        ++fixed;
+      }
+    }
+    tiles += fixed;
+    if (++grids % 600 == 1)
+      RGPU_INFO("[renut] tile grid {}x{}: {} tiles with both halves 0 given a farthest of 0x03FF, {} in {} grids "
+                "(banjo_renut_readback_grid_denormals)", r.w, r.h, fixed, tiles, grids);
   }
   // fc4-nx (2026-11-12, banjo_renut_readback_grid_widen): FC4's tile grid.
   static const int32_t grid_widen = REXCVAR_GET(banjo_renut_readback_grid_widen);
