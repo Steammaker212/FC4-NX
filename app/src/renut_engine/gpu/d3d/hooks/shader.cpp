@@ -13,6 +13,7 @@
  * container hash.
  */
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <deque>
 #include <memory>
@@ -642,6 +643,73 @@ u32 CreateShaderRecord(const be_u32 *function, bool pixel) {
 
 // The host side of a shader object the guest set up in place: its container is
 // the virtual part inside the object followed by the physical part.
+// fc4-nx (2026-11-16, hw38, banjo_renut_adopt_guest_shaders): a vertex shader container's hash with its vertex fetch
+// instructions zeroed and the container's 0x40 flag clear: what D3DVertexShader_Bind changes as it binds a shader to a
+// vertex layout (it patches each vfetch's fetch constant, format, offset, stride and swizzle in the microcode and sets
+// 0x40). Far Cry 4 copies bound shader objects without registering the copies (hw37: 131 such shaders captured, each
+// the bound form of one extracted shader, matched one to one by this hash).
+uint64_t UnboundShaderHash(const uint8_t *container) {
+  const auto *header = reinterpret_cast<const d3d::ShaderContainer *>(container);
+  const u32 virtual_size = header->virtualSize;
+  const u32 physical_size = header->physicalSize;
+  std::vector<uint8_t> copy(container, container + size_t(virtual_size) + physical_size);
+  const u32 flags = u32(header->flags) & ~0x40u;
+  const u32 flags_be = std::byteswap(flags);
+  std::memcpy(copy.data(), &flags_be, 4);
+  u32 physical_offset = 0;
+  if ((u32(header->flags) & 0xFFFFFF00u) != 0x102A0E00u) {
+    const u32 shader_offset = header->shaderOffset;
+    if (shader_offset + 4 > virtual_size)
+      return 0;
+    physical_offset = *reinterpret_cast<const be_u32 *>(container + shader_offset);
+  }
+  if (physical_offset >= physical_size)
+    return 0;
+  uint8_t *code_bytes = copy.data() + virtual_size + physical_offset;
+  const auto word = [code_bytes](u32 i) {
+    u32 w;
+    std::memcpy(&w, code_bytes + 4 * size_t(i), 4);
+    return std::byteswap(w);
+  };
+  const u32 dwords = (physical_size - physical_offset) / 4;
+  u32 control_flow_end = dwords;
+  for (u32 at = 0; at + 3 <= control_flow_end; at += 3) {
+    const u32 c0 = word(at), c1 = word(at + 1), c2 = word(at + 2);
+    const u32 pair[2][2] = {{c0, c1 & 0xFFFF}, {(c1 >> 16) | (c2 << 16), c2 >> 16}};
+    for (const auto &cf : pair) {
+      const u32 opcode = (cf[1] >> 12) & 0xF;
+      if (!((opcode >= 1 && opcode <= 6) || opcode == 13 || opcode == 14))
+        continue;
+      const u32 address = cf[0] & 0xFFF;
+      if (!address)
+        continue;
+      control_flow_end = std::min(control_flow_end, address * 3);
+      const u32 count = (cf[0] >> 12) & 7;
+      u32 sequence = (cf[0] >> 16) & 0xFFF;
+      for (u32 i = 0; i < count; ++i, sequence >>= 2) {
+        const u32 instruction = (address + i) * 3;
+        if (instruction + 3 > dwords)
+          break;
+        if ((sequence & 1) && (word(instruction) & 0x1F) == 0)  // a fetch, VertexFetch
+          std::memset(code_bytes + 4 * size_t(instruction), 0, 12);
+      }
+    }
+  }
+  return HashShaderContainer(copy.data());
+}
+
+namespace {
+// The registered vertex shaders by UnboundShaderHash (render thread): their hash, 0 for two with the same.
+std::unordered_map<uint64_t, uint64_t> &g_unbound_vs = *new std::unordered_map<uint64_t, uint64_t>();
+void NoteUnboundShader(uint64_t unbound, uint64_t hash) {
+  if (!unbound)
+    return;
+  auto [it, made] = g_unbound_vs.try_emplace(unbound, hash);
+  if (!made && it->second != hash)
+    it->second = 0;
+}
+}  // namespace
+
 void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
   const u32 container_va = shader_va + (pixel ? kPixelShaderContainer : kVertexShaderContainer);
   const auto *header = GuestPtr<const d3d::ShaderContainer>(container_va);
@@ -672,7 +740,10 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
   NoteShaderSortKey(shader_va, hash, ShaderSortableByHash(hash, sort_entry, pixel));  // banjo-nx (2026-10-27)
 
   // In order with the draws that use it (render thread).
-  render_thread::Queue([shader_va, pixel, hash, kind, fetch_3d_mask = Fetch3DMask(container.data()), export_only] {
+  const uint64_t unbound = pixel ? 0 : UnboundShaderHash(container.data());  // fc4-nx (2026-11-16, hw38)
+  render_thread::Queue([shader_va, pixel, hash, kind, fetch_3d_mask = Fetch3DMask(container.data()), export_only,
+                        unbound] {
+    NoteUnboundShader(unbound, hash);  // fc4-nx (2026-11-16, hw38)
     auto &shader = g_guest_shaders[shader_va];
     if (shader && shader->hash == hash && shader->kind == kind)
       return;
@@ -696,7 +767,7 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
 }
 
 namespace {
-uint64_t g_adopted = 0;
+uint64_t g_adopted = 0, g_adopted_bound = 0;
 }
 
 // fc4-nx (2026-11-16, hw37, banjo_renut_adopt_guest_shaders): the render thread's own registration of an object set up
@@ -727,7 +798,22 @@ ShaderRecord *AdoptGuestShaderLocked(u32 shader_va, bool pixel) {
   std::vector<uint8_t> container(size_t(virtual_size) + physical_size);
   std::memcpy(container.data(), header, virtual_size);
   std::memcpy(container.data() + virtual_size, physical, physical_size);
-  const uint64_t hash = HashShaderContainer(container.data());
+  uint64_t hash = HashShaderContainer(container.data());
+  // fc4-nx (2026-11-16, hw38): a bound copy (0x40) is its registered original's shader, bound to a layout: the original's
+  // hash, so its cache entry and pipelines (FC4's draws take the layout from the device's declaration).
+  const char *how = "";
+  if (!pixel && (flags & 0x40u) && !FindShaderEntry(hash)) {
+    const auto it = g_unbound_vs.find(UnboundShaderHash(container.data()));
+    if (it == g_unbound_vs.end())
+      how = ", a bound copy of no registered shader";
+    else if (!it->second)
+      how = ", a bound copy of two registered shaders";
+    else {
+      hash = it->second;
+      how = ", the bound copy of a registered one";
+      ++g_adopted_bound;
+    }
+  }
   const RecordKind kind = pixel ? RecordKind::PixelShader : RecordKind::VertexShader;
   auto &shader = g_guest_shaders[shader_va];
   if (shader && shader->hash == hash && shader->kind == kind)
@@ -750,9 +836,10 @@ ShaderRecord *AdoptGuestShaderLocked(u32 shader_va, bool pixel) {
   PipelineShaderLoaded(shader->entry);
   ++g_adopted;
   if (g_adopted <= 16 || (g_adopted & (g_adopted - 1)) == 0)
-    RGPU_INFO("[renut] {} shader {:08X} (hash {:016X}{}) registered at its first draw: its object laid out in place, "
-              "no XGRegister call seen ({} so far; banjo_renut_adopt_guest_shaders)", pixel ? "pixel" : "vertex",
-              shader_va, hash, entry ? "" : ", not in the shader cache", g_adopted);
+    RGPU_INFO("[renut] {} shader {:08X} (hash {:016X}{}{}) registered at its first draw: its object laid out in place, "
+              "no XGRegister call seen ({} so far, {} bound copies; banjo_renut_adopt_guest_shaders)",
+              pixel ? "pixel" : "vertex", shader_va, hash, how, entry ? "" : ", not in the shader cache", g_adopted,
+              g_adopted_bound);
   return shader.get();
 }
 

@@ -562,6 +562,14 @@ void RetireIdleTargetsLocked(bool emergency = false) {
     if (surface.get() == g_ui.scene || surface.get() == g_ui_depth.scene)
       continue;
     bytes += target_bytes;
+    {  // fc4-nx (2026-11-17, hw38): which targets go (hw37: single black frames, the HUD too, near two releases)
+      static uint32_t each = 0;
+      if (each++ < 96)
+        RGPU_INFO("[renut] idle target released: {:08X} {}x{} {} (format {}, {}x, {} samples), unused {} frames{}",
+                  surface->guest_va, surface->width, surface->height, surface->depth ? "depth" : "colour",
+                  surface->format_word & 0x3F, surface->scale.Factor(), u32(surface->samples),
+                  g_sasrt_frames - surface->sasrt_used_frame, current ? " (the current scale)" : "");
+    }
     RetireTarget(*surface);
     ++count;
   }

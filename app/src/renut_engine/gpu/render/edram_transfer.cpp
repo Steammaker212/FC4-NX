@@ -299,11 +299,11 @@ bool ColorToDepthDueLocked(HostSurface *depth) {
 }
 
 // fc4-nx (2026-11-16, hw37, banjo_renut_color_to_depth_copy)
-namespace {
 bool RestoreCopyOn() {
   static const bool on = REXCVAR_GET(banjo_renut_color_to_depth_copy);
   return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 236;
 }
+namespace {
 bool RestorePs(uint64_t hash) {
   static const std::vector<uint64_t> list = [] {
     std::vector<uint64_t> out;
@@ -319,35 +319,49 @@ bool RestorePs(uint64_t hash) {
   }();
   return hash && std::find(list.begin(), list.end(), hash) != list.end();
 }
-uint64_t g_restore_copies = 0, g_restore_same = 0, g_restore_not = 0;
-// The depth target whose image the restore's words came from, unchanged since its resolve, or null ('why' says why).
-HostSurface *RestoreCopySourceLocked(const HostSurface *color, const HostSurface *depth, const char *&why) {
-  const HostTexture *t = color->restore_src;
+uint64_t g_restore_copies = 0, g_restore_same = 0, g_restore_not = 0, g_restore_kept = 0;
+// Where the restore's words came from: the depth target resolved, unchanged since (or the target itself), or the
+// image kept at that resolve (HostTexture::restore_depth); neither: 'why' says why.
+struct RestoreSource {
+  HostSurface *surface = nullptr;
+  HostTexture *kept = nullptr;
+};
+RestoreSource RestoreCopySourceLocked(const HostSurface *color, const HostSurface *depth, const char *&why) {
+  HostTexture *t = color->restore_src;
   why = "no restore draw";
   if (!t || color->restore_seq != color->write_seq)
-    return nullptr;
+    return {};
   why = "not all channels written";
   if (color->written_channels != 0xFu)
-    return nullptr;
+    return {};
   why = "the resolve changed";
   if (!IsDepthWordsDestinationLocked(t) || t->resolve_signature != color->restore_sig || t->depth_skipped)
-    return nullptr;
+    return {};
   why = "a part resolved";
   if (t->last_dest_x || t->last_dest_y || t->last_src[0] || t->last_src[1] || t->last_src[2] != int32_t(depth->width) ||
       t->last_src[3] != int32_t(depth->height) || t->width != depth->width || t->height != depth->height)
-    return nullptr;
-  why = "the source changed";
+    return {};
   HostSurface *s = SurfaceByGenerationLocked(t->last_source_generation);
-  if (!s || s->writes != t->last_source_writes)
-    return nullptr;
-  why = "another kind of source";
-  if (!s->depth || !s->texture || s->format != depth->format || s->samples != depth->samples ||
-      s->scale != depth->scale || s->width != depth->width || s->height != depth->height ||
-      (s->format_word & 0x3F) != (depth->format_word & 0x3F))
-    return nullptr;
-  return s;
+  const bool same_kind = s && s->depth && s->texture && s->format == depth->format && s->samples == depth->samples &&
+                         s->scale == depth->scale && s->width == depth->width && s->height == depth->height &&
+                         (s->format_word & 0x3F) == (depth->format_word & 0x3F);
+  if (same_kind && s->writes == t->last_source_writes)
+    return {s, nullptr};
+  // hw38: the image kept at that resolve, of the depth target's format, size and samples.
+  const HostTexture *k = t->restore_depth.get();
+  if (k && k->texture && t->restore_depth_sig && t->restore_depth_sig == t->resolve_signature &&
+      k->host_format == depth->format && t->restore_depth_samples == depth->samples &&
+      k->alloc_width == depth->scale.Size(depth->width) && k->alloc_height == depth->scale.Size(depth->height) &&
+      k->scale == depth->scale)
+    return {nullptr, t->restore_depth.get()};
+  why = !s ? "the source is gone" : !same_kind ? "another kind of source" : "the source changed, no image kept";
+  return {};
 }
 }  // namespace
+
+bool IsRestorePs(uint64_t ps_hash) {
+  return RestorePs(ps_hash);
+}
 
 void NoteRestoreDraw(HostSurface *color, uint64_t ps_hash, uint32_t mask, uint32_t color_count, uint32_t alpha_func,
                      const BindEffects *fx, uint32_t texture_mask) {
@@ -363,6 +377,7 @@ void NoteRestoreDraw(HostSurface *color, uint64_t ps_hash, uint32_t mask, uint32
   }
   if (!src || !IsDepthWordsDestinationLocked(src))
     return;
+  src->restore_wanted = true;  // hw38: its resolves keep the source's image (SnapshotRestoreDepthLocked)
   color->restore_src = src;
   color->restore_sig = src->resolve_signature;
   color->restore_seq = color->write_seq;
@@ -380,23 +395,27 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   // whole resolve: that target's image, copied (or, the same target, nothing to do).
   if (color->restore_src && RestoreCopyOn()) {
     const char *why = "";
-    HostSurface *src = RestoreCopySourceLocked(color, depth, why);
+    const RestoreSource rs = RestoreCopySourceLocked(color, depth, why);
+    HostSurface *src = rs.surface;
     static uint32_t logged = 0;
-    if (src) {
+    if (src || rs.kept) {
       static const uint32_t kCopyLabel = gpu_profile::Label("colour to depth (restore copied)");
       gpu_profile::Mark(s, kCopyLabel);
       if (src != depth) {
-        TransitionSurfaceLocked(src, plume::RenderTextureLayout::COPY_SOURCE);
+        plume::RenderTexture *from = rs.kept ? rs.kept->texture.get() : src->texture.get();
+        if (rs.kept)
+          TransitionTextureLocked(rs.kept, plume::RenderTextureLayout::COPY_SOURCE);
+        else
+          TransitionSurfaceLocked(src, plume::RenderTextureLayout::COPY_SOURCE);
         TransitionSurfaceLocked(depth, plume::RenderTextureLayout::COPY_DEST);
         const uint32_t w = depth->scale.Size(depth->width), h = depth->scale.Size(depth->height);
         const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
         s.command_list->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(depth->texture.get(), 0, 0),
-                                          plume::RenderTextureCopyLocation::Subresource(src->texture.get(), 0, 0), 0, 0,
-                                          0, &box);
+                                          plume::RenderTextureCopyLocation::Subresource(from, 0, 0), 0, 0, 0, &box);
 #if defined(PLUME_DEKO3D)
         plume::Deko3DInvalidateZcull(s.command_list);
 #endif
-        ++g_restore_copies;
+        ++(rs.kept ? g_restore_kept : g_restore_copies);
       } else {
         ++g_restore_same;
       }
@@ -409,14 +428,15 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
       depth->write_seq = NextSurfaceWriteSeq();
       depth->transfer_seq = color->write_seq;
       depth->restored_from_seq = std::max(depth->restored_from_seq, color->write_seq);
-      const uint64_t n = g_restore_copies + g_restore_same;
+      const uint64_t n = g_restore_copies + g_restore_same + g_restore_kept;
       if (logged < 6 || (n & (n - 1)) == 0) {
         ++logged;
         RGPU_INFO("[renut] colour to depth into {:08X} ({}x{}, EDRAM {:03X}): the restore of {:08X}'s resolve, "
-                  "{} ({} copied, {} the same target, {} decoded so far; banjo_renut_color_to_depth_copy)",
-                  depth->guest_va, depth->width, depth->height, u32(depth->key & 0xFFF), src->guest_va,
-                  src != depth ? "copied from it" : "already there", g_restore_copies, g_restore_same,
-                  g_restore_not);
+                  "{} ({} copied from the target, {} from the image kept, {} the same target, {} decoded so far; "
+                  "banjo_renut_color_to_depth_copy)", depth->guest_va, depth->width, depth->height,
+                  u32(depth->key & 0xFFF), color->restore_src ? color->restore_src->guest_va : 0u,
+                  rs.kept ? "copied from the image kept at the resolve" : src != depth ? "copied from it" : "already there",
+                  g_restore_copies, g_restore_kept, g_restore_same, g_restore_not);
       }
       return true;
     }

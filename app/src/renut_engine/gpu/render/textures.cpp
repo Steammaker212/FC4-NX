@@ -772,6 +772,11 @@ void Retire(HostTexture &t) {
     t.words.reset();
     std::erase_if(g_depth_words, [&t](const auto &entry) { return entry.second == &t; });
   }
+  if (t.restore_depth) {  // fc4-nx (2026-11-16, hw38)
+    Retire(*t.restore_depth);
+    t.restore_depth.reset();
+    t.restore_depth_sig = 0;
+  }
   if (t.render_target)
     std::erase_if(g_resolve_targets, [&t](const auto &entry) { return entry.second == &t; });
 }

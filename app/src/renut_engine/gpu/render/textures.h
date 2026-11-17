@@ -139,6 +139,13 @@ struct HostTexture {
   // words_current: the words are the last resolve's. The last resolve's source (its surface by generation, the writes
   // it had) and place, to write the words late from an unchanged source (EnsureDepthWordsLocked).
   bool words_wanted = false;
+  // fc4-nx (2026-11-16, hw38, banjo_renut_color_to_depth_copy): FC4 restores a depth target from this destination's
+  // words (a restore draw sampled them): each whole resolve into it also copies its source's image into restore_depth
+  // (a depth target of the source's format, size and samples), restore_depth_sig the resolve's signature then.
+  bool restore_wanted = false;
+  std::unique_ptr<HostTexture> restore_depth;
+  uint64_t restore_depth_sig = 0;
+  plume::RenderSampleCounts restore_depth_samples = plume::RenderSampleCount::COUNT_1;
   bool words_current = true;
   uint32_t words_probe = 0;
   uint64_t last_source_generation = 0;

@@ -6172,7 +6172,7 @@ std::vector<uint64_t> g_water_skip_ps;
 
 void NoteWaterProbe(const Targets &t, uint64_t vs, uint64_t ps, u32 mask, const BindEffects *fx, const u32 *va,
                     u32 texture_mask, u32 count) {
-  if (!ps || !fx || !t.color_count || !t.colors[0] || t.colors[0]->width < 960 || g_water_probe_ps.size() >= 64)
+  if (!ps || !fx || !t.color_count || !t.colors[0] || t.colors[0]->width < 960 || g_water_probe_ps.size() >= 1024)
     return;
   bool depth_read = false, scene_read = false;
   for (u32 bits = texture_mask; bits; bits &= bits - 1) {
@@ -6187,7 +6187,8 @@ void NoteWaterProbe(const Targets &t, uint64_t vs, uint64_t ps, u32 mask, const 
   if (std::find(g_water_probe_ps.begin(), g_water_probe_ps.end(), ps) != g_water_probe_ps.end())
     return;
   g_water_probe_ps.push_back(ps);
-  if (count > 6)
+  // hw38: the skip cycle's: meshes into one target, not a depth restore (hw37 left out the restore and G-buffer passes)
+  if (count > 6 && t.color_count == 1 && !IsRestorePs(ps) && ps != 0x73757ECE81680F5Eull)  // nor its stencil marks
     g_water_skip_ps.push_back(ps);
   std::string slots;
   for (u32 bits = texture_mask; bits; bits &= bits - 1) {
@@ -12407,17 +12408,21 @@ bool DiagSkipDraw(const GuestDevice &device) {
   if (cycle > 0.0 && !g_water_skip_ps.empty()) {
     static const auto start = std::chrono::steady_clock::now();
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    const size_t n = g_water_skip_ps.size();
+    // hw38: the 12 seen first most recently (what a new place, the water, brings), one at a time, then none.
+    const size_t n = std::min<size_t>(g_water_skip_ps.size(), 12);
+    const size_t base = g_water_skip_ps.size() - n;
     const size_t at = size_t(t / cycle) % (n + 1);  // n: none left out
-    static size_t last = SIZE_MAX;
-    if (at != last) {
-      last = at;
+    static uint64_t last = ~0ull;
+    const uint64_t now = at < n ? g_water_skip_ps[base + at] : 0;
+    if (now != last) {
+      last = now;
       if (at < n)
-        RGPU_INFO("[water probe] skip cycle: PS {:016X} not drawn ({} of {})", g_water_skip_ps[at], at + 1, n);
+        RGPU_INFO("[water probe] skip cycle: PS {:016X} not drawn (probe #{} of {})", now, base + at + 1,
+                  g_water_skip_ps.size());
       else
-        RGPU_INFO("[water probe] skip cycle: all drawn ({} shaders)", n);
+        RGPU_INFO("[water probe] skip cycle: all drawn ({} shaders)", g_water_skip_ps.size());
     }
-    if (at < n && hash == g_water_skip_ps[at])
+    if (now && hash == now)
       return true;
   }
   if (snapshot)
@@ -16834,6 +16839,49 @@ void StoreReadbackLocked(ResolveReadback &r) {
   r.buffer->unmap();
 }
 
+// fc4-nx (2026-11-16, hw38, banjo_renut_color_to_depth_copy): FC4 restores a depth target from a depth resolve's words
+// after drawing more stencil into it: the surface's image as resolved, copied (copy engine, depth and stencil) into
+// dest->restore_depth for the restore to copy back (render/edram_transfer.cpp). The targets are bound again after.
+bool SnapshotRestoreDepthLocked(HostSurface *surface, HostTexture *dest) {
+  auto &s = State();
+  plume::RenderCommandList *cmd = s.command_list;
+  if (!cmd || !surface->texture || !surface->depth)
+    return false;
+  const uint32_t w = surface->scale.Size(surface->width), h = surface->scale.Size(surface->height);
+  HostTexture *snap = dest->restore_depth.get();
+  if (!snap || snap->host_format != surface->format || snap->alloc_width != w || snap->alloc_height != h ||
+      dest->restore_depth_samples != surface->samples) {
+    if (snap) {
+      Video::RetireLocked(std::move(snap->texture));
+      dest->restore_depth.reset();
+    }
+    auto made = std::make_unique<HostTexture>();
+    made->texture = s.device->createTexture(plume::RenderTextureDesc::DepthTarget(
+        w, h, surface->format, plume::RenderMultisampling(surface->samples)));
+    if (!TextureCreated(made->texture.get()))
+      return false;
+    made->texture->setName("renut depth restore source");
+    made->width = surface->width;
+    made->height = surface->height;
+    made->alloc_width = w;
+    made->alloc_height = h;
+    made->scale = surface->scale;
+    made->host_format = surface->format;
+    made->layout = plume::RenderTextureLayout::UNKNOWN;
+    dest->restore_depth_samples = surface->samples;
+    snap = made.get();
+    dest->restore_depth = std::move(made);
+  }
+  g_bound.framebuffer = nullptr;  // bound again at the next draw, out of the copy layouts
+  TransitionSurfaceLocked(surface, plume::RenderTextureLayout::COPY_SOURCE);
+  TransitionTextureLocked(snap, plume::RenderTextureLayout::COPY_DEST);
+  const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(snap->texture.get(), 0, 0),
+                         plume::RenderTextureCopyLocation::Subresource(surface->texture.get(), 0, 0), 0, 0, 0, &box);
+  TransitionTextureLocked(snap, plume::RenderTextureLayout::COPY_SOURCE);
+  return true;
+}
+
 // Keeps the readbacks whose frame has passed; called at each resolve. fc4-nx (2026-11-12): 'finished_before', a frame
 // the GPU has run every frame before (banjo_renut_readback_previous_frame); else three frames back.
 void FlushResolveReadbacksLocked(uint64_t finished_before = 0) {
@@ -17133,10 +17181,23 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         const bool skip_unread = !words && !dest->depth_read && surface->samples != plume::RenderSampleCount::COUNT_1 &&
                                  !(dest->width == 1 && dest->height == 1) && !dest->handed_from &&
                                  !dest->held_current && banjo::renut_gpu::DepthResolveSkipUnreadOn();
+        // fc4-nx (2026-11-16, hw38, banjo_renut_color_to_depth_copy): a destination FC4 restores a depth target from:
+        // the source's image as it is now kept (copied before the resolve, which may hand the image over).
+        bool snapped = false;
+        if (dest->restore_wanted && dest->restore_depth_sig != sig && src.x1 == 0 && src.y1 == 0 &&
+            src.x2 == int32_t(surface->width) && src.y2 == int32_t(surface->height) && dest_x == 0 && dest_y == 0 &&
+            RestoreCopyOn())
+          snapped = SnapshotRestoreDepthLocked(surface, dest);
         if (banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
           banjo::renut_gpu::CountSkippedResolve(true);
+          if (snapped)
+            dest->restore_depth_sig = sig;
         } else if (skip_unread || HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words) ||
                    ResolveDepth(surface, dest, src, dest_x, dest_y, words)) {
+          if (snapped)
+            dest->restore_depth_sig = sig;
+          else if (dest->restore_depth_sig != sig)
+            dest->restore_depth_sig = 0;
           dest->depth_skipped = skip_unread;  // vivapinata-nx (2026-11-12)
           if (skip_unread)
             banjo::renut_gpu::CountDepthResolveSkip(0);

@@ -24,6 +24,8 @@ bool AliasWritersOn();
 // a draw of banjo_renut_depth_restore_ps writing all four channels of its one target, alpha test off, sampling one
 // depth resolve's words (BindEffects::depth_words of the bound slots, texture_mask's bits) is noted on that target.
 struct BindEffects;
+bool RestoreCopyOn();
+bool IsRestorePs(uint64_t ps_hash);  // banjo_renut_depth_restore_ps lists it
 void NoteRestoreDraw(HostSurface *color, uint64_t ps_hash, uint32_t mask, uint32_t color_count, uint32_t alpha_func,
                      const BindEffects *fx, uint32_t texture_mask);
 } // namespace renut::gpu

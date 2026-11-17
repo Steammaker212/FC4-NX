@@ -1475,3 +1475,37 @@ the default settings on the base on as they are tuned for accuracy and performan
   the first load). hw37: banjo_renut_adopt_guest_shaders: FindShaderLocked registers such an object at its first
   draw from its own words (type word, container flags and sizes, physical part), the record RegisterGuestShader's
   queued work makes; logged as it happens.
+
+## Console run hw37 (2026-11-16) and hw38: bound shader copies, the restore's image kept
+- The user: could not find the guns dropped by the first two men knocked out; went in the swimmable water; asked to
+  check the footage and go on with the framebuffer emulation. Run data in out/switch_runs/hw37 (13 clips, 6
+  screenshots, fc4.log, 131 captured shaders; album deleted from the SD). No crash report.
+- The unregistered shaders: hw37's adoption registered 256+ vertex shader objects at their first draw, every one "not
+  in the shader cache", so their draws still dropped ("no host shader" 1-88 per 10 s). The 131 captured ones carry
+  container flag 0x40 and differ from an extracted shader only in their vfetch instructions (fetch constant, format,
+  swizzle, offset, stride): D3DVertexShader_Bind's patched form (Bind is not hooked for FC4; its draws take the layout
+  from the device's declaration). With every vfetch zeroed and 0x40 cleared, each matches exactly one of the 1,261
+  extracted vertex shaders (one ambiguous pair among those). hw38: UnboundShaderHash; RegisterGuestShader indexes
+  each registered vertex shader by it, and a bound copy found at its first draw takes its original's hash (cache
+  entry, pipelines). Likely what dynamic objects such as dropped weapons draw with.
+- The restore copy (hw37): the 960x608 restores were the same target unchanged (527 transfers skipped); the 1280x704
+  one never: its depth target takes more stencil after the resolve ("the source changed"), so the restore really
+  brings back the resolve-time image. hw38: a destination a restore draw sampled (restore_wanted) keeps its source's
+  image at each whole resolve (SnapshotRestoreDepthLocked: a copy-engine copy into restore_depth, a depth target of
+  the source's format, size and samples, made before the resolve, which may hand the image over); the restore copies
+  it back when its signature is the resolve's. Two full-size copies against the decode pass and up to eight stencil
+  passes. The first depth-to-depth copy-engine use in the port (dkCmdBufCopyImage: raw, any format): A/B 236 turns it
+  off.
+- Footage (every frame scanned): the dark frames (12:57:53-12:58:03: lower scene and the gun black) came from the
+  water probe's skip cycle, which left out PS 73757ECE (the stencil marks), PS 1999728A (the restore) and lit
+  materials for 2 s each. The probe's 64-shader list was full at 12:58:27, before the pool (12:58:40-12:59:20), so the
+  water was not in it. The pool surface: opaque olive, lit and shadowed (tree shadows on it), no reflection, no
+  refraction; underwater looking up refracts correctly; the river right. hw38's probe: 1024 shaders logged; the cycle
+  leaves out only the 12 seen first most recently, never the restore or stencil-mark shaders, nor multi-target draws.
+- hw37 GPU (13 profiles in gameplay): 68.5 ms a frame, 13-17 fps (forest); per-shader labels were off, so "colour to
+  depth" (9.96) also counts the draws after it.
+- Two whole black frames in hw37 (HUD gone too; the frame after has its exposure lifted), about 12:53:00.5 and
+  12:53:48.8 by the clip times, each within a second of an idle render-target release (sasrt_retire_idle_targets_frames:
+  1 target at 12:53:00.949, 66 / 141.7 MB at 12:53:46.778 and 1 of 6.9 MB at 12:53:49.300); no dynamic-resolution
+  change, no failed allocation, no draw drop there. hw36's single black frames had no release near them (dropped
+  draws there). hw38 logs each released target (address, size, format, scale, frames unused) to tie them down.
