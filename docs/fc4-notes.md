@@ -1636,3 +1636,10 @@ the default settings on the base on as they are tuned for accuracy and performan
   upper bound of its largest free range (exact after a walk that found none) and is passed over below it, and a range
   taken keeps its map node for what is left (no free and allocation per copy). The same first fit, the same offsets.
 - hw42 run: switch_profile_stacks on in the SD toml (costs a few fps) for the render and game threads' next list.
+- hw42 PGO cycle (the user: "Yes PGO after"): app/out/switch-pgo-gen built from hw42's code (07:22, "Far Cry 4
+  (profiling)", copy out/hw29/fc4-nx.pgo42.nro). On the SD: /switch/fc4-nx/fc4-nx-hw42.nro and fc4-nx-pgo.nro, no
+  fc4-nx.nro (the folder browsable with both; fc4-nx.nro comes back with hw43). The training session writes
+  pgo/banjo_pgo_<N>.stream beside the NRO (pgo/banjo_pgo_1.stream there is hw28's, 11-13: not merged); merge the new
+  one alone (tools/pgo_merge.py <folder> pgo-inplace --gen-build out/hw29/fc4-nx.pgo42.nro, hw28's .gcda moved aside
+  first), then app/out/switch-pgo-use: hw43.
+- Players' defaults: renut_gpu_profile 0 (it timed 73 frames in every 30 s); the test runs' SD toml sets 30.

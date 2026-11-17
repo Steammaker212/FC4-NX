@@ -227,7 +227,7 @@ banjo_renut_store_cards = true
 banjo_renut_cpu_memos = true
 banjo_renut_pipeline_memo = true
 # fc4-nx (2026-11-12, hw19): the GPU time a frame by pass every 30 s ("GPU profile:"), for the next optimisations.
-renut_gpu_profile = 30.0
+renut_gpu_profile = 0.0  # hw42: off for players (the SD toml of the test runs sets 30)
 # fc4-nx (2026-11-11, hw13/hw14 diagnostic runs): one traced frame every 20 s (8 in hw13) with resolve probes (noise frames), and the
 # luminance readback values (exposure). A short hitch at each traced frame.
 # hw21: on every 30 s (one short hitch each) for the white-outs: the composite's exposure / bloom constants and the
