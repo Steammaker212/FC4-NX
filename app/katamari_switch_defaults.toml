@@ -194,7 +194,7 @@ banjo_deko3d_skin_once = true
 banjo_deko3d_eager_kicks = true
 # fc4-nx (2026-11-12): Far Cry 4's final composite (the 7e3 decode, bloom, particles, tone curve, LUT): the 3D image
 # ends there, so banjo_renut_render_height_* scale it to the display before the HUD. SMAA on (the base's default).
-banjo_renut_smaa = true
+banjo_renut_smaa = false  # hw42: off, the user's call (2.2 ms of GPU a frame in hw40; the 360 game has no SMAA)
 banjo_renut_smaa_after_ps = "97F6587D89AD217A,4028C59B1F01C10D,C93EFBA9789F3658"  # hw23: all three of FC4's composites
 banjo_renut_fur_shells_percent = 75
 banjo_renut_portrait_fur_shells_percent = 50

@@ -1609,3 +1609,30 @@ the default settings on the base on as they are tuned for accuracy and performan
   restore whose copy cannot run is logged as an error).
 - hw41 run: sasrt_gpu_diag_profile_vs on (the per-shader lines by vertex shader too: what PS 1CBF5202's draws cost) and
   sasrt_deko3d_diag_barriers on (hw40 per frame: ~970 draws, ~100 fragment barriers, ~16 full, ~105 texture invalidations).
+
+## Console run hw41 (2026-11-17) and hw42: SMAA off, the restore skip that never ran
+- The user: "seems boosted"; wants SMAA off and more GPU / CPU work. hw41 (out/switch_runs/hw41, 9 clips, 1 screenshot;
+  album deleted from the SD; no crash report): gameplay 17-19.5 fps, GPU 49-60 ms, render thread 27-43 ms; profile
+  (7 profiles 05:19-05:22, 48.9 ms timed): PS 1CBF5202 6.19 ms (112.8 draws, 0.55 Mpx, 11.2 ns a pixel), 39DBD733 2.31,
+  lighting 610E7809 2.18 / 56B2C93B 2.01 / 6C05F76B 1.68, SMAA 2.35 (edges 1.19, weights 0.73, blend 0.43), the restore
+  draw PS 1999728A still 1.19, copies and resolves ~7.6 ms (depth resolves 768x768 1.15 for 3 cascades, colour to depth
+  640x352 0.93, restore copied 0.88, colour 1280x704 fmt 10 0.99, depth 1280x704 0.95, 1280x720 fmt 20 0.93).
+- banjo_renut_restore_skip_draw left no draw out in hw41 (no "left out" line; 4057 restores copied from the kept
+  image): it compared slot 0's texture object pointer with the last restore's, and FC4's object is not the same from
+  frame to frame. hw42 tests the data: a fetch constant of the draw naming the base page of the destination the view's
+  last restore read; the reasons a restore is drawn after all are counted (logged at 64 / 1024 / 16384 restores).
+- Barrier causes (sasrt_deko3d_diag_barriers, since the start): fragment barriers for a texture read 399 k (70 %),
+  read+colour+merged 41 k, full for a copy 38 k, read+merged 34 k, full read+copy 20 k: the reads of what was just drawn.
+- hw42: SMAA off in katamari_switch_defaults.toml (the user's call; the 360 game had none). The GPU profile splits PS
+  1CBF5202 / 39DBD733 / 50D2DE53 by vertex shader (banjo_renut_diag_profile_vs_of_ps, with sasrt_gpu_diag_profile_vs):
+  hw41's split covered only draws without a pixel shader. The water probe logs DA303EE2's blend / colour / depth
+  control and pixel constants c33 c48 c65 c67-c69 c80 c81 (the hw41 screenshot: the whole surface near black, the
+  specular only; its fetches bind as intended and the exponent adjust is applied).
+- hw42, render thread (hw39's 1 kHz samples, the last run with stacks: memcpy 9.8 %, ConvertVertices 9.2 %,
+  FastDrawLocked 8.3 %, WholeGeometryTry 4.7 %, std::_Rb_tree_increment 4.1 %, Replay 3.6 %, PushFloatConstants 3.6 %,
+  DropReplacedRanges 3.5 %, _free_r 3.4 %; "utf8_to_utf16" 2.4 % is libnx's cache.o after it, the upload ring's clean):
+  the stream cache's CopyPool walked each chunk's free map from the start for every copy, to its end in a chunk without
+  room (Allocate asks the chunks in turn; FC4's cache sits at its 64 MB cap, 26 k streams): each chunk now keeps an
+  upper bound of its largest free range (exact after a walk that found none) and is passed over below it, and a range
+  taken keeps its map node for what is left (no free and allocation per copy). The same first fit, the same offsets.
+- hw42 run: switch_profile_stacks on in the SD toml (costs a few fps) for the render and game threads' next list.

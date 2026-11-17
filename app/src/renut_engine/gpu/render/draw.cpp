@@ -1370,6 +1370,7 @@ public:
         chunk.cpu = nullptr;
         chunk.free.clear();
         chunk.size = 0;
+        chunk.max_free = 0;
         no_chunk_until_ = 0;  // banjo-nx (2026-10-28): its memory goes back: a new chunk may fit again
         if (span.chunk == draining_) {  // sasrt-nx (2026-11-10, sasrt_stream_cache_drain; port 58): drained
           ++drained_;
@@ -1431,6 +1432,10 @@ private:
     u8 *cpu = nullptr;
     uint64_t size = 0;
     std::map<uint64_t, uint64_t> free;  // offset -> size, adjacent ranges merged
+    // fc4-nx (2026-11-17, hw42; hw39's render thread: std::_Rb_tree_increment 4.1 %, _free_r / _malloc_r 4.5 %): no free
+    // range of the chunk is larger than this (exact after a walk that found no fit, an upper bound otherwise): Allocate
+    // asks every chunk in turn, and a chunk with no room was walked to its end for every copy. The same first fit.
+    uint64_t max_free = 0;
   };
 
   // The index of a new chunk of at least 'min_size' bytes (and 'chunk_size'), or UINT32_MAX.
@@ -1452,19 +1457,31 @@ private:
     chunk.cpu = static_cast<u8 *>(mapped);
     chunk.size = size;
     chunk.free.emplace(0, size);
+    chunk.max_free = size;
     return index;
   }
 
   // First fit in chunk 'index'.
   PoolSpan Take(u32 index, uint64_t size) {
     Chunk &chunk = chunks_[index];
+    if (chunk.max_free < size)
+      return {};  // hw42: no range this large (the walk would find none)
+    uint64_t largest = 0;
     for (auto it = chunk.free.begin(); it != chunk.free.end(); ++it) {
-      if (it->second < size)
+      if (it->second < size) {
+        largest = std::max(largest, it->second);
         continue;
+      }
       const uint64_t offset = it->first, left = it->second - size;
-      chunk.free.erase(it);
-      if (left)
-        chunk.free.emplace(offset + size, left);
+      // hw42: the range's node kept for what is left of it (its key stays between the same neighbours): no free and
+      // allocation per copy.
+      const auto hint = std::next(it);
+      auto node = chunk.free.extract(it);
+      if (left) {
+        node.key() = offset + size;
+        node.mapped() = left;
+        chunk.free.insert(hint, std::move(node));
+      }
       PoolSpan span;
       span.buffer = chunk.buffer.get();
       span.cpu = chunk.cpu + offset;
@@ -1473,6 +1490,7 @@ private:
       span.size = u32(size);
       return span;
     }
+    chunk.max_free = largest;  // hw42: walked to the end: the exact largest
     return {};
   }
 
@@ -1491,6 +1509,7 @@ private:
       chunk.free.erase(next);
     }
     chunk.free.emplace(offset, size);
+    chunk.max_free = std::max(chunk.max_free, size);  // hw42
   }
 
   std::vector<Chunk> chunks_;
@@ -2462,6 +2481,25 @@ bool SasrtProfileVsOn() {
   static const bool on = REXCVAR_GET(sasrt_gpu_diag_profile_vs);
   return on;
 }
+// fc4-nx (2026-11-17, hw42): with sasrt_gpu_diag_profile_vs, these pixel shaders' draws are split by vertex shader too
+// (PS 1CBF5202: 6.2 ms a frame in hw41 for 0.55 M pixels, the cost per draw or vertex, not per pixel).
+REXCVAR_DEFINE_STRING(banjo_renut_diag_profile_vs_of_ps, "1CBF5202693861BA,39DBD733E49BBEBC,50D2DE531AFE36B0",
+                      "Banjo/Renut", "Diagnostic (fc4-nx, 2026-11-17): with sasrt_gpu_diag_profile_vs, the GPU profile "
+                      "splits these pixel shaders' draws by their vertex shader (comma-separated hashes)");
+bool ProfileVsOfPs(uint64_t hash) {
+  static const std::vector<uint64_t> list = [] {
+    std::vector<uint64_t> out;
+    const std::string v = REXCVAR_GET(banjo_renut_diag_profile_vs_of_ps);
+    for (size_t at = 0; at < v.size();) {
+      const size_t comma = std::min(v.find(',', at), v.size());
+      if (comma > at)
+        out.push_back(std::strtoull(v.substr(at, comma - at).c_str(), nullptr, 16));
+      at = comma + 1;
+    }
+    return out;
+  }();
+  return std::find(list.begin(), list.end(), hash) != list.end();
+}
 // sasrt-nx (2026-11-08, sasrt_gpu_diag_profile_vs): a memexport draw's label also names its size (the draw's vertex
 // count rounded down to a power of two, its primitive type and instances): set by DrawStateLocked around the label.
 u32 g_sasrt_label_export_count = 0, g_sasrt_label_export_prim = 0, g_sasrt_label_export_inst = 0;
@@ -2472,7 +2510,8 @@ uint32_t ShaderProfileLabel(const Targets &t, const ShaderRecord *ps, const Pipe
   const uint32_t target = TargetsProfileLabel(t);
   // RB_BLENDCONTROL ONE / ZERO / ADD for colour and alpha (BlendDesc's no-blend case).
   const bool blended = key.color_count && (key.blend_control[0] & 0x1FFF1FFF) != 0x00010001;
-  const ShaderRecord *by_vs = !ps && vs && SasrtProfileVsOn() ? vs : nullptr;  // sasrt-nx (sasrt_gpu_diag_profile_vs)
+  const ShaderRecord *by_vs =
+      vs && SasrtProfileVsOn() && (!ps || ProfileVsOfPs(ps->hash)) ? vs : nullptr;  // sasrt-nx; fc4-nx hw42: listed PSs
   const u32 size_bits = by_vs && g_sasrt_label_export_count
                             ? (31u - u32(std::countl_zero(g_sasrt_label_export_count))) |
                                   (g_sasrt_label_export_prim & 15u) << 5 | std::min(g_sasrt_label_export_inst, 15u) << 9
@@ -2495,8 +2534,9 @@ uint32_t ShaderProfileLabel(const Targets &t, const ShaderRecord *ps, const Pipe
     m = {k, it->second, true};
     return it->second;
   }
-  const std::string name = ps ? fmt::format("{} | PS {:016X}{}", gpu_profile::Name(target), ps->hash,
-                                            blended ? " blended" : "")
+  const std::string name = ps ? fmt::format("{} | PS {:016X}{}{}", gpu_profile::Name(target), ps->hash,
+                                            blended ? " blended" : "",
+                                            by_vs ? fmt::format(" | VS {:016X}", by_vs->hash) : std::string())
                               : by_vs && size_bits
                                   ? fmt::format("{} | no pixel shader | VS {:016X} | export draw of {}-{} vertices, primitive "
                                                 "{}, {} instances",
@@ -6213,6 +6253,17 @@ void NoteWaterProbe(const Targets &t, uint64_t vs, uint64_t ps, u32 mask, const 
       const TextureFetch tf = DeviceTextureFetch(*dev, r);
       slots += fmt::format(" fetch {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", tf.dword[0], tf.dword[1], tf.dword[2],
                            tf.dword[3], tf.dword[4], tf.dword[5]);
+    }
+  }
+  if (dev && ps == 0xDA303EE2B7C18634ull) {
+    // hw42: the water's blend state and the pixel constants its colour is made of (c33 the screen scale, c48 the
+    // intensity, c65 / c67 / c81 the colours, c68 / c69 / c80 the waves and the shadow fade).
+    const d3d::ControlPacket &cp = dev->m_ControlPacket;
+    slots += fmt::format("; blend {:08X} colour control {:08X} depth control {:08X}", u32(cp.BlendControl0),
+                         u32(cp.ColorControl), u32(cp.DepthControl));
+    for (const u32 k : {33u, 48u, 65u, 67u, 68u, 69u, 80u, 81u}) {
+      const auto &f = dev->m_Constants.PixelShaderF[k];
+      slots += fmt::format("; c{} {:.4g} {:.4g} {:.4g} {:.4g}", k, float(f[0]), float(f[1]), float(f[2]), float(f[3]));
     }
   }
   const HostSurface *c = t.colors[0];
@@ -12413,9 +12464,38 @@ bool SkipRestoreDrawLocked(const GuestDevice &device) {
   const u32 cc = u32(dev.m_ControlPacket.ColorControl);
   const bool alpha_test = (cc & 8) && (cc & 7) != 7;
   HostTexture *d = c->restore_last;
-  if ((u32(dev.m_ValuesPacket.ColorMask) & 0xF) != 0xF || alpha_test || !d || c->restore_last_va != va0 ||
-      !IsDepthWordsDestinationLocked(d) || !d->restore_depth || !d->restore_depth->texture || !d->restore_depth_sig ||
-      d->restore_depth_sig != d->resolve_signature || d->depth_skipped)
+  // hw42: hw41 compared the slot's texture object (va0) with the last restore's and never left a draw out (FC4's object
+  // is not the same from frame to frame); the test is now of the data: a fetch constant of this draw names the base page
+  // of the destination the view's last restore read (the words texture), and no other destination's.
+  bool reads_d = false;
+  if (d)
+    for (u32 r = 0; r < 16; ++r) {
+      const TextureFetch fetch = DeviceTextureFetch(dev, r);
+      if (fetch.IsTexture() && fetch.BasePage() == d->base_page) {
+        reads_d = true;
+        break;
+      }
+    }
+  // Why a restore draw was drawn after all, counted (the 10 s line's state at 64 / 1024 / 16384 restore draws).
+  static uint64_t why[8] = {};
+  static uint64_t seen = 0;
+  const uint32_t reason = (u32(dev.m_ValuesPacket.ColorMask) & 0xF) != 0xF ? 0
+                          : alpha_test                                   ? 1
+                          : !d                                           ? 2
+                          : !reads_d                                     ? 3
+                          : !IsDepthWordsDestinationLocked(d)            ? 4
+                          : !d->restore_depth || !d->restore_depth->texture || !d->restore_depth_sig ||
+                                  d->restore_depth_sig != d->resolve_signature
+                              ? 5
+                          : d->depth_skipped ? 6
+                                             : 7;
+  ++why[reason];
+  if (const uint64_t n = ++seen; n == 64 || n == 1024 || n == 16384)
+    RGPU_INFO("[renut] depth restore draws (banjo_renut_restore_skip_draw), {}: {} left out; drawn for mask {}, alpha "
+              "test {}, no last restore {}, another texture {}, not a words destination {}, no kept image of the "
+              "current resolve {}, resolve skipped {}", n, why[7], why[0], why[1], why[2], why[3], why[4], why[5],
+              why[6]);
+  if (reason != 7)
     return false;
   ++c->writes;
   c->write_seq = ++g_surface_write_seq;
