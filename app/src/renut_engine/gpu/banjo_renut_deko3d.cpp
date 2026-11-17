@@ -2,6 +2,9 @@
 #include "renut_engine/gpu/banjo_renut_deko3d.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <string>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -62,6 +65,20 @@ extern const uint8_t g_deko3dGlslPackage[] __attribute__((weak));
 extern const size_t g_deko3dGlslPackageSize __attribute__((weak));
 
 REXCVAR_DECLARE(std::string, log_level);  // sdk/src/core/logging.cpp
+// fc4-nx (2026-11-17, hw40): hand-tuned game shaders, as GLSL files beside the NRO (shader_override/ps_<HASH>.glsl or
+// vs_<HASH>.glsl), used in place of the package's GLSL for the hashes listed here. Only GLSL is shipped: its DKSH cache
+// key is the text's hash, so the console compiles every variant of it with its own uam (hw30 / hw35's packages carried
+// DKSH built on the PC). Each file must be an exact rewrite of the package's text (tools/deko3d_expfast.py and the
+// differential tests); an empty list, or a file missing, leaves the package's shader.
+REXCVAR_DEFINE_STRING(banjo_renut_shader_overrides,
+                      "D51046C5FC985FD5,97F6587D89AD217A,4028C59B1F01C10D,C93EFBA9789F3658,00C341C5F2D43E8E,"
+                      "24BC1A7E84ACCA6E,EA4128A550275B5C,13854F176E6BA9BE,1CBF5202693861BA,"
+                      "39DBD733E49BBEBC,50D2DE531AFE36B0,ECF970E21382D418",
+                      "Banjo/Renut",
+                      "fc4-nx (2026-11-17, hw40): the game shaders (hex container hashes, comma-separated) whose GLSL "
+                      "comes from shader_override/ beside the NRO (the console compiles them); \"\" = the package's "
+                      "shaders only");
+
 REXCVAR_DEFINE_BOOL(banjo_deko3d_bind_trace, false, "Banjo/Renut",
                     "fc4-nx (2026-11-10): the last 256 pipeline binds' shader names, logged when a GPU fence does not signal "
                     "in 2 s (which shaders a GPU hang is in). A copy of 48 bytes a bind")
@@ -414,6 +431,44 @@ bool InstalledShaderTable(std::vector<ShaderCacheEntry> &entries, std::vector<Sh
 
 #if defined(PLUME_DEKO3D)
 
+// fc4-nx (2026-11-17, hw40, banjo_renut_shader_overrides): the override GLSL of a listed shader, or empty.
+std::string OverrideGlsl(uint64_t hash, uint32_t stage) {
+  static const std::vector<uint64_t> listed = [] {
+    std::vector<uint64_t> out;
+    const std::string v = REXCVAR_GET(banjo_renut_shader_overrides);
+    for (size_t at = 0; at < v.size();) {
+      const size_t comma = std::min(v.find(',', at), v.size());
+      if (comma > at)
+        out.push_back(std::strtoull(v.substr(at, comma - at).c_str(), nullptr, 16));
+      at = comma + 1;
+    }
+    return out;
+  }();
+  if (std::find(listed.begin(), listed.end(), hash) == listed.end())
+    return {};
+  const std::string name = fmt::format("shader_override/{}_{:016X}.glsl", stage == 4 ? "ps" : "vs", hash);
+  std::string text;
+  if (FILE *file = std::fopen(NextToExecutable(name).string().c_str(), "rb")) {
+    std::fseek(file, 0, SEEK_END);
+    const long length = std::ftell(file);
+    std::fseek(file, 0, SEEK_SET);
+    if (length > 0 && length < (1 << 22)) {
+      text.resize(size_t(length));
+      if (std::fread(text.data(), 1, text.size(), file) != text.size())
+        text.clear();
+    }
+    std::fclose(file);
+  }
+  static std::atomic<uint32_t> used{0}, missing{0};
+  if (!text.empty())
+    REXLOG_INFO("[deko3d] shader {:016X}: the override GLSL {} ({} bytes; {} overrides used so far; "
+                "banjo_renut_shader_overrides)", hash, name, text.size(), ++used);
+  else if (missing++ < 32)
+    REXLOG_WARN("[deko3d] shader {:016X} is listed in banjo_renut_shader_overrides but {} is missing or empty: the "
+                "package's GLSL", hash, name);
+  return text;
+}
+
 std::unique_ptr<plume::RenderShader> CreateGameShader(plume::RenderDevice *device, uint64_t hash) {
   // The installer's package first (made from the player's files), then the NRO's own.
   InstalledPackage &f = OpenInstalled();
@@ -425,6 +480,20 @@ std::unique_ptr<plume::RenderShader> CreateGameShader(plume::RenderDevice *devic
     if ((f.ok || p.ok) && logged++ < 16)
       REXLOG_ERROR("[deko3d] shader {:016X} is in no GLSL package", hash);
     return nullptr;
+  }
+  // fc4-nx (2026-11-17, hw40): a hand-tuned rewrite beside the NRO, compiled on the console.
+  if (const std::string text = OverrideGlsl(hash, e->stage); !text.empty()) {
+    std::vector<uint8_t> blob(sizeof(plume::Deko3DShaderBlob) + text.size());
+    plume::Deko3DShaderBlob header;
+    header.stage = e->stage;
+    header.glslSize = uint32_t(text.size());
+    header.dkshSize = 0;
+    std::memcpy(blob.data(), &header, sizeof(header));
+    std::memcpy(blob.data() + sizeof(header), text.data(), text.size());
+    auto shader = device->createShader(blob.data(), blob.size(), "main", plume::RenderShaderFormat::DEKO3D);
+    if (shader)
+      shader->setName(fmt::format("{}_{:016X}_override", e->stage == 4 ? "ps" : "vs", hash));
+    return shader;
   }
   std::vector<uint8_t> blob(sizeof(plume::Deko3DShaderBlob) + e->size);
   plume::Deko3DShaderBlob header;

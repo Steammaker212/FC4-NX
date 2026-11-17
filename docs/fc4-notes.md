@@ -1543,3 +1543,35 @@ the default settings on the base on as they are tuned for accuracy and performan
 - hw38 footage, every frame of the 14 clips: one whole black frame (HUD gone too) at about 01:00:17.6 (clip
   01:00:20, frame 818), no target release near it (the skip cycle was still on there); the other flagged frames are
   water splashes. hw39 runs without the skip cycle, so a black frame there is not the probe's.
+
+## Console run hw39 (2026-11-17) and hw40: shaders again, through overrides the console compiles
+- The user: ran hw39; black frames seen; now wants shader work, "confident changes only", learning from hw30 / hw35.
+- hw39: banjo_renut_tile_handover: 16,384 first tiles handed over, 16,384 images taken at their clear, 16,384 second
+  tiles not drawn (all of them). Gameplay GPU (8 profiles, stack sampling on): 63.3 ms; resolves 5.00 (6.36 in hw38),
+  colour to depth 2.23, depth resolves 1.76. By size: resolves from 1280x704 colour 1.64, 1280x720 colour 1.13,
+  1280x704 depth 1.04 (the kept restore image's copy is in it), restore copy 0.98, 640x352 colour-to-depth 0.88.
+- CPU (hw39 stack samples, 35 gameplay windows, symbolised with renut_hw39.elf): render thread (678) 40.7 %: memcpy
+  9.9, ConvertVertices 9.4, FastDrawLocked 8.3, WholeGeometryTry 4.7, std::_Rb_tree_increment 4.2 (a map walked per
+  draw), Replay 3.7, PushFloatConstants 3.7, DropReplacedRanges 3.6, free 3.3, BindStreams 2.6, utf8_to_utf16 2.3.
+  Game threads: XThreadD7C042C0 31 % (sub_839134C8 21 % of it), two Core_1 / Core_0 workers 34 / 30 % (renut NewOp
+  and recompiled functions), XMA decoder 7 %.
+- What went wrong with shaders before: hw30's glsl_opt30 (_FC_SIGNS2 / _FC_GAMMA2, the fetch-conversion spec reaching
+  the heaviest shaders) gave a dark teal picture, a negative sky and white rocks: a wrong transformation of the sign /
+  gamma handling. hw30-32 and hw35 also ran PC-built packages (GLSL plus a DKSH cache compiled by the PC's uam, merged
+  with the SD's); both GPU faults (2359-0001, notification 0xEA01: a GPU timeout) came with those packages only.
+- hw40's way: no new package. banjo_renut_shader_overrides lists game shaders whose GLSL comes from
+  shader_override/ps_<HASH>.glsl beside the NRO (CreateGameShader); the DKSH cache key is the GLSL text's FNV-1a, so
+  the console compiles every variant of an override itself (no PC DKSH). "" turns them all off; a missing file falls
+  back to the package.
+- The overrides (12 of the heaviest pixel shaders): tools/deko3d_expfast.py's exponent-only path, nothing else. Why it
+  is exact: with S4 | G3 == 0 every bit test in the conversion block (S's bits 0-3, G's bits 0-6 = S4 / G3 bits) is
+  false, so each channel's select takes its raw texel, and the block's result is the texel times exp2(E): the fast
+  path computes that directly. Checks: (1) the SD's package GLSL of each is byte for byte glsl_opt's; (2) undoing the
+  inserted fast paths restores glsl_opt byte for byte (scratchpad undocheck.py), each fast path multiplying by its own
+  block's exp2(float(E)); (3) the differential tests (tools/difftest, shtool + uam): 120 random inputs, and 120 with
+  the sign / gamma bits forced to 0 (the fast path), every output bit equal for all 12. 5E48B9A1 left out (the test
+  harness cannot evaluate cos). Shaders: D51046C5, 97F6587D, 4028C59B, C93EFBA9, 00C341C5, 24BC1A7E, EA4128A5,
+  13854F17 (post / composites sampling the HDR scene at an exponent adjust), 1CBF5202 (G-buffer), 39DBD733, 50D2DE53,
+  ECF970E2. Copies in out/shader_override_hw40 (game-derived: not in git).
+- hw40 run: banjo_renut_diag_gpu_shaders and renut_gpu_profile_counters on (per-shader ms and pixel-shader invocations,
+  to price each shader per pixel); stack sampling off; the water probe logs the device's fetch constants.

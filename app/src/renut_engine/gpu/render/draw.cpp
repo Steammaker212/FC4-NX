@@ -6171,7 +6171,7 @@ std::vector<uint64_t> g_water_probe_ps;
 std::vector<uint64_t> g_water_skip_ps;
 
 void NoteWaterProbe(const Targets &t, uint64_t vs, uint64_t ps, u32 mask, const BindEffects *fx, const u32 *va,
-                    u32 texture_mask, u32 count, const u32 (*fetch)[6] = nullptr) {
+                    u32 texture_mask, u32 count, const d3d::Device *dev = nullptr) {
   if (!ps || !fx || !t.color_count || !t.colors[0] || t.colors[0]->width < 960 || g_water_probe_ps.size() >= 1024)
     return;
   bool depth_read = false, scene_read = false;
@@ -6209,9 +6209,11 @@ void NoteWaterProbe(const Targets &t, uint64_t vs, uint64_t ps, u32 mask, const 
       slots += fmt::format(" colour hand-over of {}x{}", e.handover_surface->width, e.handover_surface->height);
     if (x && x->gpu_written && !e.depth_source)
       slots += " resolved";
-    if (fetch)  // hw39: the slot's fetch constant (format, signs, gamma, exponent adjust)
-      slots += fmt::format(" fetch {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", fetch[r][0], fetch[r][1], fetch[r][2],
-                           fetch[r][3], fetch[r][4], fetch[r][5]);
+    if (dev) {  // hw40: the device's fetch constant for the slot (format, size, signs, exponent adjust)
+      const TextureFetch tf = DeviceTextureFetch(*dev, r);
+      slots += fmt::format(" fetch {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", tf.dword[0], tf.dword[1], tf.dword[2],
+                           tf.dword[3], tf.dword[4], tf.dword[5]);
+    }
   }
   const HostSurface *c = t.colors[0];
   RGPU_INFO("[water probe] #{} PS {:016X} VS {:016X} into {}x{} (host format {}, mask {:X}, {} targets, depth {}), "
@@ -11757,7 +11759,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
   if (WaterProbeOn()) [[unlikely]]  // fc4-nx (2026-11-16, hw37)
     NoteWaterProbe(targets, vs ? vs->hash : 0, ps ? ps->hash : 0, f.kp_hot.color_mask & 0xF, f.fx, f.texture_va,
-                   f.texture_mask, call.count, f.texture_header);
+                   f.texture_mask, call.count, &device.dev());
   if (targets.depth) {
     const u32 dc = f.kp_hot.depth_control;
     if (((dc & 2) && (dc & 4)) || ((dc & 1) && ((f.kp_hot.stencil_ref_mask >> 16) & 0xFF) != 0)) {
@@ -14072,7 +14074,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   if (WaterProbeOn() && targets_reuse_on) [[unlikely]]  // fc4-nx (2026-11-16, hw37)
     NoteWaterProbe(targets, vs ? vs->hash : 0, ps ? ps->hash : 0, key.color_mask & 0xF, treuse.fx, treuse.va,
-                   texture_mask, call.count, treuse.fetch);
+                   texture_mask, call.count, &device.dev());
   if (targets.depth) {
     const u32 dc = key.depth_control;
     const bool depth_writes = (dc & 2) && (dc & 4);
