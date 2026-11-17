@@ -1196,6 +1196,13 @@ int AbTargetLocked() {
 // Render thread: the part as the half says.
 void AbApply(int target, bool on) {
   g_ab_off.store(on ? 0 : target, std::memory_order_relaxed);
+  {  // fc4-nx (2026-11-17, hw43): each switch with its time, to match clips (the water test) to the half
+    static int last = -1;
+    if (const int now = on ? 0 : target; now != last) {
+      last = now;
+      REXLOG_INFO("[renut A/B] now off: {} ({})", now, now ? AbName(now) : "none");
+    }
+  }
   sasrt::gpu_round::ApplyPlume();  // sasrt-nx (2026-11-08): the GPU round's plume items follow the half
   if (target == 26)  // banjo-nx (2026-10-26): read by every setter, so a plain flag (d3d_native.h)
     renut::gpu::native::g_touch_compare = on && REXCVAR_GET(banjo_renut_touch_compare);

@@ -1643,3 +1643,27 @@ the default settings on the base on as they are tuned for accuracy and performan
   one alone (tools/pgo_merge.py <folder> pgo-inplace --gen-build out/hw29/fc4-nx.pgo42.nro, hw28's .gcda moved aside
   first), then app/out/switch-pgo-use: hw43.
 - Players' defaults: renut_gpu_profile 0 (it timed 73 frames in every 30 s); the test runs' SD toml sets 30.
+
+## Console runs hw42 and the PGO training (2026-11-17), hw43: the new profile
+- The user: ran hw42, then the training NRO "a lot longer" (a car ride); enemies did not react to a bear and the camera
+  tagged enemies (game behaviour, noted; PGO changes no semantics). Data in out/switch_runs/hw42 (21 clips, 12
+  screenshots, album deleted from the SD; no crash report); the training stream pgo/banjo_pgo_2.stream (23.8 MB, one
+  session) merged into pgo-inplace (825 .gcda; hw28's set kept in pgo-inplace.hw28). rex_profile.log holds only the
+  training session (each session rewrites it): hw42's stacks are lost.
+- hw42 gameplay 15-22 fps, GPU 44-68 ms (other places than hw41's; the training run's start, the same place as hw42's,
+  read GPU 43-50), render thread 22-38 ms. Profile (12 profiles 06:59-07:05, 52.9 ms timed): PS 1CBF5202 6.09 ms, all
+  89.5 draws with VS D13F2239 (4236 lines of GLSL: per-instance data fetched through the address window by
+  POSITION.w, four fetches with an endian and format switch each); SMAA gone; PS 1999728A still 1.20 ms.
+- The restore skip ran (1024 so far by 07:0x) but left out 44 of 1024: 947 "another texture" (FC4 restores other
+  targets into the same view in turn), 33 no last restore. hw43 finds the words texture the draw reads by the base page
+  of the fetch constants of the slots its pixel shader samples (its entry's textureFetchMask) among the resolve
+  destinations (FindResolveTargetLocked), two of them: drawn.
+- The water (screenshots 07:03-07:04): an opaque dark olive surface with the trees' shadows on it: the lighting and the
+  shadow terms are there, the refraction (slot 2, the 1280x704 fmt 54 resolve) reads near black. Blend ONE / SRC_ALPHA
+  (06010601), alpha 1 - TEXCOORD1.w; the device's pixel constants read 0 (the draws' constants are not in that image).
+  hw43 run: banjo_renut_ab_targets "219,73,237,212,87" (the exponent bias of colour resolves, colour hand-over, tile
+  hand-over, partial resolve keeping another format, resolve from sibling), each off 5 s then on 5 s, every switch
+  logged ("[renut A/B] now off"): a target whose off half lights the water is the cause.
+- hw43: banjo_renut_diag_vs_draws (SD toml: D13F2239): its draws' sizes, primitives and vertex fetch constants every
+  4096 draws, called from SkipRestoreDrawLocked so that DrawStateLocked's control flow (its PGO profile) stays hw42's.
+- hw43 = app/out/switch-pgo-use built clean with the new profile (ninja does not track .gcda files).

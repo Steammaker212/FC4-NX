@@ -12448,7 +12448,13 @@ HostTexture *DiagSnapshotTextureLocked() {
 // that destination still the resolve its kept image is of, all four channels written and no alpha test. The view is
 // counted as the draw would have left it, so the transfer at the depth bind copies the kept image.
 uint64_t g_restore_draws_skipped = 0;
-bool SkipRestoreDrawLocked(const GuestDevice &device) {
+void NoteGbufferVsDraw(const GuestDevice &device, const DrawCall &call);
+bool DiagGbufferVsOn();
+// hw43: 'call' for the diagnostic of banjo_renut_diag_vs_draws (here, not in DrawStateLocked: its control flow, and so its
+// PGO profile, stays hw42's).
+bool SkipRestoreDrawLocked(const GuestDevice &device, const DrawCall &call) {
+  if (DiagGbufferVsOn()) [[unlikely]]
+    NoteGbufferVsDraw(device, call);
   if (!RestoreSkipOn())
     return false;
   const ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
@@ -12463,19 +12469,21 @@ bool SkipRestoreDrawLocked(const GuestDevice &device) {
   c->restore_pending_va = va0;
   const u32 cc = u32(dev.m_ControlPacket.ColorControl);
   const bool alpha_test = (cc & 8) && (cc & 7) != 7;
-  HostTexture *d = c->restore_last;
-  // hw42: hw41 compared the slot's texture object (va0) with the last restore's and never left a draw out (FC4's object
-  // is not the same from frame to frame); the test is now of the data: a fetch constant of this draw names the base page
-  // of the destination the view's last restore read (the words texture), and no other destination's.
-  bool reads_d = false;
-  if (d)
-    for (u32 r = 0; r < 16; ++r) {
-      const TextureFetch fetch = DeviceTextureFetch(dev, r);
-      if (fetch.IsTexture() && fetch.BasePage() == d->base_page) {
-        reads_d = true;
-        break;
-      }
-    }
+  // hw43: the words texture this draw reads, found by the base page of the fetch constants of the slots its pixel shader
+  // samples, among the resolve destinations: hw42 tested only the view's last restore's destination and left 44 of 1024
+  // restores out (947 "another texture": FC4 restores other targets into the same view in turn). Two words textures:
+  // drawn.
+  HostTexture *d = nullptr;
+  bool two_sources = false;
+  for (u32 bits = ps->entry ? ps->entry->textureFetchMask : 0u; bits; bits &= bits - 1) {
+    const TextureFetch fetch = DeviceTextureFetch(dev, u32(std::countr_zero(bits)));
+    HostTexture *t = fetch.IsTexture() ? FindResolveTargetLocked(fetch.BasePage()) : nullptr;
+    if (!t || !IsDepthWordsDestinationLocked(t))
+      continue;
+    two_sources |= d && d != t;
+    d = t;
+  }
+  const bool reads_d = d && !two_sources;
   // Why a restore draw was drawn after all, counted (the 10 s line's state at 64 / 1024 / 16384 restore draws).
   static uint64_t why[8] = {};
   static uint64_t seen = 0;
@@ -12492,7 +12500,7 @@ bool SkipRestoreDrawLocked(const GuestDevice &device) {
   ++why[reason];
   if (const uint64_t n = ++seen; n == 64 || n == 1024 || n == 16384)
     RGPU_INFO("[renut] depth restore draws (banjo_renut_restore_skip_draw), {}: {} left out; drawn for mask {}, alpha "
-              "test {}, no last restore {}, another texture {}, not a words destination {}, no kept image of the "
+              "test {}, no words texture read {}, two words textures {}, not a words destination {}, no kept image of the "
               "current resolve {}, resolve skipped {}", n, why[7], why[0], why[1], why[2], why[3], why[4], why[5],
               why[6]);
   if (reason != 7)
@@ -12512,6 +12520,43 @@ bool SkipRestoreDrawLocked(const GuestDevice &device) {
     RGPU_INFO("[renut] depth restore draw into {:08X} left out: its depth is the image kept at {:08X}'s resolve ({} so "
               "far; banjo_renut_restore_skip_draw)", c->guest_va, d->guest_va, n);
   return true;
+}
+
+// fc4-nx (2026-11-17, hw43, diagnostic): the G-buffer's vertex shader (PS 1CBF5202's draws, 6.1 ms a frame in hw42 for
+// 0.42 M pixels, all with VS D13F2239, 4236 lines of GLSL that fetch per-instance data through the address window): its
+// draws' sizes and its vertex fetch constants, to tell vertex work from pixel work and specialise it.
+REXCVAR_DEFINE_STRING(banjo_renut_diag_vs_draws, "", "Banjo/Renut",
+                      "Diagnostic (fc4-nx, 2026-11-17): for this vertex shader's draws, the vertices or indices a draw, "
+                      "the primitive and its vertex fetch constants, logged every 4096 draws (empty: off)");
+bool DiagGbufferVsOn() {
+  static const uint64_t hash = std::strtoull(REXCVAR_GET(banjo_renut_diag_vs_draws).c_str(), nullptr, 16);
+  return hash != 0;
+}
+void NoteGbufferVsDraw(const GuestDevice &device, const DrawCall &call) {
+  static const uint64_t hash = std::strtoull(REXCVAR_GET(banjo_renut_diag_vs_draws).c_str(), nullptr, 16);
+  const ShaderRecord *vs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  if (!vs || vs->hash != hash)
+    return;
+  static uint64_t draws = 0, elements = 0, indexed = 0, most = 0, prims[8] = {};
+  ++draws;
+  elements += call.count;
+  indexed += call.indexed;
+  most = std::max<uint64_t>(most, call.count);
+  ++prims[call.primitive & 7];
+  if (draws % 4096)
+    return;
+  const d3d::Device &dev = device.dev();
+  std::string fetches;
+  for (u32 k = 0; k < d3d::kVertexFetchConstants; ++k) {
+    const u32 w0 = u32(dev.m_Constants.VertexFetch[k].dword[0]), w1 = u32(dev.m_Constants.VertexFetch[k].dword[1]);
+    if (w0 | w1)
+      fetches += fmt::format(" {}:{:08X}.{:08X}", k, w0, w1);
+  }
+  const uint32_t mm = vs->entry ? vs->entry->vertexFetchMemoryMask : 0u;
+  RGPU_INFO("[renut] VS {:016X} draws (banjo_renut_diag_vs_draws): {} draws, {:.0f} vertices or indices a draw (most {}), "
+            "{} indexed; primitives 1-6: {} {} {} {} {} {}; memory fetch mask {:08X}; this draw's fetch constants{}",
+            hash, draws, double(elements) / double(draws), most, indexed, prims[1], prims[2], prims[3], prims[4],
+            prims[5], prims[6], mm, fetches);
 }
 
 bool DiagSkipDraw(const GuestDevice &device) {
@@ -12838,7 +12883,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const GuestDevice skipping(device_state);
     if (skipping.valid() && DiagSkipDraw(skipping))
       return true;  // fc4-nx (2026-11-10, banjo_renut_diag_skip_ps): not drawn
-    if (skipping.valid() && SkipRestoreDrawLocked(skipping))
+    if (skipping.valid() && SkipRestoreDrawLocked(skipping, call))
       return true;  // fc4-nx (2026-11-17, hw41): its depth comes from the kept image
   }
   if (DiagRolesWanted()) {
