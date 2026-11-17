@@ -564,7 +564,7 @@ void RetireIdleTargetsLocked(bool emergency = false) {
     bytes += target_bytes;
     {  // fc4-nx (2026-11-17, hw38): which targets go (hw37: single black frames, the HUD too, near two releases)
       static uint32_t each = 0;
-      if (each++ < 96)
+      if (each++ < 400)
         RGPU_INFO("[renut] idle target released: {:08X} {}x{} {} (format {}, {}x, {} samples), unused {} frames{}",
                   surface->guest_va, surface->width, surface->height, surface->depth ? "depth" : "colour",
                   surface->format_word & 0x3F, surface->scale.Factor(), u32(surface->samples),

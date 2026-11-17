@@ -230,6 +230,8 @@ HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_
 // 32-bit colour target over the EDRAM base and pitch of depth target 'depth' written after both its own last write and the
 // write it was last restored from, or nullptr.
 extern uint64_t g_surface_write_seq;
+// sasrt-nx (port 58): frames since start (the Swap's latch); fc4-nx (2026-11-17, hw40): stamped by every draw too.
+extern uint64_t g_sasrt_frames;
 // blur-nx (2026-11-11, port 76; its key 220: blur_renut_edram_inherit): the write_seq of the latest write to any colour
 // target (draws, clears, view syncs and inheritances; not depth): a target whose own write_seq and blur_inherit_checked
 // are both at least this has no other view's write over its EDRAM to take.

@@ -1575,3 +1575,11 @@ the default settings on the base on as they are tuned for accuracy and performan
   ECF970E2. Copies in out/shader_override_hw40 (game-derived: not in git).
 - hw40 run: banjo_renut_diag_gpu_shaders and renut_gpu_profile_counters on (per-shader ms and pixel-shader invocations,
   to price each shader per pixel); stack sampling off; the water probe logs the device's fetch constants.
+- **The single black frames (hw37, hw39), found:** hw39's two (01:55:15.7 and 01:55:18.5, clip 01:55:21 frames 262 /
+  345: the opaque scene unlit and the gun gone, smoke, fire and HUD drawn) sit in a run of "1 idle render targets
+  released ... 1.7 MB" every ~0.65 s (every retire check, 10 frames), as hw37's (12:53:48.8) sat in a run of one 6.9 MB
+  target released every check: the same target made again and released again. The fast path (99.5 % of draws) reuses
+  its targets without GetHostSurfaceLocked, the only place sasrt_used_frame was stamped, so a target only fast draws
+  touched looked unused for 300 frames and was released, between one use and the next, and made again empty (6.9 MB:
+  1280x704 RGBA16F, 1.7 MB: 640x352 RGBA16F). hw40: both draw paths stamp every bound colour and depth target each
+  draw.

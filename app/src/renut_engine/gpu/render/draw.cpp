@@ -11744,6 +11744,14 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
       gpu_profile::Mark(s, f.profile_label);
     gpu_profile::CountDraw(s, f.profile_label);
   }
+  // fc4-nx (2026-11-17, hw40): every target a draw binds is in use this frame. The fast path reuses its targets
+  // without GetHostSurfaceLocked (which stamped them), so a target only fast draws used looked idle after
+  // sasrt_retire_idle_targets_frames, was released between frames' uses and made again empty: hw37 / hw39's single
+  // black frames (a 1280x704 / 640x352 RGBA16F target released every 10 frames, the scene unlit for a frame).
+  for (u32 i = 0; i < targets.color_count; ++i)
+    targets.colors[i]->sasrt_used_frame = g_sasrt_frames;
+  if (targets.depth)
+    targets.depth->sasrt_used_frame = g_sasrt_frames;
   for (u32 i = 0; i < targets.color_count && i < f.kp_hot.color_count; ++i)
     if ((f.kp_hot.color_mask >> (4 * i)) & 0xF) {
       ++targets.colors[i]->writes;
@@ -14059,6 +14067,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   if (draw_log)
     DrawLog(call, geometry, vs, ps, targets, key, sc, export_count);
   // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the targets this draw can write.
+  for (u32 i = 0; i < targets.color_count; ++i)  // fc4-nx (2026-11-17, hw40): in use this frame (see the fast path)
+    targets.colors[i]->sasrt_used_frame = g_sasrt_frames;
+  if (targets.depth)
+    targets.depth->sasrt_used_frame = g_sasrt_frames;
   for (u32 i = 0; i < targets.color_count && i < key.color_count; ++i)
     if ((key.color_mask >> (4 * i)) & 0xF) {
       ++targets.colors[i]->writes;
