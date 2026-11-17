@@ -1583,3 +1583,29 @@ the default settings on the base on as they are tuned for accuracy and performan
   touched looked unused for 300 frames and was released, between one use and the next, and made again empty (6.9 MB:
   1280x704 RGBA16F, 1.7 MB: 640x352 RGBA16F). hw40: both draw paths stamp every bound colour and depth target each
   draw.
+
+## Console run hw40 (2026-11-17) and hw41: 34 shader overrides, the restore draw left out
+- The user: "saw a big boost"; wants more towards 30 fps. hw40 (out/switch_runs/hw40, 12 clips, 2 screenshots; album
+  deleted from the SD): gameplay 18-19 fps (hw39 15-16), GPU 51-56 ms (hw39 62-65), render thread 33-43 ms. 25
+  override GLSL loads logged (12 shaders, some twice), none missing. Idle-target releases no longer repeat (the hw40
+  stamp fix).
+- Per-shader with pixel counts (9 profiles 04:05:20-04:09:35, 50.1 ms timed): PS 1CBF5202 (G-buffer, override) 7.39 ms
+  for 136 draws and only 0.64 M pixels (11.6 ns a pixel: per-draw / vertex cost, not shading), shadow map 2.22 (233
+  depth-only draws), PS 39DBD733 2.06 (1.04 Mpx), lighting PS 6C05F76B 1.97 / 610E7809 1.87 / 56B2C93B 1.35 / 0A05D945
+  0.98 at 7-13 ns a pixel (their conversion blocks are single-channel shadow taps of another shape, and with E = 0 they
+  are skipped already: no fast path to gain), the restore draw PS 1999728A 1.18 (its words unused when the kept image
+  restores), SMAA 2.2, resolves from 1280x704 colour 1.93.
+- The water's refraction fetch (device constant, slot 2): 8A024802 13ADC0B6 0057E4FF 00A84D10 00000003 00000200: tiled,
+  pitch 1280, format 0x36, 1280x704, swizzle xyzw, exponent adjust +2: as FC4's composites read the HDR scene (resolved
+  at 2^-5); the coordinate is the pixel position (VPOS through gl_FragCoord) times v[33].zw plus the waves. Binding and
+  coordinate look right; the dark surface is still open.
+- hw41: 22 more overrides (every expfast-changed shader at 0.08 ms a frame or more in hw40, 5E48B9A1 and the restore
+  shader left out): undo check, package identity and the differential tests (random and fast-path flags) all pass
+  (C1155DBB: only 11 of 120 inputs compared, the rest discarded by its alpha test). 34 overrides in all; copies in
+  out/shader_override_hw41.
+- hw41: banjo_renut_restore_skip_draw (A/B 238): FC4's restore draw is not drawn when its depth will come from the
+  kept image (same view and slot-0 texture as the view's last restore, the destination's kept image of its current
+  resolve, mask F, no alpha test); the view is counted as written and the transfer copies the kept image (a skipped
+  restore whose copy cannot run is logged as an error).
+- hw41 run: sasrt_gpu_diag_profile_vs on (the per-shader lines by vertex shader too: what PS 1CBF5202's draws cost) and
+  sasrt_deko3d_diag_barriers on (hw40 per frame: ~970 draws, ~100 fragment barriers, ~16 full, ~105 texture invalidations).

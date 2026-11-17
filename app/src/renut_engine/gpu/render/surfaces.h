@@ -118,6 +118,12 @@ struct HostSurface {
   // write_seq after the draw (the words are still all it holds while write_seq is that).
   HostTexture *restore_src = nullptr;
   uint64_t restore_sig = 0, restore_seq = 0;
+  // fc4-nx (2026-11-17, hw41, banjo_renut_restore_skip_draw): the last restore draw's destination and the texture
+  // header its slot 0 had (restore_pending_va: the one being drawn), and whether this restore's draw was left out (the
+  // view then holds no words: only the image kept at the resolve can restore the depth).
+  HostTexture *restore_last = nullptr;
+  u32 restore_last_va = 0, restore_pending_va = 0;
+  bool restore_skipped = false;
   // blur-nx (2026-11-10, port 76; its key 216: blur_renut_sample_grid_resolve): g_surface_write_seq at the last draw into
   // it (not its clears).
   uint64_t blur_draw_seq = 0;

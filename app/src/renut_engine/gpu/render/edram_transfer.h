@@ -25,6 +25,7 @@ bool AliasWritersOn();
 // depth resolve's words (BindEffects::depth_words of the bound slots, texture_mask's bits) is noted on that target.
 struct BindEffects;
 bool RestoreCopyOn();
+bool RestoreSkipOn();  // fc4-nx (2026-11-17, hw41): banjo_renut_restore_skip_draw and its A/B (238)
 bool IsRestorePs(uint64_t ps_hash);  // banjo_renut_depth_restore_ps lists it
 void NoteRestoreDraw(HostSurface *color, uint64_t ps_hash, uint32_t mask, uint32_t color_count, uint32_t alpha_func,
                      const BindEffects *fx, uint32_t texture_mask);

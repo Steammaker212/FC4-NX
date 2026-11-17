@@ -12392,6 +12392,48 @@ HostTexture *DiagSnapshotTextureLocked() {
   return g_snapshot.texture ? &g_snapshot : nullptr;
 }
 
+// fc4-nx (2026-11-17, hw41, banjo_renut_restore_skip_draw): FC4's depth restore draw left out when its depth will be
+// the image kept at the resolve (edram_transfer.cpp): the same colour view and slot-0 texture as the view's last restore,
+// that destination still the resolve its kept image is of, all four channels written and no alpha test. The view is
+// counted as the draw would have left it, so the transfer at the depth bind copies the kept image.
+uint64_t g_restore_draws_skipped = 0;
+bool SkipRestoreDrawLocked(const GuestDevice &device) {
+  if (!RestoreSkipOn())
+    return false;
+  const ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  if (!ps || !IsRestorePs(ps->hash))
+    return false;
+  Targets t;
+  if (!GatherTargets(device, t) || t.color_count != 1 || !t.colors[0])
+    return false;
+  HostSurface *c = t.colors[0];
+  const d3d::Device &dev = device.dev();
+  const u32 va0 = SlotTextureVa(device, 0);
+  c->restore_pending_va = va0;
+  const u32 cc = u32(dev.m_ControlPacket.ColorControl);
+  const bool alpha_test = (cc & 8) && (cc & 7) != 7;
+  HostTexture *d = c->restore_last;
+  if ((u32(dev.m_ValuesPacket.ColorMask) & 0xF) != 0xF || alpha_test || !d || c->restore_last_va != va0 ||
+      !IsDepthWordsDestinationLocked(d) || !d->restore_depth || !d->restore_depth->texture || !d->restore_depth_sig ||
+      d->restore_depth_sig != d->resolve_signature || d->depth_skipped)
+    return false;
+  ++c->writes;
+  c->write_seq = ++g_surface_write_seq;
+  c->blur_draw_seq = g_surface_write_seq;
+  g_blur_color_write_last = g_surface_write_seq;
+  c->written_format = c->format_word & 0x3F;
+  c->written_channels |= 0xF;
+  c->restore_src = d;
+  c->restore_sig = d->resolve_signature;
+  c->restore_seq = c->write_seq;
+  c->restore_skipped = true;
+  const uint64_t n = ++g_restore_draws_skipped;
+  if (n <= 3 || (n & (n - 1)) == 0)
+    RGPU_INFO("[renut] depth restore draw into {:08X} left out: its depth is the image kept at {:08X}'s resolve ({} so "
+              "far; banjo_renut_restore_skip_draw)", c->guest_va, d->guest_va, n);
+  return true;
+}
+
 bool DiagSkipDraw(const GuestDevice &device) {
   static const std::vector<uint64_t> skip = [] {
     std::vector<uint64_t> out;
@@ -12716,6 +12758,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const GuestDevice skipping(device_state);
     if (skipping.valid() && DiagSkipDraw(skipping))
       return true;  // fc4-nx (2026-11-10, banjo_renut_diag_skip_ps): not drawn
+    if (skipping.valid() && SkipRestoreDrawLocked(skipping))
+      return true;  // fc4-nx (2026-11-17, hw41): its depth comes from the kept image
   }
   if (DiagRolesWanted()) {
     const GuestDevice noted(device_state);

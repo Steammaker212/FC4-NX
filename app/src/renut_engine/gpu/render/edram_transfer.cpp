@@ -82,6 +82,11 @@ REXCVAR_DEFINE_BOOL(banjo_renut_color_to_depth_copy, true, "Banjo/Renut",
                     "(depth and all eight stencil bits) instead of the decode pass and the stencil passes. hw36: the "
                     "1280x704 restore's transfer 5.6 ms a frame in gameplay. Its depth is the source's as drawn, not "
                     "rounded through the 24-bit words");
+REXCVAR_DEFINE_BOOL(banjo_renut_restore_skip_draw, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-17, hw41, A/B 238): with banjo_renut_color_to_depth_copy, FC4's depth restore draw "
+                    "(banjo_renut_depth_restore_ps, 1280x704, 1.2 ms in hw40) is not drawn when its depth can only come "
+                    "from the image kept at the resolve anyway: the same view and texture as the last restore, that "
+                    "destination's kept image of its current resolve; the view is counted as written as the draw would");
 REXCVAR_DEFINE_STRING(banjo_renut_depth_restore_ps, "1999728A06A0C2BB", "Banjo/Renut",
                       "fc4-nx (2026-11-16, hw37): the pixel shaders (hex hashes, comma-separated) that copy a texture's "
                       "texels unchanged (FC4's depth restore through its 8_8_8_8 view; banjo_renut_color_to_depth_copy)");
@@ -303,6 +308,10 @@ bool RestoreCopyOn() {
   static const bool on = REXCVAR_GET(banjo_renut_color_to_depth_copy);
   return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 236;
 }
+bool RestoreSkipOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_restore_skip_draw);
+  return on && RestoreCopyOn() && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 238;
+}
 namespace {
 bool RestorePs(uint64_t hash) {
   static const std::vector<uint64_t> list = [] {
@@ -354,6 +363,12 @@ RestoreSource RestoreCopySourceLocked(const HostSurface *color, const HostSurfac
       k->alloc_width == depth->scale.Size(depth->width) && k->alloc_height == depth->scale.Size(depth->height) &&
       k->scale == depth->scale)
     return {nullptr, t->restore_depth.get()};
+  // hw41: a restore whose draw was left out has no words in the view: the image kept at the resolve is the depth it
+  // restores (its signature was the destination's at the draw).
+  if (color->restore_skipped && k && k->texture && k->host_format == depth->format &&
+      t->restore_depth_samples == depth->samples && k->alloc_width == depth->scale.Size(depth->width) &&
+      k->alloc_height == depth->scale.Size(depth->height))
+    return {nullptr, t->restore_depth.get()};
   why = !s ? "the source is gone" : !same_kind ? "another kind of source" : "the source changed, no image kept";
   return {};
 }
@@ -378,6 +393,9 @@ void NoteRestoreDraw(HostSurface *color, uint64_t ps_hash, uint32_t mask, uint32
   if (!src || !IsDepthWordsDestinationLocked(src))
     return;
   src->restore_wanted = true;  // hw38: its resolves keep the source's image (SnapshotRestoreDepthLocked)
+  color->restore_last = src;  // hw41: what the next restore draw into this view may leave out
+  color->restore_last_va = color->restore_pending_va;
+  color->restore_skipped = false;
   color->restore_src = src;
   color->restore_sig = src->resolve_signature;
   color->restore_seq = color->write_seq;
@@ -425,6 +443,7 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
       color->written_channels = 0;
       color->alias_draws = color->alias_kinds = 0;
       color->restore_src = nullptr;
+      color->restore_skipped = false;
       ++depth->writes;
       depth->write_seq = NextSurfaceWriteSeq();
       depth->transfer_seq = color->write_seq;
@@ -442,6 +461,12 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
       return true;
     }
     ++g_restore_not;
+    if (color->restore_skipped) {  // hw41: its draw was left out and no image can stand for it (not expected)
+      color->restore_skipped = false;
+      RGPU_ERROR("[renut] colour to depth into {:08X}: the restore draw was left out but no kept image fits ({}): "
+                 "the depth decoded from a view without its words (banjo_renut_restore_skip_draw)", depth->guest_va,
+                 why);
+    }
     if (logged < 12 || (g_restore_not & (g_restore_not - 1)) == 0) {
       ++logged;
       RGPU_INFO("[renut] colour to depth into {:08X} ({}x{}, EDRAM {:03X}): a restore draw's words decoded: {} "
