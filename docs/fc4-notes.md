@@ -1667,3 +1667,26 @@ the default settings on the base on as they are tuned for accuracy and performan
 - hw43: banjo_renut_diag_vs_draws (SD toml: D13F2239): its draws' sizes, primitives and vertex fetch constants every
   4096 draws, called from SkipRestoreDrawLocked so that DrawStateLocked's control flow (its PGO profile) stays hw42's.
 - hw43 = app/out/switch-pgo-use built clean with the new profile (ninja does not track .gcda files).
+
+## Console run hw43 (2026-11-17, a new spawn area after the save) and hw44: the G-buffer VS specialised
+- hw43 (out/switch_runs/hw43, 14 clips; no crash): 10-19 fps; this area draws ~2100 guest draws a frame (hw40's ~600):
+  render thread 34-86 ms (~41 us a draw, as before), GPU 36-54. The render thread is the limit there. Its samples:
+  memcpy 10.3 %, FastDrawLocked 9.4, _free_r 6.7 + _malloc_r 2.3, ConvertVertices 6.4, Replay 4.2, WholeGeometryTry 3.7,
+  PushFloatConstants 4.0, DropReplacedRanges 2.8, _Rb_tree_increment 1.7 (4.1 in hw39: hw42's pool fix); the link
+  registers name texture streaming (ReadLevel, Deko3DDevice::makeBlock) and resolves. The uam thread (core 2, 0x2B in
+  boost) compiled 13 shaders of the new area at 2-6 s each, half its CPU in newlib's malloc / free, whose lock the render
+  thread shares.
+- Restore skip (hw43's base-page search): 821 of 1024 restores left out, 203 without a kept image of the current resolve.
+- Water A/B: the lake stays dark with 73, 237 and 212 off (clip 09:16:37-09:17:07); 219 and 87 were never off while water
+  was on screen. Still open.
+- banjo_renut_diag_vs_draws (D13F2239): 1266 indices a draw (most 11048), triangle strips, ~113 k vertices a frame for
+  6.1 ms: per-vertex cost. Its four bound fetches (instance data by POSITION.w) are inputs 7-10 (SharedConstants rows
+  73-76); pass_fetchspec and FetchSpecWords cover rows 66-69 (inputs 0-3) only, so each vertex ran the 15-format
+  decode switch four times (twice over, in both paths). hw44: shader_override/vs_D13F2239CB91A7DF.glsl = the package
+  text with pass_fetchspec's rewrite of rows 73-76 (24 reads; undoing it gives the package text byte for byte; uam on
+  the PC: 4 KB of code with types given, 44 KB the original), and banjo_renut_fetchspec_rows "D13F2239CB91A7DF:7":
+  FetchSpecWords gives constants 920-923 from bound_fetch[7..10] for it (every other shader as before).
+- sphaira 1.1.0 (NaGaa95's fork, sphaira.zip 4,366,519 bytes from its GitHub release; the user's request) installed
+  at /switch/sphaira/sphaira.nro (the April copy kept as sphaira.nro.bak) for an on-console NSP forwarder.
+- SD toml for hw44: stacks, water probe, VS split, barrier census, VS draws probe and the A/B cycle off (per-shader GPU
+  profile every 30 s and logging stay).

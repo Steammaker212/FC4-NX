@@ -7662,6 +7662,39 @@ struct FetchSpec {
 // shader has bound fetches, not only the tessellated ones (DescribeBoundFetches wrote them before both key paths call
 // this): such a shader decodes its vertex data from memory in every format its fetches could have (98381523's vertex
 // shaders: 1,561 instructions, about 205 with the type known). The off half of A/B 150: as before (tessellated only).
+// fc4-nx (2026-11-17, hw44): vertex shaders whose bound fetches start at a later input than 0: constants 920-923 give
+// bound_fetch[row + k][3] (k = 0-3), as their override GLSL (shader_override/vs_<hash>.glsl, pass_fetchspec's rewrite
+// of rows 66 + row + k) reads them. FC4's G-buffer VS D13F2239 (6.1 ms a frame in hw42) fetches its instance data as
+// inputs 7-10 (rows 73-76): pass_fetchspec covered rows 66-69 only, so its four fetches decoded every format.
+REXCVAR_DEFINE_STRING(banjo_renut_fetchspec_rows, "D13F2239CB91A7DF:7", "Banjo/Renut",
+                      "fc4-nx (2026-11-17): <vertex shader hash>:<first bound input> pairs (comma-separated) whose fetch "
+                      "type constants 920-923 come from that input on, for their override GLSL (empty: none)");
+u32 FetchSpecRow(uint64_t hash) {
+  struct Row {
+    uint64_t hash;
+    u32 row;
+  };
+  static const std::vector<Row> rows = [] {
+    std::vector<Row> out;
+    const std::string v = REXCVAR_GET(banjo_renut_fetchspec_rows);
+    for (size_t at = 0; at < v.size();) {
+      const size_t comma = std::min(v.find(',', at), v.size());
+      const size_t colon = v.find(':', at);
+      if (colon < comma) {
+        const u32 row = u32(std::strtoul(v.substr(colon + 1, comma - colon - 1).c_str(), nullptr, 10));
+        if (row <= 12)
+          out.push_back({std::strtoull(v.substr(at, colon - at).c_str(), nullptr, 16), row});
+      }
+      at = comma + 1;
+    }
+    return out;
+  }();
+  for (const Row &r : rows)
+    if (r.hash == hash)
+      return r.row;
+  return 0;
+}
+
 FetchSpec FetchSpecWords(const SharedConstants &sc, const ShaderRecord &vs, bool per_instance, int ab_off) {
   FetchSpec s{};
   if (!banjo::renut_gpu::FetchSpecOn() || ab_off == 83)  // A/B 83 here (69 in vivapinata-nx)
@@ -7672,8 +7705,9 @@ FetchSpec FetchSpecWords(const SharedConstants &sc, const ShaderRecord &vs, bool
   else if (!round_on || ab_off == 150 || !IsDeko3D())  // deko3d's GLSL has the types (pass fetchspec); Vulkan's not
     return s;
   if (DrawSummaryOf(vs).bound_fetches) {
+    const u32 row = FetchSpecRow(vs.hash);  // hw44: 0 but for the listed shaders
     for (u32 k = 0; k < 4; ++k)
-      s.types[k] = sc.bound_fetch[k][3] + 1;
+      s.types[k] = sc.bound_fetch[row + k][3] + 1;
   }
   return s;
 }

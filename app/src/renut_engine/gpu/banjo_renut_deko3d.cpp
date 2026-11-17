@@ -71,6 +71,7 @@ REXCVAR_DECLARE(std::string, log_level);  // sdk/src/core/logging.cpp
 // DKSH built on the PC). Each file must be an exact rewrite of the package's text (tools/deko3d_expfast.py and the
 // differential tests); an empty list, or a file missing, leaves the package's shader.
 REXCVAR_DEFINE_STRING(banjo_renut_shader_overrides,
+                      "D13F2239CB91A7DF,"  // hw44: the G-buffer VS, its bound fetches' types as constants 920-923
                       "D51046C5FC985FD5,97F6587D89AD217A,4028C59B1F01C10D,C93EFBA9789F3658,00C341C5F2D43E8E,"
                       "24BC1A7E84ACCA6E,EA4128A550275B5C,13854F176E6BA9BE,1CBF5202693861BA,"
                       "39DBD733E49BBEBC,50D2DE531AFE36B0,ECF970E21382D418,0BB4DC40F86EF773,1E6334A3F5BEB0CA,"
