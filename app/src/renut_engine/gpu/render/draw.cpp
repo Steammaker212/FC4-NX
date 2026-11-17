@@ -6171,7 +6171,7 @@ std::vector<uint64_t> g_water_probe_ps;
 std::vector<uint64_t> g_water_skip_ps;
 
 void NoteWaterProbe(const Targets &t, uint64_t vs, uint64_t ps, u32 mask, const BindEffects *fx, const u32 *va,
-                    u32 texture_mask, u32 count) {
+                    u32 texture_mask, u32 count, const u32 (*fetch)[6] = nullptr) {
   if (!ps || !fx || !t.color_count || !t.colors[0] || t.colors[0]->width < 960 || g_water_probe_ps.size() >= 1024)
     return;
   bool depth_read = false, scene_read = false;
@@ -6209,6 +6209,9 @@ void NoteWaterProbe(const Targets &t, uint64_t vs, uint64_t ps, u32 mask, const 
       slots += fmt::format(" colour hand-over of {}x{}", e.handover_surface->width, e.handover_surface->height);
     if (x && x->gpu_written && !e.depth_source)
       slots += " resolved";
+    if (fetch)  // hw39: the slot's fetch constant (format, signs, gamma, exponent adjust)
+      slots += fmt::format(" fetch {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}", fetch[r][0], fetch[r][1], fetch[r][2],
+                           fetch[r][3], fetch[r][4], fetch[r][5]);
   }
   const HostSurface *c = t.colors[0];
   RGPU_INFO("[water probe] #{} PS {:016X} VS {:016X} into {}x{} (host format {}, mask {:X}, {} targets, depth {}), "
@@ -11754,7 +11757,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
   if (WaterProbeOn()) [[unlikely]]  // fc4-nx (2026-11-16, hw37)
     NoteWaterProbe(targets, vs ? vs->hash : 0, ps ? ps->hash : 0, f.kp_hot.color_mask & 0xF, f.fx, f.texture_va,
-                   f.texture_mask, call.count);
+                   f.texture_mask, call.count, f.texture_header);
   if (targets.depth) {
     const u32 dc = f.kp_hot.depth_control;
     if (((dc & 2) && (dc & 4)) || ((dc & 1) && ((f.kp_hot.stencil_ref_mask >> 16) & 0xFF) != 0)) {
@@ -14069,7 +14072,7 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     }
   if (WaterProbeOn() && targets_reuse_on) [[unlikely]]  // fc4-nx (2026-11-16, hw37)
     NoteWaterProbe(targets, vs ? vs->hash : 0, ps ? ps->hash : 0, key.color_mask & 0xF, treuse.fx, treuse.va,
-                   texture_mask, call.count);
+                   texture_mask, call.count, treuse.fetch);
   if (targets.depth) {
     const u32 dc = key.depth_control;
     const bool depth_writes = (dc & 2) && (dc & 4);
@@ -15168,7 +15171,7 @@ bool ResolveDepth(HostSurface *surface, HostTexture *dest, const ClearRect &src,
   plume::RenderCommandList *cmd = s.command_list;
   static const uint32_t kProfileLabel = gpu_profile::Label("depth resolves");
   // fc4-nx (2026-11-16, hw36): by size in the per-shader breakdown (banjo_renut_diag_gpu_shaders)
-  gpu_profile::Mark(s, gpu_profile::Timed() && banjo::renut_gpu::DiagGpuShadersOn()
+  gpu_profile::Mark(s, gpu_profile::Timed()
                            ? gpu_profile::Label(fmt::format("depth resolves {}x{}{}", surface->width, surface->height,
                                                             variant ? " MSAA" : ""))
                            : kProfileLabel);
@@ -15314,6 +15317,35 @@ bool DrawHandedResolveLocked(HostSurface *source, HostTexture &d, const ClearRec
   return true;
 }
 
+// fc4-nx (2026-11-17, hw39, banjo_renut_tile_handover, A/B 237)
+REXCVAR_DEFINE_BOOL(banjo_renut_tile_handover, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-17, hw39, A/B 237): FC4 resolves its G-buffer's three targets in two tiles (columns "
+                    "0-864, then 864-1280), each resolve followed by a clear of its rect. The targets are drawn at full "
+                    "width, so the first tile's resolve hands the whole image over, the destination takes it at that "
+                    "tile's clear, and the second tile's resolve (only that clear between) is not drawn: six copies a "
+                    "frame and their reads left out, the same texels");
+uint64_t g_tile_handed[3] = {};  // first tiles handed over, images taken at their clear, second tiles left out
+bool TileHandOverOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_tile_handover);
+  return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 237;
+}
+// The second tile's resolve of the target 'd' took the image of at its first tile's clear: the target's right columns
+// from where the first ended, the whole height, into the same place, with nothing but that clear since.
+bool TileSecondDoneLocked(const HostSurface *s, HostTexture *d, const ClearRect &src, i32 dest_x, i32 dest_y) {
+  const bool same = TileHandOverOn() && d->held_current && !d->handed_from && s->generation == d->tile_generation &&
+                    s->writes == d->tile_writes + 1 && src.x1 == d->tile_x2 && src.y1 == 0 &&
+                    src.x2 == int32_t(s->width) && src.y2 == int32_t(s->height) && dest_x == src.x1 && dest_y == 0;
+  d->tile_from = nullptr;
+  d->tile_x2 = 0;
+  if (!same)
+    return false;
+  const uint64_t n = ++g_tile_handed[2];
+  if (n <= 3 || (n & (n - 1)) == 0)
+    RGPU_INFO("[renut] tile hand-over: {} first tiles handed over whole, {} images taken at their clear, {} second "
+              "tiles not drawn (banjo_renut_tile_handover)", g_tile_handed[0], g_tile_handed[1], n);
+  return true;
+}
+
 void UnhandLocked(HostTexture &d) {
   if (!d.handed_from)
     return;
@@ -15398,6 +15430,12 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
                            bool words) {
   const bool whole = src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(s->width) && src.y2 == int32_t(s->height) &&
                      dest_x == 0 && dest_y == 0;
+  // fc4-nx (2026-11-17, hw39, banjo_renut_tile_handover): the first of a colour target's two tile resolves (its left
+  // columns, the whole height, into the same place of a destination of its size). The target is drawn at full width
+  // (the draws run once, banjo_renut_tile_replays), so its image holds both tiles' final content: handed over whole.
+  const bool tile_first = !s->depth && TileHandOverOn() && src.x1 == 0 && src.y1 == 0 &&
+                          src.y2 == int32_t(s->height) && src.x2 > 0 && src.x2 < int32_t(s->width) && dest_x == 0 &&
+                          dest_y == 0;
   const bool kind_on = s->depth ? banjo::renut_gpu::DepthHandOverOn() && !words
                                 : banjo::renut_gpu::ColorHandOverOn() &&
                                       (!banjo::renut_gpu::SmaaOn() ||  // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa)
@@ -15406,7 +15444,7 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
                                       !(s->sasrt_fixed16 && banjo::renut_gpu::Fixed16ClampOn()) &&  // its resolve clamps
                                       !detail::ReadbackDestination(d) &&  // the CPU reads it (sasrt_renut_resolve_readback)
                                       !FcReadbackDestination(d);  // fc4-nx (2026-11-16, hw36): the CPU reads it too
-  const bool can = IsDeko3D() && kind_on && whole && s->texture &&
+  const bool can = IsDeko3D() && kind_on && (whole || tile_first) && s->texture &&
                    s->samples == plume::RenderSampleCount::COUNT_1 && d->width == s->width &&
                    d->height == s->height && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
                    d->alloc_height == s->scale.Size(s->height) && d->dimension == TextureDimension::Tex2D &&
@@ -15433,6 +15471,10 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   }
   UnhandLocked(*d);  // what it held is overwritten
   d->held_current = false;
+  d->tile_x2 = whole ? 0 : src.x2;  // fc4-nx (2026-11-17, hw39)
+  d->tile_from = nullptr;
+  if (!whole)
+    ++g_tile_handed[0];
   d->handed_from = s;
   d->handed_generation = s->generation;
   d->handed_writes = s->writes;
@@ -15483,8 +15525,20 @@ void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect
   // The last resolve's destination takes the image; any other is drawn.
   for (size_t i = holders.size(); i-- > 0;) {
     HostTexture &d = *holders[i];
-    if (take && surface->generation == d.handed_generation && surface->writes == d.handed_writes &&
+    // fc4-nx (2026-11-17, hw39, banjo_renut_tile_handover): the clear of a first tile's rect (FC4's resolve-and-clear)
+    // also lets its destination take the image: what the target keeps after it is the clear and the second tile, whose
+    // resolve the destination then has already (TileSecondDoneLocked).
+    const bool tile_take = !surface->depth && d.tile_x2 > 0 && TileHandOverOn() && clear_rect && fills &&
+                           clear_rect->left <= 0 && clear_rect->top <= 0 && clear_rect->right == d.tile_x2 &&
+                           clear_rect->bottom >= int32_t(surface->height);
+    if ((take || tile_take) && surface->generation == d.handed_generation && surface->writes == d.handed_writes &&
         TakeImageLocked(d, *surface)) {
+      if (!take) {
+        d.tile_from = surface;
+        d.tile_generation = surface->generation;
+        d.tile_writes = surface->writes;
+        ++g_tile_handed[1];
+      }
       take = false;
       continue;
     }
@@ -17047,7 +17101,7 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                                     : device.U32(d3d::kDeviceOffsetRenderTargets + source * 4);
   HostSurface *surface = source <= 4 ? DeviceSurfaceLocked(device, source) : GetHostSurfaceLocked(source_va);
   // fc4-nx (2026-11-16, hw36): the resolves by source size and kind in the per-shader breakdown
-  if (surface && gpu_profile::Timed() && banjo::renut_gpu::DiagGpuShadersOn()) [[unlikely]]
+  if (surface && gpu_profile::Timed()) [[unlikely]]
     gpu_profile::Mark(s, gpu_profile::Label(fmt::format("resolves from {}x{} {}{}", surface->width, surface->height,
                                                         surface->depth ? "depth" : "colour",
                                                         surface->samples != plume::RenderSampleCount::COUNT_1 ? " MSAA"
@@ -17251,7 +17305,12 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         sig ^= (uint64_t(uint32_t(exp_bias) & 63u) + 1u) * 0x9E3779B97F4A7C15ull;  // a biased resolve is another one
       if (box_source)
         sig ^= (box_source->writes * 0x9E3779B97F4A7C15ull) ^ (box_source->generation << 40);
-      if (fits && banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
+      if (fits && dest->tile_from == surface && slice == 0 && z == 0 && dest_level == 0 &&
+          TileSecondDoneLocked(surface, dest, src, dest_x, dest_y)) {
+        // fc4-nx (2026-11-17, hw39, banjo_renut_tile_handover): the destination took the whole image at the first
+        // tile's clear; nothing but that clear wrote the target since.
+        dest->resolve_signature = sig;
+      } else if (fits && banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
         // banjo-nx (2026-10-19, banjo_renut_resolve_skip): the same resolve of an unchanged source is in dest already.
         banjo::renut_gpu::CountSkippedResolve(false);
       } else if (fits && slice == 0 && z == 0 && dest_level == 0 && exp_bias == 0 &&

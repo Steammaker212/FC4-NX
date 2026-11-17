@@ -143,6 +143,13 @@ struct HostTexture {
   // words (a restore draw sampled them): each whole resolve into it also copies its source's image into restore_depth
   // (a depth target of the source's format, size and samples), restore_depth_sig the resolve's signature then.
   bool restore_wanted = false;
+  // fc4-nx (2026-11-17, hw39, banjo_renut_tile_handover): this destination was handed a colour target's image at the
+  // first of two tile resolves (FC4's predicated G-buffer: columns 0-tile_x2, then tile_x2-width, each resolve followed
+  // by a clear of its rect). tile_from: the target whose image it took at the first tile's clear, and that target's
+  // generation and writes then (the second tile's resolve is the same content when only that clear came between).
+  int32_t tile_x2 = 0;
+  HostSurface *tile_from = nullptr;
+  uint64_t tile_generation = 0, tile_writes = 0;
   std::unique_ptr<HostTexture> restore_depth;
   uint64_t restore_depth_sig = 0;
   plume::RenderSampleCounts restore_depth_samples = plume::RenderSampleCount::COUNT_1;

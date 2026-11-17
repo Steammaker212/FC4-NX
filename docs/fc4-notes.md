@@ -1509,3 +1509,34 @@ the default settings on the base on as they are tuned for accuracy and performan
   1 target at 12:53:00.949, 66 / 141.7 MB at 12:53:46.778 and 1 of 6.9 MB at 12:53:49.300); no dynamic-resolution
   change, no failed allocation, no draw drop there. hw36's single black frames had no release near them (dropped
   draws there). hw38 logs each released target (address, size, format, scale, frames unused) to tie them down.
+
+## Console run hw38 (2026-11-17) and hw39: the tiled G-buffer resolves handed over, the water shader found
+- The user: "the game ran pretty good"; clips (out/switch_runs/hw38: 14 clips, 6 screenshots; album deleted from the
+  SD). No crash. Asked for further GPU / CPU work towards 30 fps, shaders left alone.
+- hw38: no draw dropped all run (the bound shader copies: 128+ adopted as their originals). The restore from the image
+  kept at the resolve: 4,057 copies (39 the same target, 287 decoded, the first frames before restore_wanted).
+  Gameplay GPU (13 profiles): 62.9 ms a frame (hw36 / hw37 68-70 in the same area), 15-16 fps; colour to depth 2.33
+  (the restore copy 1.03), resolves 6.36, depth resolves 1.80, uploads 0.31; 1280x704 draws 28.95, 1280x720 6.80,
+  shadow map 3.40, 640x352 3.26, SMAA 2.3.
+- The clocks: rex_stderr says sys-clk took the override (CPU 1785, GPU 768, memory 1600: 0x0), but rex_profile and the
+  overlay show the GPU at 614.4 MHz in handheld (the console's own limit; sys-clk's config: handheld_gpu 460,
+  handheld_charging_gpu 768). The GPU figures here are at 614 MHz.
+- CPU: render thread 33.8 ms a frame for ~790 draws (43 us a draw); the game thread waits on the GPU (55 ms Swap to
+  Swap). Three cores at 134-216 % of 300.
+- The water: the pool visit brought one new mesh shader, PS DA303EE2B7C18634 (VS 063182A004054AB0, a 1,536-vertex
+  grid): two scrolling reads of a 128x128 DXT1 (normals), a 3x3 PCF of the shadow atlas (the tree shadows on the
+  surface), and one read of fetch slot 2 (B3319714: the HDR scene resolved into a 1280x704 fetch-format-54 texture) at
+  a wave-distorted screen position: the refraction. Its result, through the fetch's conversion block, is tinted and
+  lit: a refraction that reads ~0 gives exactly the flat, lit, shadowed olive surface. hw39's probe logs each slot's
+  fetch constant at first sighting (format, signs, gamma, exponent adjust) to see how FC4 binds it.
+- The traced frame (hw22) lists 61 resolves: the G-buffer's three 1280x704 targets each resolved in two tiles (0-864,
+  864-1280; resolve flags "clear colour after": each resolve then clears its rect), ~11 320x176, 5 160x88, the bloom
+  and grid chains. hw39: banjo_renut_tile_handover (A/B 237): the first tile's resolve hands the whole image over (the
+  draws run once at full width, so it holds both tiles), the destination takes it at that tile's clear (TakeImageLocked,
+  as at a whole clear), and the second tile's resolve is not drawn when only that clear wrote the target since (writes
+  + 1, same generation). Six copies a frame and their reads left out.
+- Resolves, depth resolves and colour-to-depth transfers are now labelled by size whenever the GPU profile runs (not
+  only with banjo_renut_diag_gpu_shaders).
+- SMAA (banjo_renut_smaa, the base's enhancement, 2.3 ms) is not FC4's picture; left on (the user's call).
+- hw39 run: switch_profile_stacks on (1 kHz stack samples of every thread in logs/rex/rex_profile.log, a few fps) for
+  the CPU work; the water probe's skip cycle off.

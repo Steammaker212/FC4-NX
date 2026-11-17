@@ -1142,6 +1142,7 @@ const char *AbName(int target) {
   case 233: return "banjo_deko3d_discard_clears";
   case 234: return "the tile grid's ranges made conservative (banjo_renut_readback_grid_conservative)";
   case 235: return "a fetch range inside an earlier copy read there (banjo_renut_fetch_tails)";
+  case 237: return "FC4's tiled G-buffer resolves handed over whole (banjo_renut_tile_handover)";
   case 236: return "FC4's depth restore copied from its unchanged source depth (banjo_renut_color_to_depth_copy)";
   default: {
     // sasrt-nx (2026-11-08): the GPU round's items (sasrt_gpu_round.h: 90 and up).

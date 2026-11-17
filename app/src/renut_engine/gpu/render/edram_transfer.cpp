@@ -394,6 +394,7 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
   // fc4-nx (2026-11-16, hw37, banjo_renut_color_to_depth_copy): the words are the restore of an unchanged depth target's
   // whole resolve: that target's image, copied (or, the same target, nothing to do).
   if (color->restore_src && RestoreCopyOn()) {
+    const u32 restore_va = color->restore_src->guest_va;  // (restore_src is cleared below)
     const char *why = "";
     const RestoreSource rs = RestoreCopySourceLocked(color, depth, why);
     HostSurface *src = rs.surface;
@@ -434,7 +435,7 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
         RGPU_INFO("[renut] colour to depth into {:08X} ({}x{}, EDRAM {:03X}): the restore of {:08X}'s resolve, "
                   "{} ({} copied from the target, {} from the image kept, {} the same target, {} decoded so far; "
                   "banjo_renut_color_to_depth_copy)", depth->guest_va, depth->width, depth->height,
-                  u32(depth->key & 0xFFF), color->restore_src ? color->restore_src->guest_va : 0u,
+                  u32(depth->key & 0xFFF), restore_va,
                   rs.kept ? "copied from the image kept at the resolve" : src != depth ? "copied from it" : "already there",
                   g_restore_copies, g_restore_kept, g_restore_same, g_restore_not);
       }
@@ -465,7 +466,7 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
     ProbeWordsLocked(s, color);
   static const uint32_t kLabel = gpu_profile::Label("colour to depth");
   // fc4-nx (2026-11-16, hw36): by size in the per-shader breakdown (banjo_renut_diag_gpu_shaders)
-  gpu_profile::Mark(s, gpu_profile::Timed() && banjo::renut_gpu::DiagGpuShadersOn()
+  gpu_profile::Mark(s, gpu_profile::Timed()
                            ? gpu_profile::Label(fmt::format("colour to depth {}x{}", depth->width, depth->height))
                            : kLabel);
   TransitionSurfaceLocked(color, plume::RenderTextureLayout::SHADER_READ);
