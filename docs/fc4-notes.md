@@ -1540,3 +1540,6 @@ the default settings on the base on as they are tuned for accuracy and performan
 - SMAA (banjo_renut_smaa, the base's enhancement, 2.3 ms) is not FC4's picture; left on (the user's call).
 - hw39 run: switch_profile_stacks on (1 kHz stack samples of every thread in logs/rex/rex_profile.log, a few fps) for
   the CPU work; the water probe's skip cycle off.
+- hw38 footage, every frame of the 14 clips: one whole black frame (HUD gone too) at about 01:00:17.6 (clip
+  01:00:20, frame 818), no target release near it (the skip cycle was still on there); the other flagged frames are
+  water splashes. hw39 runs without the skip cycle, so a black frame there is not the probe's.
