@@ -1850,3 +1850,8 @@ the default settings on the base on as they are tuned for accuracy and performan
 - To measure (asked for): run the game, not the shader compiler first, in hw48's area for about 10 minutes (the profile
   lines on): the first minutes draw the hoisted generic variants (hw48: 9.2-9.8 ns/px for the three lighting shaders),
   then the console's own compiles bring back the folded ones (hw48 after 08:19: 5.4-6.3).
+- hw48d (the GPU round's hw49 item 6): plume's compile worker rested 9x each async compile at share 10, a draw's own
+  requests included, so the folded variants of the lighting shaders took ~6 minutes (hw48) while their draws ran the
+  generic ones (9-10 ns/px against 5.6). Now a variant a draw asked for (job->background false) rests at most as long
+  as it compiled (share 50); a background thread's (the prebuild's) keeps backgroundCompileShare. make_beta_package.py
+  takes out/shader_override_hw49 (fetchhoist) by default.

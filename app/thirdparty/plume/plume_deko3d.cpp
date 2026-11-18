@@ -2107,13 +2107,19 @@ namespace plume {
                 job->ok = r.ok;
                 job->ownDksh = std::move(r.dksh);
                 job->ownLog = std::move(r.log);
+                const bool jobBackground = job->background;  // hw48d: read before the job goes
                 finishAsync(job);
                 delete job;
                 // banjo-nx (2026-10-23): at most backgroundCompileShare % of the core for background compiles (the
                 // thread cannot go below the game's threads, see compileWorker): a rest in proportion to the compile,
                 // at most 30 s (2026-10-28: was 8 s, which held the share at 20 % or more for 2 s compiles), ended by a
                 // compile a thread waits for (those go ahead of the background ones).
-                const int share = g_deko3dOptions.backgroundCompileShare;
+                // fc4-nx (2026-11-18, hw48d; the GPU round's hw49 finding): a variant a draw asked for (not a background
+                // thread's: the prebuild's) rests at most as long as it compiled (50 % of the core). At 10 % the folded
+                // lighting variants took ~6 minutes to arrive (hw48) and their draws ran the generic ones at 9-10 ns per
+                // pixel against 5.6 meanwhile.
+                const int share = jobBackground ? g_deko3dOptions.backgroundCompileShare
+                                                  : std::max(g_deko3dOptions.backgroundCompileShare, 50);
                 if (share > 0 && share < 100) {
                     const uint64_t t1 = armTicksToNs(armGetSystemTick());
                     const uint64_t rest = std::min<uint64_t>((t1 - t0) * uint64_t(100 - share) / uint64_t(share),
