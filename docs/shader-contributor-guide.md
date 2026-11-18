@@ -43,7 +43,13 @@ pixel and the post-process one from 2.0 to 1.3.
    - `python tools/deko3d_glsl_opt.py --in out/deko3d_shaders/glsl_opt35 --out out/deko3d_shaders/glsl_opt46
      --passes fetchconv` (each fetch's sign, gamma and exponent words become constants of the draw, 950-957, so the
      console's compile folds the conversion to what that draw's texture needs).
-   Build `tools/deko3d_build_tools.sh` first if `out/deko3d_tools` has no uam.
+   - `python tools/deko3d_glsl_opt.py --in out/deko3d_shaders/glsl_opt46 --out out/deko3d_shaders/glsl_opt49
+     --passes fetchhoist` (hw49: each texture fetch moved up past the conversion blocks it does not depend on, so the
+     variant that reads the words at run time, drawn while a draw's own variant compiles, issues its fetches together).
+     A shader whose variants need more registers with it (a step of 8) keeps its glsl_opt46 text.
+   Build `tools/deko3d_build_tools.sh` first if `out/deko3d_tools` has no uam. That uam is a stock build (no
+   `UAM_BANJO_FLAGS`): for counts like the console's, build `app/thirdparty/uam` itself (MSYS2 mingw64 gcc, Ninja) in a
+   scratch folder and point `DIFFTEST_UAM` at it.
 
 ## 2. Find the shaders worth your time
 
@@ -94,6 +100,13 @@ leaves anything else alone. Good targets, from the profiles so far:
    The first run must report every variant `ok`, or mismatches of float rounding only (check the values). The `--break`
    run deliberately breaks the constants and must report MISMATCH for every variant: it proves the test can see a
    difference. `tools/difftest/README.md` explains the harness and its pitfalls.
+4. A pass between two trees (no new constants), every listed variant before against after, with each variant's generic
+   form (the conversion words random, so every conversion path runs):
+
+   ```
+   python tools/difftest/tree_variants.py <before tree> <after tree> variants.txt <HASH,...|@file> 40 --generic
+   python tools/difftest/tree_variants.py <before tree> <after tree> variants.txt <HASH,...|@file> 10 --generic --break
+   ```
 
 ## 5. Test it on the console
 

@@ -44,6 +44,10 @@ shader translator, turned into Python and run on random inputs; the outputs (and
   buffer is found by trying each storage buffer (a shader that fetches its vertex data from memory has the address
   window as well). Results: all four fur shaders 150 / 150; controls (a row read from the wrong slot, a stored row
   1 ulp off) caught.
+- `tree_variants.py` (fc4-nx, 2026-11-18): a pass with no constants of its own, checked between two GLSL trees on the
+  pipeline list's variants (`deko3d_variant_cache.py --export-variants`), each also in its generic form (`--generic`:
+  plume's genericDrops left out, the fetch conversion words random) and with `--break` (the moved fetches read at 1.5
+  times their coordinates: must mismatch). `python tree_variants.py <before> <after> variants.txt <HASH,...|@file> [trials]`.
 - `uam_ops.py`: compiles one GLSL stage with uam and prints its instruction / GPR counts and Maxwell opcodes
   (`python uam_ops.py <glsl> frag|vert [N=value ...] [--seq]`).
 

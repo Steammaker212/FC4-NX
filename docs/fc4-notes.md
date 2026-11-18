@@ -1802,3 +1802,44 @@ the default settings on the base on as they are tuned for accuracy and performan
   app sets a quit handler at start (renut_app.h: the window closed on the UI thread), so the compiler quits as a
   player does (OnClosing: the title ended, then the system closes the application). Its rex profile / stderr logs go
   to its own folder (switch/fc4-nx-shaders/logs): harmless.
+
+## hw49 (2026-11-18): where the lighting's GPU time goes, fetches hoisted in the overrides' run-time path
+- The lighting shaders run in two states, all three together (6C05F76B, 610E7809, 0A05D945, per profile block): 9.0-10.5
+  ns/px (hw46 02:08-02:11, all of hw47 04:33-04:38, hw48 08:12-08:18) and 5.1-6.3 (hw46b 03:20-03:28, hw48 08:19-08:21;
+  hw45b's unfolded code 7.3-7.9; hw45 23:36-23:40 drew 8.5-9.4 with its two steps on). hw48 changes state at 08:18:39,
+  the minute its own variants of them (950-957 constant) finished compiling in the background (08:17:51-08:20:42): the
+  slow state is the generic variant (hw47's genericDrops: the words read from SharedConstants), slower than even the
+  code before fetchconv. hw46b was fast from the start: hw46 had compiled the same variants on the drawing thread. In
+  hw47 the draw's own variants never compiled (5 minutes); each async compile, a draw's too, rests 9 times its length
+  (backgroundCompileShare 10: plume_deko3d.cpp compileWorker), about 1.8 s of uam each.
+- Why the generic one is slow: every fetch is followed by its conversion block (`if` on the words), and uam keeps source
+  order and schedules inside a basic block, so the 16 fetches of 6C05F76B's generic variant issue one after another,
+  each after the block before it: 16 texture latencies in a row per warp (the decompile: TEXS at 5, 70, 200, 330, 464,
+  517, then the shadow taps each between two SYNCs). Its own variant has one block: the 6 G-buffer fetches issue
+  together, then the 9 shadow taps.
+- The folded variants are not ALU-bound any more: 6C05F76B's own variant is 507 instructions, 59 GPRs, 16 fetches (2.6
+  ns/px if it issued an instruction a lane a cycle at 768 MHz; measured 5.6). Register caps (UAM_BANJO_MAX_GPR, the
+  console's uam source): 56 spills 512-1536 bytes a warp, 48 1.5-3 KB, so occupancy is not for free (sasrt-nx measured
+  caps slower). The PWL gamma decode is 16 instructions a channel; an exact rewrite with float compares instead of
+  selects is 17: left alone. The PC uam in out/deko3d_tools is a stock build (no UAM_BANJO_FLAGS strings);
+  app/thirdparty/uam built with MSYS2 mingw64 gcc in a scratch folder gives the same counts for these shaders and
+  honours UAM_BANJO_MAX_GPR.
+- Pass fetchhoist (tools/deko3d_glsl_opt.py, not in the default): each top-level `T _n = texture*(dk_tex_bK, ...);` of
+  main() moves up past the statements and blocks before it that assign or declare nothing it reads and hold no discard /
+  return / output write. 6C05F76B's generic variant: the 5 screen-space G-buffer fetches issue together at the start,
+  the 9 shadow taps and the size query together; 1572 -> 1564 instructions, 58 GPRs both; its own variant 507 / 59
+  unchanged. glsl_opt46 -> out/deko3d_shaders/glsl_opt49 (4,695 of 5,262 pixel shaders change; 58 of the 73 overrides).
+  Every listed variant of the overrides and its generic form, console-source uam: instructions -0.8 % (own) and -0.9 %
+  (generic), no scratch; 5 shaders need a step of 8 registers more in some variant (10AB85EA, 4028C59B, C93EFBA9,
+  D2594A37, E3DCF3E1: they keep the hw46 text), so 53 change.
+- Checks: tools/difftest/tree_variants.py (glsl_opt46 against glsl_opt49 on the pipeline list's variants, each also in
+  its generic form with random conversion words; shtool against _tools/ryujinx-fork/build, console-source uam,
+  DIFFTEST_FLAGS 1471; sin / cos added to the harness): 566 of 566 bit-exact over 40 trials; --break (the moved fetches
+  at 1.5 times their coordinates) caught 509 of 566 (the 57 others: variants where the moved fetch reaches no output in
+  12 trials, most of them discarded by the random alpha-test words; every variant with real 950-957 constants caught).
+- Shipped: out/shader_override_hw49 (game-derived, not in git: hw46's 74 with the 53 hoisted) -> the SD's
+  shader_override/; the list (banjo_renut_shader_overrides) is unchanged. The new texts are new cache keys: the console
+  compiles those shaders' variants again, and until then draws their generic variants, now hoisted.
+- To measure (asked for): run the game, not the shader compiler first, in hw48's area for about 10 minutes (the profile
+  lines on): the first minutes draw the hoisted generic variants (hw48: 9.2-9.8 ns/px for the three lighting shaders),
+  then the console's own compiles bring back the folded ones (hw48 after 08:19: 5.4-6.3).

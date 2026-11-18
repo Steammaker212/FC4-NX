@@ -3204,6 +3204,157 @@ def pass_clamp7e3(text):
     return insert_globals(insert_before_main(text, CLAMP7E3_FN), CLAMP7E3_DECL)
 
 
+# ---------------------------------------------------------------------------------------------------------------------
+# pass: fetchhoist (fc4-nx, 2026-11-18, hw49) — main()'s texture fetches ahead of the conversion blocks before them
+
+HOIST_FETCH_RE = re.compile(r'(?:[biu]?vec[234]|float|int|uint)\s+(_\d+)\s*=\s*(?:texture|textureLod|textureGrad|texelFetch|'
+                            r'textureOffset|textureLodOffset|textureGather)\(\s*dk_tex_b\d+\s*,')
+HOIST_DECL_RE = re.compile(r'\b(?:float|int|uint|bool|[biu]?vec[234]|mat[234])\s+(_\d+)\b')
+HOIST_MORE_ASSIGN_RE = re.compile(r'\b(_\d+)\s*(?:\+\+|--)|(?:\+\+|--)\s*(_\d+)\b|\b(_\d+)\s*\[[^\]]*\](?:\.[xyzw]+)?\s*'
+                                  r'(?:[-+*/%&|^]|<<|>>)?=(?!=)')
+HOIST_BARRIER_RE = re.compile(r'\b(?:discard|return|break|continue)\b|\bout_var_|\bgl_FragDepth\b|\bimage(?:Store|Atomic)|'
+                              r'\batomic|\bbarrier\s*\(|\bmemoryBarrier|\bEmitVertex|^\s*#', re.M)
+
+
+def _hoist_items(body):
+    """main()'s top-level statements as (start, end) spans: a simple statement up to its ';', or an if / else chain,
+    loop, do-while or block (with a SPIRV_CROSS_* attribute line before it); None for anything else."""
+    out, i, n = [], 0, len(body)
+
+    def skip_ws(k):
+        while k < n and body[k] in ' \t\n\r':
+            k += 1
+        return k
+
+    def block_end(k):
+        k = skip_ws(k)
+        if k >= n or body[k] != '{':
+            return -1
+        e = matching(body, k, '{', '}')
+        return -1 if e < 0 else e + 1
+
+    while True:
+        i = skip_ws(i)
+        if i >= n:
+            return out
+        s = i
+        if body.startswith('//', i):
+            e = body.find('\n', i)
+            out.append((s, n if e < 0 else e))
+            i = n if e < 0 else e
+            continue
+        m = re.match(r'SPIRV_CROSS_\w+[ \t]*\n', body[i:])
+        if m:
+            i = skip_ws(i + m.end())
+        m = re.match(r'(if|for|while|switch)\s*\(', body[i:])
+        if m:
+            q = matching(body, i + m.end() - 1, '(', ')')
+            e = block_end(q + 1) if q >= 0 else -1
+            if e < 0:
+                return None
+            while m.group(1) == 'if':
+                el = re.match(r'\s*else\b', body[e:])
+                if not el:
+                    break
+                k = skip_ws(e + el.end())
+                if body.startswith('if', k) and re.match(r'if\s*\(', body[k:]):
+                    q = matching(body, body.index('(', k), '(', ')')
+                    if q < 0:
+                        return None
+                    k = q + 1
+                e = block_end(k)
+                if e < 0:
+                    return None
+            out.append((s, e))
+            i = e
+            continue
+        if re.match(r'do\s*\{', body[i:]):
+            e = block_end(i + 2)
+            w = re.match(r'\s*while\s*\([^;]*\)\s*;', body[e:]) if e > 0 else None
+            if not w:
+                return None
+            out.append((s, e + w.end()))
+            i = e + w.end()
+            continue
+        if body[i] == '{':
+            e = block_end(i)
+            if e < 0:
+                return None
+            out.append((s, e))
+            i = e
+            continue
+        depth, j = 0, i
+        while j < n:
+            c = body[j]
+            if c in '([':
+                depth += 1
+            elif c in ')]':
+                depth -= 1
+            elif c == ';' and depth == 0:
+                break
+            elif c in '{}':
+                return None
+            j += 1
+        if j >= n:
+            return None
+        out.append((s, j + 1))
+        i = j + 1
+
+
+def pass_fetchhoist(text):
+    """Renut's fetch is the texture() call, then the conversion block that reads its result: XenosRecomp's signs, gamma
+    and exponent adjust under `if` on the draw's words (pass fetchconv: on constants 950-957, else read from
+    SharedConstants). uam keeps statements in source order and schedules within a basic block, so a shader with N
+    fetches issues each only after the block before it is done: N texture latencies one after another per warp. FC4's
+    lighting shader 6C05F76B (16 fetches) on the console: 9.3 ns a pixel with its words read at run time (the generic
+    variant, hw47/hw48), 5.6 with them constant (one block). Each top-level `T _n = texture*(dk_tex_bK, ...);` of
+    main() moves up past the statements and blocks before it that assign or declare nothing it reads (component and
+    compound assignments counted) and hold no discard / return / output / memory write; then the fetches that need
+    nothing between them issue together and their latencies overlap. Same values: a fetch reads only its coordinates
+    and the sampler, the moved statements only run earlier; it stays in main()'s top level after any discard it
+    followed, so the same pixels run it with the same quad neighbours (implicit derivatives). No constant."""
+    span = main_span(text)
+    if not span:
+        return text
+    a, b = span
+    body = text[a:b]
+    its = _hoist_items(body)
+    if not its:
+        return text
+    texts = [body[x:y] for x, y in its]
+    info = []
+    for t in texts:
+        assigned = set(ASSIGNED_RE.findall(t)) | set(HOIST_DECL_RE.findall(t))
+        for g in HOIST_MORE_ASSIGN_RE.findall(t):
+            assigned |= {v for v in g if v}
+        named = set(re.findall(r'(?<![\w.])([A-Za-z_]\w*)\s*(?:\.[xyzw]+)?\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)', t))
+        info.append((assigned, named, bool(HOIST_BARRIER_RE.search(t))))
+    order = list(range(len(texts)))
+    moved = 0
+    for idx, t in enumerate(texts):
+        m = HOIST_FETCH_RE.match(t)
+        if not m:
+            continue
+        rhs = t[m.end():]
+        reads = set(re.findall(r'\b_\d+\b', rhs))
+        globals_read = set(re.findall(r'(?<![\w.])([A-Za-z]\w*)\b', rhs))
+        pos = order.index(idx)
+        k = pos
+        while k > 0:
+            assigned, named, barrier = info[order[k - 1]]
+            if barrier or (assigned & reads) or (named & globals_read):
+                break
+            k -= 1
+        if k < pos:
+            order.insert(k, order.pop(pos))
+            moved += 1
+    if not moved:
+        return text
+    lead = body[:its[0][0]]
+    indent = lead[lead.rfind('\n') + 1:]
+    return text[:a] + lead + ('\n' + indent).join(texts[o] for o in order) + body[its[-1][1]:] + text[b:]
+
+
 PASSES = [
     ('scalecodes', pass_scalecodes),
     ('scale1', pass_scale1),
@@ -3254,9 +3405,12 @@ PASSES = [
     ('expparts', pass_expparts),  # sasrt-nx (2026-11-09): an EXPERIMENT, constant 945 (0: as before)
     ('clamp7e3', pass_clamp7e3),  # dishonored-nx (2026-10-31; port 106): constant 990, the last pixel pass
     ('invariant', pass_invariant),  # dishonored-nx (2026-10-30; port 100): vertex shaders, no constant
+    ('fetchhoist', pass_fetchhoist),  # fc4-nx (2026-11-18, hw49): last; not in the default (console overrides)
 ]
 # banjo-nx (2026-10-21): scaled targets (648p / 900p): scale1 and fragscale (1x only) are not in the default.
-DEFAULT = ','.join(name for name, _ in PASSES if name not in ('scale1', 'fragscale'))
+# fc4-nx (2026-11-18): fetchhoist neither: it changes every variant's text (the DKSH cache's keys); the console's
+# override shaders take it (glsl_opt46 -> glsl_opt49).
+DEFAULT = ','.join(name for name, _ in PASSES if name not in ('scale1', 'fragscale', 'fetchhoist'))
 
 
 # The passes for one stage only.
