@@ -1036,6 +1036,13 @@ namespace plume {
     void Deko3DSetDedicatedTargets(bool on);
     uint64_t Deko3DReleaseEmptyImageChunks();
     uint32_t Deko3DPendingCompiles();  // fc4-nx (hw48): queued or running uam compiles and cache reads
+    // fc4-nx (2026-11-18, hw50): the variant list (plume_deko3d.cpp): read at the start; the tick (render thread, every
+    // few seconds) appends the variants made since, and with precompile queues the listed ones the cache lacks.
+    struct Deko3DVariantListFiguresOut {
+        uint32_t listed = 0, met = 0, left = 0, queued = 0, cached = 0;
+    };
+    void Deko3DSetVariantListPath(const std::string &path);
+    void Deko3DVariantListTick(bool precompile, Deko3DVariantListFiguresOut *figures = nullptr);
     // sasrt-nx (2026-11-11, the stutter hunt: a dynamic-resolution step made ~33 dedicated blocks in one frame, ~2.5 ms
     // each, and destroyed the old ones two frames later): an emptied dedicated target's block stays, up to this many
     // MB in all, for the next target of its size or up to an eighth smaller; given back with the empty image chunks

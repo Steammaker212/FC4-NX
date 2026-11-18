@@ -2305,11 +2305,19 @@ namespace plume {
              unsigned(e.info[1]), unsigned(e.info[2]), unsigned(e.info[3]), unsigned(e.info[4]), unsigned(e.info[5]),
              unsigned(e.info[6]), unsigned(e.info[7]), submitSerial.load(), completedSerial.load(), pending, waiting,
              lists);
-        // fc4-nx (2026-11-18, hw47): the blocks around the fault address (info[3]:info[2] in hw30-hw46's faults, all
-        // 0x1_00xxxxxx), and the shaders bound last (the present aborts the process right after this).
+        // fc4-nx (2026-11-18, hw47 / hw50): type 1 is an MMU fault. info[0] is the fault's kind (GM20B's
+        // fifo_intr_mmu_fault_info: type in bits 0-3, 0 a PDE fault; client in bits 8-13: 1, 4, 7, 10 are the GPC's
+        // T1 units, the texture reads); the address is info[1]:info[2] (hw48d's play run 0x5_F9EF9000 and compiler
+        // run 0x6_01FE6000, inside the blocks' range; hw30-hw35's info[1] 0: near-null). The other pairings are kept
+        // for comparison. Then the shaders bound last (the present aborts the process right after this).
         if (re == 0) {
+            if (e.type == 1)
+                logf("MMU fault: kind %u (0 PDE, 2 PTE), client 0x%02X (%s), %s", e.info[0] & 0xFu,
+                     (e.info[0] >> 8) & 0x3Fu,
+                     ((e.info[0] >> 8) & 0x3Fu) % 3 == 1 && ((e.info[0] >> 8) & 0x3Fu) < 12 ? "a T1 texture unit" : "other",
+                     (e.info[0] & 0x80u) ? "write" : "read");
+            Deko3DLogBlocksNear((uint64_t(e.info[1]) << 32) | e.info[2]);
             Deko3DLogBlocksNear((uint64_t(e.info[3]) << 32) | e.info[2]);
-            Deko3DLogBlocksNear((uint64_t(e.info[1]) << 32) | e.info[0]);
         }
         if (g_bindTrace)
             logBindTrace();

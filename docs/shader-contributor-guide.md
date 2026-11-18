@@ -142,6 +142,12 @@ shaders, and the shader compiler NRO that compiles them on each tester's console
   (shader hashes and render states, no game data). Testers send theirs; `python tools/merge_pipeline_lists.py
   merged.bin list1.bin list2.bin ...` makes one list of every distinct pipeline, which the next package ships. The
   shader compiler NRO compiles all of it on each console, so areas one tester visited do not hitch for the others.
+- **Which variants the draws ask for (hw50):** every run appends to `switch/fc4-nx/variant_list.txt` one line per
+  shader variant it made (`<shader name>\t<stage>\t<id>=<value>,...`: the constants a draw gave the shader, such as
+  the texture formats fetchconv folds). Testers send theirs; the package ships the union of the lines
+  (`tools/make_beta_package.py --variants a.txt --variants b.txt`). The shader compiler NRO builds each listed variant
+  the cache lacks once a level has loaded its shader, so a new override package does not leave the first play
+  session on the slower generic variants (hw48d: 200 compiles in the play NRO, 10-20 fps).
 - **Which shaders cost the most where:** testers' `fc4.log` with the per-shader profile on (step 2) go through
   `tools/gpu_profile_shaders.py`; the heaviest shaders across everyone's areas are the next ones to work on.
 - **The faster shaders themselves:** recipes and hashes (step 6); the maintainer folds them into the package.

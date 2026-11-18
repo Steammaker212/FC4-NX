@@ -981,6 +981,10 @@ namespace {
 // is missing or from another version.
 std::vector<std::unique_ptr<Job>> LoadList() {
   std::vector<std::unique_ptr<Job>> jobs;
+#if defined(PLUME_DEKO3D)
+  // hw50: the variant list with it, before any level's shaders are made (they are matched to it as they are met).
+  plume::Deko3DSetVariantListPath(banjo::renut_gpu::NextToExecutable("variant_list.txt").string());
+#endif
   const std::filesystem::path path = banjo::renut_gpu::NextToExecutable(REXCVAR_GET(renut_pipeline_list));
   std::ifstream in(path, std::ios::binary);
   if (!in)
@@ -1611,9 +1615,15 @@ void ReleaseIdlePrebuiltPipelines() {
 
 void ShaderCompilerTick() {
 #if defined(PLUME_DEKO3D)
-  if (!banjo::renut_gpu::ShaderCompilerMode())
-    return;
-  static int64_t next_ms = 0, started_ms = 0;
+  // hw50: the variant list in both NROs: read once, new variants appended every 10 s (5 s in the compiler, which also
+  // queues the listed variants its cache lacks).
+  static bool variant_list_read = false;
+  if (!variant_list_read) {
+    variant_list_read = true;
+    plume::Deko3DSetVariantListPath(banjo::renut_gpu::NextToExecutable("variant_list.txt").string());
+  }
+  const bool compiler = banjo::renut_gpu::ShaderCompilerMode();
+  static int64_t next_ms = 0, started_ms = 0, next_status_ms = 0;
   static bool list_done_logged = false;
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now().time_since_epoch())
@@ -1622,7 +1632,12 @@ void ShaderCompilerTick() {
     started_ms = now;
   if (now < next_ms)
     return;
-  next_ms = now + 10000;
+  next_ms = now + (compiler ? 5000 : 10000);
+  plume::Deko3DVariantListFiguresOut variants;
+  plume::Deko3DVariantListTick(compiler, &variants);
+  if (!compiler || now < next_status_ms)
+    return;
+  next_status_ms = now + 10000;
   size_t listed = 0, done = 0, left = 0, no_shaders = 0;
   {
     std::lock_guard lock(g_prebuild.mutex);
@@ -1639,18 +1654,22 @@ void ShaderCompilerTick() {
   const uint32_t compiles = plume::Deko3DPendingCompiles();
   const plume::Deko3DStats &st = plume::GetDeko3DStats();
   RGPU_INFO("[shader compiler] {:.0f} s: {} of {} listed pipelines built, {} to go, {} waiting for shaders no level "
-            "loaded; {} compiles queued; {} compiled so far, {} read from the cache", double(now - started_ms) / 1000.0,
-            done, listed, left, no_shaders, compiles, uint64_t(st.shaderCompiles), uint64_t(st.shaderCacheHits));
+            "loaded; variants: {} listed, {} of their shaders met, {} to check, {} queued, {} already cached; {} compiles "
+            "queued; {} compiled so far, {} read from the cache", double(now - started_ms) / 1000.0,
+            done, listed, left, no_shaders, variants.listed, variants.met, variants.left, variants.queued,
+            variants.cached, compiles, uint64_t(st.shaderCompiles), uint64_t(st.shaderCacheHits));
   // hw48c (the user): the compiler is a playable game that compiles at full speed; it stays open (hw48 / hw48b closed
   // it when the list was done, and std::_Exit's way faulted). Its state beside its NRO, every 10 s.
-  const bool list_done = listed && !left && !compiles && now - started_ms > 60000;
+  const bool list_done = listed && !left && !compiles && !variants.left && now - started_ms > 60000;
   const std::filesystem::path own = rex::filesystem::GetExecutablePath().parent_path() / "shader_compiler_status.txt";
   if (FILE *f = std::fopen(own.string().c_str(), "wb")) {
-    std::fprintf(f, "%s\n%zu of %zu listed pipelines built (%zu wait for shaders no level loaded); %u compiles queued; "
+    std::fprintf(f, "%s\n%zu of %zu listed pipelines built (%zu wait for shaders no level loaded); %u of %u listed "
+                 "variants met (the rest need their area loaded), %u compiled now, %u already cached; %u compiles queued; "
                  "%llu shaders compiled and %llu read from the cache in %.0f s of this session.\n",
-                 list_done ? "The pipeline list is done: new areas you visit compile as you play."
-                           : "Compiling the pipeline list.",
-                 done, listed, no_shaders, compiles, static_cast<unsigned long long>(st.shaderCompiles),
+                 list_done ? "The pipeline and variant lists are done: new areas you visit compile as you play."
+                           : "Compiling the pipeline and variant lists.",
+                 done, listed, no_shaders, variants.met, variants.listed, variants.queued, variants.cached, compiles,
+                 static_cast<unsigned long long>(st.shaderCompiles),
                  static_cast<unsigned long long>(st.shaderCacheHits), double(now - started_ms) / 1000.0);
     std::fclose(f);
   }

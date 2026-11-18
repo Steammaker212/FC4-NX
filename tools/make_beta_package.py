@@ -9,6 +9,8 @@ Makes <out>/fc4-nx-beta-<date>/switch/ with
   fc4-nx/deko3d_glsl.bin          the shader package (from --sd)
   fc4-nx/shader_override/         the optimised shaders (banjo_renut_shader_overrides; from --overrides)
   fc4-nx/pipeline_list.bin        every pipeline the merged lists name (tools/merge_pipeline_lists.py)
+  fc4-nx/variant_list.txt         every shader variant the merged lists name (hw50: the variants draws asked for, which
+                                  the compiler NRO builds; lines of shader names and numbers, merged as a set)
   fc4-nx/deko3d_shaders.bin       the maintainer console's compiled shader cache (--sd; compiled on a Switch by the
                                   game's own uam, so it runs from the first start without compiling; --no-cache: left out)
   fc4-nx-shaders/fc4-nx-shaders.nro  the same NRO named "Far Cry 4 shader compiler" in hbmenu, with
@@ -84,9 +86,15 @@ for f in sorted(os.listdir(a.overrides)):
 lists = a.list or [os.path.join(a.sd, 'pipeline_list.bin')]
 subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'merge_pipeline_lists.py'),
                 os.path.join(game, 'pipeline_list.bin'), *lists], check=True)
+lines = set()
+for v in a.variants or [os.path.join(a.sd, 'variant_list.txt')]:
+    if os.path.exists(v):
+        lines.update(l for l in open(v, encoding='utf-8', newline='').read().splitlines() if l.count('\t') == 2)
+open(os.path.join(game, 'variant_list.txt'), 'w', encoding='utf-8', newline='\n').write(
+    ''.join(l + '\n' for l in sorted(lines)))
 for f in ('LICENSE', 'THIRD_PARTY_NOTICES.md'):
     shutil.copy2(os.path.join(ROOT, f), os.path.join(pkg, f))
 shutil.copy2(os.path.join(ROOT, 'docs', 'beta-readme.txt'), os.path.join(pkg, 'README-BETA.txt'))
-print(f'{pkg}: game NRO, compiler NRO, {n} override shaders')
+print(f'{pkg}: game NRO, compiler NRO, {n} override shaders, {len(lines)} listed variants')
 if a.zip:
     print(shutil.make_archive(pkg, 'zip', pkg))

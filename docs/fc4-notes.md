@@ -1869,3 +1869,29 @@ the default settings on the base on as they are tuned for accuracy and performan
   against own): 1347 / 594 instructions, 1578 / 831, 1601 / 660, 995 / 379; registers 70 / 68, 71 / 70, 70 / 70,
   46 / 42. The cure is the draws' own variants compiled before the area (hw50's variant_list.txt); what their folded
   variants cost there is not measured yet.
+
+## Console run hw48d (2026-11-18 11:11-11:20): both NROs faulted; a cold cache for hw49's overrides; hw50
+- out/switch_runs/hw48d (play 11:11-11:16, compiler 11:16-11:20; 13 captures, 14 earlier ones in album/early08).
+  Both ended in 2359-0001: the GPU channel failed (dkQueueSubmitCommands / dkQueuePresentImage aborted after it).
+  Error info type 1 (MMU fault): play 00000400 00000005 F9EF9000 00000001, compiler 00000A00 00000006 01FE6000 00000001.
+  info[0] is the fault's kind (fifo_intr_mmu_fault_info: type 0, a PDE fault; client 4 / 0xA, GPC T1 units: texture
+  reads; hw30-hw46's 0x100, 0x700, 0xA00 the same units). The address is most likely info[1]:info[2] (0x5_F9EF9000,
+  0x6_01FE6000, inside the blocks' GPU range; hw30-35's info[1] 0: near-null). hw47's lookup used other pairings, so
+  the blocks around these were not logged.
+- Every fault came in a run that loaded shader code while drawing: hw46 360 compiles, hw48d's play run 200 (1918 cache
+  reads), the compiler NRO at full speed; hw46b (54) and hw47 (113) did not fault. plume bump-allocates programs in
+  GPU-cached code blocks at DK_SHADER_CODE_ALIGNMENT (0x100) after the one before, and invalidates the shader cache
+  (not L2) before the next draw; the GPU prefetches up to DK_SHADER_CODE_UNUSABLE_SIZE (1 KiB) past a program's end,
+  so a program written there could be fetched from lines cached before it was written: stale code, texture reads at
+  stray addresses.
+- Frame rate: the SD had hw49's overrides (fetchhoist, new text) but a cache compiled for hw46's, so every variant
+  compiled again in the play NRO: 200 compiles (avg 858 ms), 6,146 draws on the generic variants, 15 draw waits
+  (12.9 s); 10-20 fps, render thread 35-87 ms (the compile thread at up to 50 % of core 2 moves game threads onto
+  core 1), GPU 50-68 ms. The tail (11:14:30-11:16:15, compiles done, a heavier area than hw47's): GPU 52 ms; main
+  pass 30.3 ms (50D2DE53 3.0, 77D26809 2.6 at 20 ns/px, 5ACAF337 2.5, 6C05F76B 2.4 at 5.3: folded, 86AF0088 2.4),
+  1280x720 passes 5.3, colour resolves 5.0, depth resolves 2.1, colour to depth 2.2.
+- hw50: (1) each program starts 1.25 KiB past the end of the one before (plume loadCode); (2) the fault's kind and the
+  blocks around info[1]:info[2] are logged; (3) variant_list.txt beside the pipeline list: every variant a run makes
+  (shader name, stage, the constants that differ from its defaults) is appended every 10 s; the shader compiler NRO
+  queues each listed variant whose shader a level has loaded and the cache lacks (Deko3DVariantListTick, every 5 s,
+  48 a tick), and its status file counts them. The package ships the union of testers' lists.

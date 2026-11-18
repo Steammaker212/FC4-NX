@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <malloc.h>
+#include <unordered_set>  // fc4-nx (hw50): the variant list
 #include <unistd.h>
 
 #include <uam_api.h>
@@ -1882,7 +1883,11 @@ namespace plume {
         // Variants already looked up (spec values -> variant), so a pipeline does not hash the text again.
         std::mutex mutex;
         std::unordered_map<uint64_t, const DkShader *> known;
+        std::atomic<bool> listChecked{false};  // fc4-nx (hw50): looked up in the variant list's waiting names once
     };
+
+    static void variantListMet(Deko3DShaderImpl *shader);  // fc4-nx (hw50): the variant list, below loadVariant
+    static void variantListRecord(const std::string &name, DkStage stage, const std::string &defines);
 
     std::unique_ptr<RenderShader> Deko3DDevice::createShader(const void *data, uint64_t size, const char *, RenderShaderFormat format) {
         if (format != RenderShaderFormat::DEKO3D || data == nullptr || size < sizeof(Deko3DShaderBlob)) {
@@ -2416,7 +2421,17 @@ namespace plume {
         }
         std::lock_guard<std::mutex> lock(codeMutex);
         const uint32_t size = uint32_t(dksh.size());
-        if (codeBlocks.empty() || alignUp(codeBlocks.back().second, DK_SHADER_CODE_ALIGNMENT) + size > CodeBlockSize - DK_SHADER_CODE_UNUSABLE_SIZE) {
+        // fc4-nx (2026-11-18, hw50): each program starts past the GPU's instruction prefetch of the one before it
+        // (DK_SHADER_CODE_UNUSABLE_SIZE, 1 KiB, the prefetch past a program's end) and a line more. The code memory is
+        // GPU-cached: a program written right after one the GPU ran (DK_SHADER_CODE_ALIGNMENT only) could be read from
+        // the lines the prefetch had cached before it was written, and the shader-cache invalidate does not drop L2.
+        // Stale code issues texture reads at stray addresses: every GPU fault since hw30 (T1, the texture unit, a PDE
+        // fault) came in runs that loaded code while drawing (hw46 360 compiles, hw48d 200 and its compiler NRO; hw46b
+        // and hw47, 54 and 113, none).
+        auto codeStart = [](uint32_t used) -> uint32_t {
+            return used ? alignUp(used + DK_SHADER_CODE_UNUSABLE_SIZE + DK_SHADER_CODE_ALIGNMENT, DK_SHADER_CODE_ALIGNMENT) : 0u;
+        };
+        if (codeBlocks.empty() || codeStart(codeBlocks.back().second) + size > CodeBlockSize - DK_SHADER_CODE_UNUSABLE_SIZE) {
             if (size > CodeBlockSize - DK_SHADER_CODE_UNUSABLE_SIZE) {
                 logf("shader %s: %u bytes of DKSH do not fit a code block", what, size);
                 return false;
@@ -2428,7 +2443,7 @@ namespace plume {
             logf("shader code: block %zu (16 MiB)", codeBlocks.size());
         }
         auto &cb = codeBlocks.back();
-        const uint32_t at = alignUp(cb.second, DK_SHADER_CODE_ALIGNMENT);
+        const uint32_t at = codeStart(cb.second);
         memcpy(static_cast<uint8_t *>(dkMemBlockGetCpuAddr(cb.first)) + at, dksh.data(), size);
         // sasrt-nx (2026-11-09, Deko3DOptions::expSphStoreBits): an EXPERIMENT on a vertex program's header bits
         if (g_deko3dOptions.expSphStoreBits) {
@@ -2544,6 +2559,8 @@ namespace plume {
             pending->key = 0;
         uint64_t *pendingKey = pending ? &pending->key : nullptr;
         Deko3DShaderImpl *shader = const_cast<Deko3DShaderImpl *>(static_cast<const Deko3DShaderImpl *>(base));
+        if (!shader->listChecked.load(std::memory_order_relaxed) && !shader->listChecked.exchange(true))
+            variantListMet(shader);  // fc4-nx (hw50)
         // The constants this shader has whose value differs from its default, by id.
         std::string defines;
         uint64_t specKey = 0xcbf29ce484222325ull;
@@ -2611,6 +2628,8 @@ namespace plume {
                 variant = it->second.get();
         }
         if (variant == nullptr) {
+            if (!defines.empty())
+                variantListRecord(shader->name, shader->stage, defines);  // fc4-nx (hw50)
             std::vector<uint8_t> dksh;
             bool have = false;
             if (defines.empty() && !shader->defaultDksh.empty()) {
@@ -2689,6 +2708,212 @@ namespace plume {
         if (out == nullptr && droppable)
             return generic();
         return out;
+    }
+
+    // fc4-nx (2026-11-18, hw50): the variant list (variant_list.txt beside the pipeline list). Each shader variant a run
+    // made (the constants a draw gave it that differ from the shader's defaults: texture formats folded by
+    // tools/deko3d_glsl_opt.py's fetchconv, the game's bools) is one line, "<shader name>\t<stage>\t<id>=<value>,...":
+    // shader names and numbers only, no game data. The pipeline list names the pipelines; these are the variants their
+    // draws ask for, which no list had, so a new override package started every console's variants over (hw48d's play
+    // run: 200 compiles, 6,146 draws on the slower generic variant). The shader compiler NRO builds every listed
+    // variant whose shader a level loaded and the cache lacks (Deko3DVariantListTick); testers' lists merge as lines.
+    namespace {
+    struct VariantListEntry {
+        std::string name, compact;  // compact: "id=value,..." (the defines, plume's order)
+        std::shared_ptr<const std::string> glsl;  // once a shader of the name was met
+        DkStage stage = DkStage_Vertex;
+        bool done = false;
+    };
+    std::mutex g_vlMutex;
+    std::string g_vlPath, g_vlUnwritten;
+    std::unordered_set<uint64_t> g_vlSeen;
+    std::vector<VariantListEntry> g_vlEntries;
+    std::unordered_map<std::string, std::vector<uint32_t>> g_vlWaiting;  // name -> entries without text yet
+    std::atomic<bool> g_vlWaitingAny{false};
+    size_t g_vlNext = 0;
+    uint32_t g_vlQueued = 0, g_vlCached = 0;
+
+    uint64_t vlKey(const std::string &name, const std::string &compact) {
+        std::string k = name;
+        k += '\t';
+        k += compact;
+        return fnv1a64(k.data(), k.size());
+    }
+
+    // plume's defines ("#define SPIRV_CROSS_CONSTANT_ID_<id> <value>u\n" each) <-> "id=value,".
+    std::string vlCompact(const std::string &defines) {
+        static const char kKey[] = "#define SPIRV_CROSS_CONSTANT_ID_";
+        std::string out;
+        size_t at = 0;
+        while ((at = defines.find(kKey, at)) != std::string::npos) {
+            at += sizeof(kKey) - 1;
+            const size_t sp = defines.find(' ', at), e = defines.find('u', sp == std::string::npos ? at : sp);
+            if (sp == std::string::npos || e == std::string::npos)
+                break;
+            out.append(defines, at, sp - at);
+            out += '=';
+            out.append(defines, sp + 1, e - sp - 1);
+            out += ',';
+            at = e;
+        }
+        return out;
+    }
+
+    std::string vlDefines(const std::string &compact) {
+        std::string out;
+        size_t at = 0;
+        while (at < compact.size()) {
+            const size_t eq = compact.find('=', at), comma = compact.find(',', at);
+            if (eq == std::string::npos || comma == std::string::npos || eq > comma)
+                break;
+            out += "#define SPIRV_CROSS_CONSTANT_ID_";
+            out.append(compact, at, eq - at);
+            out += ' ';
+            out.append(compact, eq + 1, comma - eq - 1);
+            out += "u\n";
+            at = comma + 1;
+        }
+        return out;
+    }
+    }  // namespace
+
+    void Deko3DSetVariantListPath(const std::string &path) {
+        std::lock_guard<std::mutex> lock(g_vlMutex);
+        if (!g_vlPath.empty())
+            return;  // read once (the pipeline list's load, or the first tick)
+        g_vlPath = path;
+        FILE *f = std::fopen(path.c_str(), "rb");
+        if (!f) {
+            logf("variant list: %s not there yet (each variant made is added)", path.c_str());
+            return;
+        }
+        char line[2048];
+        uint32_t read = 0;
+        while (std::fgets(line, sizeof(line), f)) {
+            std::string s(line);
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
+                s.pop_back();
+            const size_t t1 = s.find('\t'), t2 = t1 == std::string::npos ? t1 : s.find('\t', t1 + 1);
+            if (t2 == std::string::npos)
+                continue;
+            VariantListEntry e;
+            e.name = s.substr(0, t1);
+            e.stage = DkStage(std::atoi(s.c_str() + t1 + 1));
+            e.compact = s.substr(t2 + 1);
+            if (e.name.empty() || e.compact.empty() || !g_vlSeen.insert(vlKey(e.name, e.compact)).second)
+                continue;
+            g_vlWaiting[e.name].push_back(uint32_t(g_vlEntries.size()));
+            g_vlEntries.push_back(std::move(e));
+            ++read;
+        }
+        std::fclose(f);
+        g_vlWaitingAny.store(!g_vlWaiting.empty(), std::memory_order_relaxed);
+        logf("variant list: %u variants of %zu shaders read from %s", read, g_vlWaiting.size(), path.c_str());
+    }
+
+    static void variantListMet(Deko3DShaderImpl *shader) {
+        if (!g_vlWaitingAny.load(std::memory_order_relaxed) || shader->name.empty() || !shader->glsl)
+            return;
+        std::lock_guard<std::mutex> lock(g_vlMutex);
+        auto it = g_vlWaiting.find(shader->name);
+        if (it == g_vlWaiting.end())
+            return;
+        for (uint32_t i : it->second) {
+            g_vlEntries[i].glsl = shader->glsl;
+            g_vlEntries[i].stage = shader->stage;
+        }
+        g_vlWaiting.erase(it);
+        g_vlWaitingAny.store(!g_vlWaiting.empty(), std::memory_order_relaxed);
+    }
+
+    static void variantListRecord(const std::string &name, DkStage stage, const std::string &defines) {
+        if (name.empty())
+            return;
+        const std::string compact = vlCompact(defines);
+        if (compact.empty())
+            return;
+        std::lock_guard<std::mutex> lock(g_vlMutex);
+        if (g_vlPath.empty() || !g_vlSeen.insert(vlKey(name, compact)).second)
+            return;
+        char head[16];
+        snprintf(head, sizeof(head), "\t%u\t", unsigned(stage));
+        g_vlUnwritten += name;
+        g_vlUnwritten += head;
+        g_vlUnwritten += compact;
+        g_vlUnwritten += '\n';
+    }
+
+    void Deko3DVariantListTick(bool precompile, Deko3DVariantListFiguresOut *figures) {
+        std::vector<Deko3DVariantRequest> requests;
+        {
+            std::lock_guard<std::mutex> lock(g_vlMutex);
+            if (!g_vlUnwritten.empty() && !g_vlPath.empty()) {
+                if (FILE *f = std::fopen(g_vlPath.c_str(), "ab")) {
+                    std::fwrite(g_vlUnwritten.data(), 1, g_vlUnwritten.size(), f);
+                    std::fclose(f);
+                }
+                g_vlUnwritten.clear();
+            }
+            Deko3DDevice *d = g_imageDevice;
+            if (precompile && d) {
+                // A few dozen a tick (the uam thread does about one a second; the background queue's cap is 256).
+                for (size_t n = 0; n < g_vlEntries.size() && requests.size() < 48; ++n) {
+                    VariantListEntry &e = g_vlEntries[(g_vlNext + n) % g_vlEntries.size()];
+                    if (e.done || !e.glsl)
+                        continue;
+                    const std::string defines = vlDefines(e.compact);
+                    const std::string &glsl = *e.glsl;
+                    const size_t nl = glsl.find('\n');
+                    std::string source;
+                    if (nl == std::string::npos || defines.empty()) {
+                        source = glsl;
+                    } else {
+                        source.reserve(glsl.size() + defines.size());
+                        source.append(glsl, 0, nl + 1);
+                        source += defines;
+                        source.append(glsl, nl + 1, std::string::npos);
+                    }
+                    const uint64_t key = fnv1a64(source.data(), source.size());
+                    e.done = true;
+                    bool have = false;
+                    {
+                        std::lock_guard<std::mutex> v(d->variantMutex);
+                        have = d->variants.count(key) != 0;
+                    }
+                    if (have || (g_cacheContains && g_cacheContains(key))) {
+                        ++g_vlCached;
+                        continue;
+                    }
+                    Deko3DVariantRequest r;
+                    r.key = key;
+                    r.glsl = e.glsl;
+                    r.defines = defines;
+                    r.stage = e.stage;
+                    r.name = e.name;
+                    requests.push_back(std::move(r));
+                }
+                g_vlNext = g_vlEntries.empty() ? 0 : (g_vlNext + 48) % g_vlEntries.size();
+            }
+        }
+        if (Deko3DDevice *d = g_imageDevice) {
+            for (const Deko3DVariantRequest &r : requests) {
+                if (d->queueAsync(r, true))
+                    ++g_vlQueued;  // (the render thread only: the one tick)
+            }
+        }
+        if (figures) {
+            std::lock_guard<std::mutex> lock(g_vlMutex);
+            figures->listed = uint32_t(g_vlEntries.size());
+            uint32_t met = 0, left = 0;
+            for (const VariantListEntry &e : g_vlEntries) {
+                met += e.glsl ? 1 : 0;
+                left += (e.glsl && !e.done) ? 1 : 0;
+            }
+            figures->met = met;
+            figures->left = left;
+            figures->queued = g_vlQueued;
+            figures->cached = g_vlCached;
+        }
     }
 
     // ---- samplers
