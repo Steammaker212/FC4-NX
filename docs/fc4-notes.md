@@ -1855,3 +1855,17 @@ the default settings on the base on as they are tuned for accuracy and performan
   generic ones (9-10 ns/px against 5.6). Now a variant a draw asked for (job->background false) rests at most as long
   as it compiled (share 50); a background thread's (the prebuild's) keeps backgroundCompileShare. make_beta_package.py
   takes out/shader_override_hw49 (fetchhoist) by default.
+- Measured in hw48d's two runs (out/switch_runs/hw48d, a cold cache for the hoisted texts): the lighting shaders' own
+  variants (950-957) compiled in neither (their run-time variant lines: the prebuild's base and {926, 990}, 11:11:39-57;
+  the second run read those from the cache), so every lighting draw ran a variant that reads the words at run time, now
+  hoisted. Per profile block (11:13:40-11:20:30, both areas): 6C05F76B 4.9-5.4 ns/px, 610E7809 5.6-6.1, 0A05D945
+  5.2-5.7, against 9.0-10.5 for the same variants unhoisted (hw46, hw47, hw48 08:12-08:18) and 5.1-6.3 folded (hw46b,
+  hw48 after 08:19). The run-time path now costs what the folded one does: about 4 ns/px less on ~0.8 Mpx a frame,
+  ~3 ms a frame wherever a draw's own variant is not compiled yet (every tester's first visit). The folded code is
+  unchanged, so the steady state is as before. (hw48d's section calls the tail's 6C05F76B folded: it was this variant.)
+- Not helped by the hoist: 77D26809, B00E34F2, F1B3AED6 and 5ACAF337 in hw48d's heavier area (11:13:40-11:16:10) at
+  15-24, 15-23, 20-25 and 8.2-8.6 ns/px ran their generic variants too (their own compiled only in the second run,
+  11:17:15-37, 5ACAF337's in neither). There the run-time conversion is ALU, not latency (console-source uam, generic
+  against own): 1347 / 594 instructions, 1578 / 831, 1601 / 660, 995 / 379; registers 70 / 68, 71 / 70, 70 / 70,
+  46 / 42. The cure is the draws' own variants compiled before the area (hw50's variant_list.txt); what their folded
+  variants cost there is not measured yet.
