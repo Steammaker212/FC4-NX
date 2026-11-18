@@ -1690,3 +1690,19 @@ the default settings on the base on as they are tuned for accuracy and performan
   at /switch/sphaira/sphaira.nro (the April copy kept as sphaira.nro.bak) for an on-console NSP forwarder.
 - SD toml for hw44: stacks, water probe, VS split, barrier census, VS draws probe and the A/B cycle off (per-shader GPU
   profile every 30 s and logging stay).
+
+## Console run hw44 (2026-11-17) and hw45: the render thread's first split, the texture thrash
+- The user: tested hw44 (16 clips; the 22:23 crash report and the 22:27 clip are another NRO, ftpd), wants the render
+  rewrite before the beta so the beta tests it. hw44 (20:12-20:17): 15-20 fps, render thread 17-57 ms, GPU 41-56;
+  the VS override loaded; PS 1CBF5202 1.69 ms for 71.7 draws (23.6 us a draw; hw43 38.9 us in the same area).
+- Texture thrash: FC4's banjo_renut_textures_reserve_mb 768 is above the whole budget left in play (266 MB of ~790),
+  so EvictColdTexturesLocked was always in its urgent mode (left < reserve / 2) and released every texture not bound
+  for 8 frames: 500-1450 every 10 s, made again from guest memory when next bound (texture uploads 900-1900 a second).
+  The heap and the GPU region had 300-430 MB free (sasrt_memory_governor low mark 256, critical 128). hw45:
+  banjo_renut_texture_urgency_by_heap (A/B 239): 8 frames only when the governor reads critical, 30 when low, else 120.
+- banjo_renut_parallel_fills (A/B 240; worker core banjo_renut_parallel_fills_core 2, priority 0x2D): the first step of
+  the render thread's split: a kick's vertex conversions and fetch copies (64 KB or more) cut into 32 KB pieces taken by
+  the render thread and the worker; uncommitted ranges keep the serial path; TrackConvertedStream after them in order.
+  The SD toml's A/B for hw45: "240" (off 5 s, on 5 s) to measure it.
+- The render-thread rewrite in steps, each tested on the console: (1) hw45 fills; (2) the texture reads (ReadLevel's
+  untiling) on the worker; (3) per-draw state work.

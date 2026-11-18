@@ -1142,6 +1142,8 @@ const char *AbName(int target) {
   case 233: return "banjo_deko3d_discard_clears";
   case 234: return "the tile grid's ranges made conservative (banjo_renut_readback_grid_conservative)";
   case 235: return "a fetch range inside an earlier copy read there (banjo_renut_fetch_tails)";
+  case 240: return "a kick's vertex conversions and fetch copies shared with a worker core (banjo_renut_parallel_fills)";
+  case 239: return "idle textures released after 8 frames only when the heap is critical (banjo_renut_texture_urgency_by_heap)";
   case 238: return "FC4's depth restore draw left out when the kept image restores it (banjo_renut_restore_skip_draw)";
   case 237: return "FC4's tiled G-buffer resolves handed over whole (banjo_renut_tile_handover)";
   case 236: return "FC4's depth restore copied from its unchanged source depth (banjo_renut_color_to_depth_copy)";
@@ -2387,6 +2389,27 @@ uint32_t PrebuildWorkers(uint32_t renut_count) {
   return renut_count;
 #endif
 }
+
+REXCVAR_DEFINE_BOOL(banjo_renut_texture_urgency_by_heap, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-17, hw45, A/B 239): banjo_renut_memory_policy releases idle textures after 8 frames "
+                    "only when sasrt_memory_governor finds the heap critical (30 when low, else 120), not whenever the "
+                    "budget left is under half of banjo_renut_textures_reserve_mb (always so with FC4's 768 MB)");
+bool TextureUrgencyByHeapOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_texture_urgency_by_heap);
+  return on && g_ab_off.load(std::memory_order_relaxed) != 239;
+}
+REXCVAR_DEFINE_BOOL(banjo_renut_parallel_fills, true, "Banjo/Renut",
+                    "fc4-nx (2026-11-17, hw45, A/B 240): the vertex conversions and fetch copies of a kick "
+                    "(FlushVertexFillsLocked) shared with a worker on banjo_renut_parallel_fills_core when they are "
+                    "64 KB or more: the same bytes into the same places, done before the list is submitted");
+REXCVAR_DEFINE_INT32(banjo_renut_parallel_fills_core, 2, "Banjo/Renut",
+                     "banjo_renut_parallel_fills: the worker's core (-1: not pinned)")
+    .range(-1, 2);
+bool ParallelFillsOn() {
+  static const bool on = REXCVAR_GET(banjo_renut_parallel_fills);
+  return on && g_ab_off.load(std::memory_order_relaxed) != 240;
+}
+int ParallelFillsCore() { return REXCVAR_GET(banjo_renut_parallel_fills_core); }
 
 void StartLongLivedThread(void (*fn)(), size_t stack_bytes) {
 #if REX_PLATFORM_SWITCH

@@ -109,6 +109,9 @@ std::filesystem::path NextToExecutable(const std::string &path);
 // Starts 'fn' on a thread that is never joined: a std::thread elsewhere, a pthread with 'stack_bytes' of stack on the
 // Switch (std::thread::detach throws there, and std::thread cannot choose its stack).
 void StartLongLivedThread(void (*fn)(), size_t stack_bytes);
+bool TextureUrgencyByHeapOn();  // fc4-nx (2026-11-17, hw45): banjo_renut_texture_urgency_by_heap and its A/B (239)
+bool ParallelFillsOn();         // fc4-nx (2026-11-17, hw45): banjo_renut_parallel_fills and its A/B (240)
+int ParallelFillsCore();
 
 // On the render thread, as it starts (backend/render_thread.cpp).
 void OnRenderThreadStart();

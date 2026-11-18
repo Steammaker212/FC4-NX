@@ -1298,8 +1298,21 @@ void EvictColdTexturesLocked(uint64_t reserve) {
     if (left >= reserve && !low)
       return;
   }
-  const uint64_t cold_frames =
-      !slots && (left < reserve / 2 || (low && banjo::renut_gpu::MemoryCritical())) ? kColdFramesUrgent : kColdFrames;
+  // fc4-nx (2026-11-17, hw45, banjo_renut_texture_urgency_by_heap, A/B 239): how soon an idle texture goes is decided by
+  // the memory the heap and the GPU region really have (sasrt_memory_governor): FC4's reserve (768 MB) is above the whole
+  // budget left in play (hw44: 266 MB left of ~790, the heap and region 300-430 MB free), so "under half the reserve"
+  // held all the time and every texture not bound for 8 frames went (50-145 a second, made again when next bound: the
+  // render thread's ReadLevel, memory blocks and frees, the copy engine's uploads). Now: 8 frames when critical, 30 when
+  // low, else 120. The off half: as before.
+  uint64_t cold_frames;
+  if (banjo::renut_gpu::TextureUrgencyByHeapOn())
+    cold_frames = slots                                 ? kColdFrames
+                  : banjo::renut_gpu::MemoryCritical() ? kColdFramesUrgent
+                  : low                                ? 30
+                                                       : kColdFrames;
+  else
+    cold_frames = !slots && (left < reserve / 2 || (low && banjo::renut_gpu::MemoryCritical())) ? kColdFramesUrgent
+                                                                                               : kColdFrames;
   const bool keep_gpu_written = banjo::renut_gpu::KeepGpuWritten();
   std::vector<u32> cold;
   for (const auto &[va, t] : g_textures) {

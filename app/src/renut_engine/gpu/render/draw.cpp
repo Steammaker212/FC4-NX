@@ -54,6 +54,7 @@ extern "C" char *fake_heap_end;  // libnx: the end of the malloc heap
 #include "renut_engine/gpu/render/vertex_format.h"
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
+#include "me/me_platform_compat.h"  // fc4-nx (2026-11-17, hw45): the parallel fills worker's core and priority
 #include "renut_engine/gpu/sasrt_gpu_round.h"  // sasrt-nx (2026-11-08): the GPU round
 #include "renut_engine/gpu/ultimate.h"
 // renut-ultimate: the host shaders this file makes itself (sasrt-nx's 16-bit fixed-point resolve).
@@ -9840,11 +9841,134 @@ static size_t GuestReadablePrefix(const u8 *p, size_t len) {
   return done;
 }
 
+// fc4-nx (2026-11-17, hw45, banjo_renut_parallel_fills, A/B 240): the render thread's first work on a second core. A
+// kick's vertex conversions and fetch copies (memcpy 10 %, ConvertVertices 6 % of the render thread in hw43's busy
+// area, ~2,100 draws a frame) are cut into pieces of up to 32 KB of guest bytes (a stream by whole vertices: each
+// vertex converts on its own, so a piece makes the bytes the whole call makes there), and the render thread and a
+// worker on banjo_renut_parallel_fills_core take pieces until none is left; the render thread waits for the worker's
+// before the list goes on. Fills with an uncommitted page keep their serial path (the zeros after the first such page),
+// as do kicks under 64 KB. The cache's bookkeeping (TrackConvertedStream) follows on the render thread in the fills'
+// order. The claim word packs the batch's generation, its piece count and the next piece, so a worker that wakes late
+// can only take pieces of the batch published then, and the render thread publishes no batch before the last is done.
+namespace parallel_fills {
+struct Piece {
+  u32 kind;   // 0: a stream fill's vertices [first, first + count); 1: a copy's bytes [first, first + count)
+  u32 index;  // into g_stream_fills / g_copy_fills
+  u32 first, count;
+};
+constexpr size_t kPieceBytes = 32u << 10;
+constexpr size_t kMinBytes = 64u << 10;
+constexpr size_t kMaxPieces = 0xFFF00;
+constexpr int kWorkerPriority = 0x2D;  // just below the render thread (0x2C), above the game's threads (0x3B)
+std::vector<Piece> g_pieces;
+std::vector<u8> g_tracked;         // per stream fill: its bytes were made by pieces (TrackConvertedStream after them)
+std::atomic<uint64_t> g_claim{0};  // generation << 40 | piece count << 20 | next piece
+std::atomic<u32> g_done{0};
+std::mutex g_mutex;
+std::condition_variable g_cv;
+uint64_t g_wake = 0;     // under g_mutex: batches handed to the worker
+bool g_waiting = false;  // under g_mutex
+bool g_started = false;
+uint64_t g_generation = 0;
+std::atomic<uint64_t> g_worker_pieces{0};
+uint64_t g_kicks = 0, g_parallel = 0, g_bytes = 0, g_pieces_run = 0;
+
+void RunPiece(const Piece &p) {
+  if (p.kind == 0) {
+    const PendingStreamFill &f = g_stream_fills[p.index];
+    ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride,
+                    f.guest + size_t(p.first) * f.stride, f.stride, p.count, f.endian,
+                    f.host + size_t(p.first) * f.host_stride);
+  } else {
+    const PendingCopy &c = g_copy_fills[p.index];
+    std::memcpy(c.dst + p.first, c.src + p.first, p.count);
+  }
+}
+
+u32 Drain() {
+  u32 ran = 0;
+  for (;;) {
+    const uint64_t c = g_claim.fetch_add(1, std::memory_order_acq_rel);
+    const u32 count = u32(c >> 20) & 0xFFFFFu, at = u32(c) & 0xFFFFFu;
+    if (at >= count)
+      return ran;
+    RunPiece(g_pieces[at]);
+    ++ran;
+  }
+}
+
+void Worker() {
+#if REX_PLATFORM_SWITCH
+  const int core = banjo::renut_gpu::ParallelFillsCore();
+  const bool priority_ok = RexSwitchSetCurrentThreadPriorityOk(kWorkerPriority);
+  const bool core_ok = core < 0 || RexSwitchPinCurrentThreadToCore(core);
+  RGPU_INFO("[renut] parallel fills worker at priority 0x{:X}{}, {} (banjo_renut_parallel_fills)", kWorkerPriority,
+            priority_ok ? "" : " (NOT accepted)",
+            core < 0 ? std::string("not pinned") : fmt::format("core {}{}", core, core_ok ? "" : " (NOT accepted)"));
+#endif
+  uint64_t seen = 0;
+  for (;;) {
+    {
+      std::unique_lock lock(g_mutex);
+      while (g_wake == seen) {
+        g_waiting = true;
+        g_cv.wait(lock);
+        g_waiting = false;
+      }
+      seen = g_wake;
+    }
+    if (const u32 ran = Drain()) {
+#if defined(__aarch64__)
+      __asm__ __volatile__("dsb sy" ::: "memory");  // its writes (upload memory) complete before the count says so
+#endif
+      g_worker_pieces.fetch_add(ran, std::memory_order_relaxed);
+      g_done.fetch_add(ran, std::memory_order_release);
+    }
+  }
+}
+
+// Runs g_pieces: with the worker when 'share', else here alone.
+void Run(bool share) {
+  const u32 count = u32(g_pieces.size());
+  if (!share) {
+    for (const Piece &p : g_pieces)
+      RunPiece(p);
+    return;
+  }
+  if (!g_started) {
+    g_started = true;
+    banjo::renut_gpu::StartLongLivedThread(&Worker, 256u << 10);
+  }
+  g_generation = (g_generation + 1) & 0xFFFFFFu;
+  g_done.store(0, std::memory_order_relaxed);
+  g_claim.store(g_generation << 40 | uint64_t(count) << 20, std::memory_order_release);
+  {
+    std::lock_guard lock(g_mutex);
+    ++g_wake;
+    if (g_waiting)
+      g_cv.notify_one();
+  }
+  const u32 mine = Drain();
+  for (u32 spins = 0; mine + g_done.load(std::memory_order_acquire) != count; ++spins) {
+    if (spins > 64)
+      std::this_thread::yield();
+  }
+  ++g_parallel;
+}
+}  // namespace parallel_fills
+
 void FlushVertexFillsLocked() {
   ++g_flush_serial;  // banjo-nx: banjo_renut_exact_streams' intervals
   banjo::renut_gpu::CountKick();
   static uint32_t unreadable_logged = 0;  // dishonored-nx (2026-10-30; port 101)
-  for (const PendingStreamFill &f : g_stream_fills) {
+  namespace pf = parallel_fills;
+  const bool parallel = banjo::renut_gpu::ParallelFillsOn();  // fc4-nx (2026-11-17, hw45)
+  pf::g_pieces.clear();
+  if (parallel)
+    pf::g_tracked.assign(g_stream_fills.size(), 0);
+  size_t piece_bytes = 0;
+  for (u32 fill = 0; fill < u32(g_stream_fills.size()); ++fill) {
+    const PendingStreamFill &f = g_stream_fills[fill];
     // dishonored-nx (2026-10-30/31; port 101): a range with an uncommitted page: the vertices before the first such page
     // convert, the rest are zeros, and the stream is not cached.
     const size_t bytes = size_t(f.count) * f.stride;
@@ -9869,10 +9993,53 @@ void FlushVertexFillsLocked() {
       std::memset(f.host + size_t(good) * f.host_stride, 0, size_t(f.count - good) * f.host_stride);
       continue;
     }
-    ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, f.guest, f.stride,
-                    f.count, f.endian, f.host);
-    if (f.cacheable)
-      TrackConvertedStream(f);
+    if (!parallel || !f.count || pf::g_pieces.size() >= pf::kMaxPieces) {
+      ConvertVertices(g_fill_elements.data() + f.first_element, f.element_count, f.host_stride, f.guest, f.stride,
+                      f.count, f.endian, f.host);
+      if (f.cacheable)
+        TrackConvertedStream(f);
+      continue;
+    }
+    const u32 per = u32(std::max<size_t>(1, pf::kPieceBytes / std::max<u32>(f.stride, 1u)));
+    for (u32 first = 0; first < f.count; first += per)
+      pf::g_pieces.push_back({0u, fill, first, std::min(per, f.count - first)});
+    pf::g_tracked[fill] = f.cacheable ? 1 : 0;
+    piece_bytes += bytes;
+  }
+  for (u32 copy = 0; copy < u32(g_copy_fills.size()); ++copy) {
+    const PendingCopy &c = g_copy_fills[copy];
+    // dishonored-nx (2026-10-30/31; port 101): the fetch data copies the same way: the readable part, the rest zeros.
+    const size_t readable = GuestReadablePrefix(c.src, c.size);
+    g_fetch_fill_bytes += c.size;  // banjo-nx (2026-10-27): the 10 s line's
+    if (FetchCensusOn() && readable == c.size) [[unlikely]]
+      FetchCensusCopy(c.src, c.size);  // fc4-nx (2026-11-15, hw33)
+    if (readable < c.size || !parallel || !c.size || pf::g_pieces.size() >= pf::kMaxPieces) {
+      if (readable)
+        std::memcpy(c.dst, c.src, readable);
+      if (readable < c.size) [[unlikely]]
+        std::memset(c.dst + readable, 0, c.size - readable);
+      continue;
+    }
+    for (u32 first = 0; first < c.size; first += u32(pf::kPieceBytes))
+      pf::g_pieces.push_back({1u, copy, first, std::min(u32(pf::kPieceBytes), c.size - first)});
+    piece_bytes += c.size;
+  }
+  if (!pf::g_pieces.empty()) {
+    pf::Run(piece_bytes >= pf::kMinBytes && pf::g_pieces.size() >= 2);
+    // The cache's bookkeeping of the streams the pieces made, in the fills' order, once their bytes are all there.
+    for (u32 fill = 0; fill < u32(g_stream_fills.size()); ++fill)
+      if (pf::g_tracked[fill])
+        TrackConvertedStream(g_stream_fills[fill]);
+    ++pf::g_kicks;
+    pf::g_bytes += piece_bytes;
+    pf::g_pieces_run += pf::g_pieces.size();
+    if (const uint64_t n = pf::g_kicks; n == 256 || n == 4096 || (n & 32767) == 0) {
+      const uint64_t worker = pf::g_worker_pieces.load(std::memory_order_relaxed);
+      RGPU_INFO("[renut] parallel fills (banjo_renut_parallel_fills): {} kicks with fills, {} shared with the worker, "
+                "{:.1f} KB a kick, {} pieces ({} by the worker, {:.0f} %)", n, pf::g_parallel,
+                double(pf::g_bytes) / double(n) / 1024.0, pf::g_pieces_run, worker,
+                100.0 * double(worker) / double(std::max<uint64_t>(pf::g_pieces_run, 1)));
+    }
   }
   g_stream_fills.clear();
   g_fill_elements.clear();
@@ -9883,17 +10050,6 @@ void FlushVertexFillsLocked() {
       g_held_pool.push_back(std::move(p));
   g_held_retired.clear();  // sasrt-nx (2026-10-21, sasrt_renut_exports_held): no fill points into them now
   ++g_queued_generation;  // banjo-nx (2026-10-19): the table emptied
-  for (const PendingCopy &c : g_copy_fills) {
-    // dishonored-nx (2026-10-30/31; port 101): the fetch data copies the same way: the readable part, the rest zeros.
-    const size_t readable = GuestReadablePrefix(c.src, c.size);
-    if (readable)
-      std::memcpy(c.dst, c.src, readable);
-    if (readable < c.size) [[unlikely]]
-      std::memset(c.dst + readable, 0, c.size - readable);
-    g_fetch_fill_bytes += c.size;  // banjo-nx (2026-10-27): the 10 s line's
-    if (FetchCensusOn() && readable == c.size) [[unlikely]]
-      FetchCensusCopy(c.src, c.size);  // fc4-nx (2026-11-15, hw33)
-  }
   g_copy_fills.clear();
   ++g_fetch_copy_generation;
 }
