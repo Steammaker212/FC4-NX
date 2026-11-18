@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <string>
 
 #include <xxhash.h>
@@ -127,6 +128,10 @@ uint32_t PrebuildReleaseSeconds();
 // fc4-nx (2026-11-18, hw48): this NRO is the shader compiler (shader_compiler.txt beside it): it builds every listed
 // pipeline's shaders into the game folder's cache at full speed and exits (ShaderCompilerTick).
 bool ShaderCompilerMode();
+// fc4-nx (2026-11-18, hw48b): the app's own quit (the window closed on the UI thread: OnClosing ends the title and
+// asks the system to close the application), set by the app at start. RequestQuit: false when none was set.
+void SetQuitHandler(std::function<void()> handler);
+bool RequestQuit();
 // banjo_renut_upload_cached (the Switch only): the upload ring in CPU-cached memory (backend/video.cpp).
 bool UploadCached();
 // banjo_renut_push_point_only: the draw's push constant only for point sprites (render/draw.cpp).

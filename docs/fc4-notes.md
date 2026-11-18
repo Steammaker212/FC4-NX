@@ -1795,3 +1795,10 @@ the default settings on the base on as they are tuned for accuracy and performan
   the smooth one and the compiling one. So the package also carries the SD's deko3d_shaders.bin (the console's own
   compiles plus hw26's PC entries that ran clean since; --no-cache leaves it out): the game runs from the first start,
   the compiler only adds what a bigger list or new overrides need. out/beta/fc4-nx-beta-20261118 (603 MB, not in git).
+- hw48's compiler on the console (out/switch_runs/hw48c): it worked (72 s: 4,923 of 4,931 listed pipelines built, 10
+  shaders compiled, 4,625 read from the cache; shader_compiler_done.txt written), then crashed on its exit (2345-0102,
+  a thread of this process in the exception handler): std::_Exit hands the NRO back to hbloader with the game's
+  threads alive, and hbmenu loads over their heap (the case rex_app.cpp's OnClosing comment describes). hw48b: the
+  app sets a quit handler at start (renut_app.h: the window closed on the UI thread), so the compiler quits as a
+  player does (OnClosing: the title ended, then the system closes the application). Its rex profile / stderr logs go
+  to its own folder (switch/fc4-nx-shaders/logs): harmless.

@@ -51,7 +51,6 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_variant_log, false, "Banjo/Renut",
                     "and specialization constants (tools/deko3d_variant_cache.py builds the deko3d DKSH cache from it)");
 #include <xxhash.h>
 #include <cstdio>  // banjo-nx (2026-10-20): the pipeline list file
-#include <cstdlib>  // fc4-nx (hw48): std::_Exit
 #include <rex/filesystem.h>  // fc4-nx (hw48): GetExecutablePath
 #if defined(__SWITCH__)
 extern "C" char *fake_heap_end;  // banjo-nx (2026-10-28): libnx: the end of the malloc heap (ReleaseIdlePrebuiltPipelines)
@@ -1616,6 +1615,9 @@ void ShaderCompilerTick() {
     return;
   static int64_t next_ms = 0, started_ms = 0;
   static uint32_t quiet = 0;
+  static bool quitting = false;  // hw48b: the quit asked for once
+  if (quitting)
+    return;
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now().time_since_epoch())
                           .count();
@@ -1654,9 +1656,14 @@ void ShaderCompilerTick() {
                  double(now - started_ms) / 1000.0);
     std::fclose(f);
   }
-  RGPU_INFO("[shader compiler] done: every listed pipeline's shaders are in the cache; exiting");
+  // hw48b: the app's own quit (the window closed: the title ended, then the system closes the application), as when the
+  // player quits. std::_Exit (hw48) returned to hbloader with the game's threads alive: hbmenu loaded over their heap
+  // and one faulted (2345-0102). Every cache record was flushed as it was written.
+  quitting = true;
+  const bool asked = banjo::renut_gpu::RequestQuit();
+  RGPU_INFO("[shader compiler] done: every listed pipeline's shaders are in the cache; {}",
+            asked ? "closing the application" : "no quit handler: close it with HOME");
   std::fflush(nullptr);
-  std::_Exit(0);  // every cache record was flushed as it was written; nothing else of this run is kept
 #endif
 }
 
