@@ -1772,3 +1772,26 @@ the default settings on the base on as they are tuned for accuracy and performan
   drawn after all because a draw writes the target again, 4,174 partial resolves into another size, 908 format or kind:
   copies near memory bandwidth, inherent to the 360's resolve rules); shadow maps ~0.9.
 - hw47 built and on the SD (fc4-nx.hw47.nro, renut_hw47.elf; the new functions are inlined: the strings are in it).
+
+## Console run hw47 (2026-11-18 04:33-04:38) and hw48: no crash; the tester package with a shader compiler NRO
+- hw47 (out/switch_runs/hw47, 23 captures): no crash, no queue failure. 4,840 of 4,895 prebuilt pipelines given back
+  unused (hw46: none); textures released by the reserve rule 436-568 every 10 s (hw46 ~1,000); 113 compiles. 19-25 fps,
+  render thread 21-37 ms, GPU 42-51 ms in that area: the GPU is the limit. sasrt_gpu_gpr_cap stays off (measured
+  slower: spills).
+- The user: no installer; the testers get the NRO folder, a second NRO compiles the shaders on their console, and
+  findings are combined. hw48:
+  - sdk filesystem_posix.cpp: on the Switch, shader_compiler.txt beside the NRO names the folder it works on (first
+    line; empty: /switch/fc4-nx): GetExecutableFolder() returns it, so settings, game_root, shaders, caches and logs are
+    the game's. hbmenu lists one NRO a folder, hence switch/fc4-nx-shaders/fc4-nx-shaders.nro.
+  - ShaderCompilerMode() (the file beside the real executable): background compile share 100 %, 3 prebuild workers;
+    ShaderCompilerTick (the governor's tick, every 10 s) logs "[shader compiler]" progress and, once every listed
+    pipeline is built (or waits for shaders no level loaded) and plume has no compile queued (twice, after a minute),
+    writes shader_compiler_done.txt beside the NRO and exits (every cache record is flushed as written).
+  - tools/merge_pipeline_lists.py (testers' pipeline_list.bin files, one record each), tools/make_beta_package.py (the
+    two folders, the NACP name "Far Cry 4 shader compiler", the override shaders, the merged list, licences,
+    docs/beta-readme.txt as README-BETA.txt). The package holds game-derived files: testers only, not the repository.
+- hw48 built (fc4-nx.hw48.nro, renut_hw48.elf) and on the SD: switch/fc4-nx/fc4-nx.nro, and switch/fc4-nx-shaders/
+  (fc4-nx-shaders.nro named "Far Cry 4 shader compiler", shader_compiler.txt). The user: pack it as on their Switch,
+  the smooth one and the compiling one. So the package also carries the SD's deko3d_shaders.bin (the console's own
+  compiles plus hw26's PC entries that ran clean since; --no-cache leaves it out): the game runs from the first start,
+  the compiler only adds what a bigger list or new overrides need. out/beta/fc4-nx-beta-20261118 (603 MB, not in git).

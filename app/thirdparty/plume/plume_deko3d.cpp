@@ -1080,6 +1080,14 @@ namespace plume {
 
     Deko3DDevice::Deko3DDevice() { g_imageDevice = this; }
 
+    uint32_t Deko3DPendingCompiles() {  // fc4-nx (2026-11-18, hw48): the shader compiler NRO's progress
+        Deko3DDevice *d = g_imageDevice;
+        if (!d)
+            return 0;
+        std::lock_guard<std::mutex> lock(d->compileMutex);
+        return uint32_t(d->asyncQueued.size() + d->compileQueue.size());
+    }
+
     uint64_t Deko3DReleaseEmptyImageChunks() {  // sasrt-nx (2026-11-09; port 58): plume_deko3d.h
         Deko3DDevice *d = g_imageDevice;
         if (!d)

@@ -119,7 +119,16 @@ A pull request (or an issue) with:
 - the differential test's summary lines (`N ok, M mismatch, K skipped`, and the `--break` run's);
 - your console's before / after `gpu_profile_shaders.py` lines for those shaders (area, time window).
 
-The maintainer rebuilds the tree from their own disc, checks it the same way and adds the hashes to the NRO's default
-list. Today only the maintainer's SD has the override files: the installer (fc4-nx-installer) makes the package from a
-player's disc but not yet the optimised trees or the overrides, so a public build needs that step first (porting
-`deko3d_glsl_opt.py`'s passes, expfast and fetchconv to the installer, or applying them in the NRO at load).
+The maintainer rebuilds the tree from their own disc, checks it the same way, adds the hashes to the NRO's default
+list and the files to the next tester package (`tools/make_beta_package.py`: the game NRO folder with the override
+shaders, and the shader compiler NRO that compiles them on each tester's console).
+
+## Combining everyone's findings
+
+- **Which shaders the game needs:** every run appends the pipelines it built to `switch/fc4-nx/pipeline_list.bin`
+  (shader hashes and render states, no game data). Testers send theirs; `python tools/merge_pipeline_lists.py
+  merged.bin list1.bin list2.bin ...` makes one list of every distinct pipeline, which the next package ships. The
+  shader compiler NRO compiles all of it on each console, so areas one tester visited do not hitch for the others.
+- **Which shaders cost the most where:** testers' `fc4.log` with the per-shader profile on (step 2) go through
+  `tools/gpu_profile_shaders.py`; the heaviest shaders across everyone's areas are the next ones to work on.
+- **The faster shaders themselves:** recipes and hashes (step 6); the maintainer folds them into the package.

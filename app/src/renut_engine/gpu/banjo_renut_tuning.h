@@ -124,6 +124,9 @@ void OnBackgroundThreadStart(const char *what);
 uint32_t PrebuildWorkers(uint32_t renut_count);
 // banjo-nx (2026-10-28, the heap): banjo_renut_prebuild_release_s (0: prebuilt pipelines stay).
 uint32_t PrebuildReleaseSeconds();
+// fc4-nx (2026-11-18, hw48): this NRO is the shader compiler (shader_compiler.txt beside it): it builds every listed
+// pipeline's shaders into the game folder's cache at full speed and exits (ShaderCompilerTick).
+bool ShaderCompilerMode();
 // banjo_renut_upload_cached (the Switch only): the upload ring in CPU-cached memory (backend/video.cpp).
 bool UploadCached();
 // banjo_renut_push_point_only: the draw's push constant only for point sprites (render/draw.cpp).

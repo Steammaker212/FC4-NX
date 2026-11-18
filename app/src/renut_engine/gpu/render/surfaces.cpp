@@ -811,6 +811,7 @@ void LatchResolutionScaleLocked() {
     // 5 s when low, 20 s otherwise; only under 256 MB of sbrk room or the low mark). Declared since banjo-nx but never
     // called in this tree: hw46 held 4,005 of 4,837 prebuilt unused with the heap at 11 MB.
     ReleaseIdlePrebuiltPipelines();
+    ShaderCompilerTick();  // fc4-nx (2026-11-18, hw48): the shader compiler NRO only
     // the GPU region's free bottom back to the heap while the heap itself (the CPU side's) is short: SASRT's docked race
     // crashed with the command buffers' arena out of heap and 500-700 MB free in the region
     if ((heap >> 20) < 192) {

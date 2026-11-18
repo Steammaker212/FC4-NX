@@ -51,6 +51,8 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_variant_log, false, "Banjo/Renut",
                     "and specialization constants (tools/deko3d_variant_cache.py builds the deko3d DKSH cache from it)");
 #include <xxhash.h>
 #include <cstdio>  // banjo-nx (2026-10-20): the pipeline list file
+#include <cstdlib>  // fc4-nx (hw48): std::_Exit
+#include <rex/filesystem.h>  // fc4-nx (hw48): GetExecutablePath
 #if defined(__SWITCH__)
 extern "C" char *fake_heap_end;  // banjo-nx (2026-10-28): libnx: the end of the malloc heap (ReleaseIdlePrebuiltPipelines)
 #endif
@@ -1606,6 +1608,56 @@ void ReleaseIdlePrebuiltPipelines() {
   }
   g_prebuilt_released.fetch_add(gone.size(), std::memory_order_relaxed);
   // (destroyed here, outside the prebuild lock: no draw ever bound them)
+}
+
+void ShaderCompilerTick() {
+#if defined(PLUME_DEKO3D)
+  if (!banjo::renut_gpu::ShaderCompilerMode())
+    return;
+  static int64_t next_ms = 0, started_ms = 0;
+  static uint32_t quiet = 0;
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  if (!started_ms)
+    started_ms = now;
+  if (now < next_ms)
+    return;
+  next_ms = now + 10000;
+  size_t listed = 0, done = 0, left = 0, no_shaders = 0;
+  {
+    std::lock_guard lock(g_prebuild.mutex);
+    listed = g_prebuild.jobs.size();
+    for (const auto &job : g_prebuild.jobs) {
+      if (job->stage == Job::Stage::Done || job->released)
+        ++done;
+      else if (job->stage == Job::Stage::Pending && job->shaders_missing)
+        ++no_shaders;
+      else
+        ++left;
+    }
+  }
+  const uint32_t compiles = plume::Deko3DPendingCompiles();
+  const plume::Deko3DStats &st = plume::GetDeko3DStats();
+  RGPU_INFO("[shader compiler] {:.0f} s: {} of {} listed pipelines built, {} to go, {} waiting for shaders no level "
+            "loaded; {} compiles queued; {} compiled so far, {} read from the cache", double(now - started_ms) / 1000.0,
+            done, listed, left, no_shaders, compiles, uint64_t(st.shaderCompiles), uint64_t(st.shaderCacheHits));
+  // Done: nothing left twice in a row (10 s apart), after the list was read (a minute in at least).
+  quiet = (listed && !left && !compiles && now - started_ms > 60000) ? quiet + 1 : 0;
+  if (quiet < 2)
+    return;
+  const std::filesystem::path own = rex::filesystem::GetExecutablePath().parent_path() / "shader_compiler_done.txt";
+  if (FILE *f = std::fopen(own.string().c_str(), "wb")) {
+    std::fprintf(f, "%zu of %zu listed pipelines built (%zu wait for shaders no level loaded); %llu shaders compiled, "
+                 "%llu read from the cache, in %.0f s.\n", done, listed, no_shaders,
+                 static_cast<unsigned long long>(st.shaderCompiles), static_cast<unsigned long long>(st.shaderCacheHits),
+                 double(now - started_ms) / 1000.0);
+    std::fclose(f);
+  }
+  RGPU_INFO("[shader compiler] done: every listed pipeline's shaders are in the cache; exiting");
+  std::fflush(nullptr);
+  std::_Exit(0);  // every cache record was flushed as it was written; nothing else of this run is kept
+#endif
 }
 
 PipelineCounts PipelineCountsLocked() {

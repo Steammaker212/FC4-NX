@@ -147,7 +147,35 @@ std::filesystem::path GetExecutablePath() {
 }
 
 std::filesystem::path GetExecutableFolder() {
+#if defined(__SWITCH__)
+  // fc4-nx (2026-11-18, hw48): a shader compiler NRO (its own folder, so hbmenu lists it: one NRO a folder) works on
+  // the game's folder. shader_compiler.txt beside it names that folder on its first line (empty: /switch/fc4-nx);
+  // every path the app makes from here (settings, game_root, shaders, caches, logs) is then the game's.
+  static std::filesystem::path redirected;
+  static bool decided = false;
+  const std::filesystem::path own = GetExecutablePath().parent_path();
+  if (decided || own.empty())
+    return decided ? redirected : own;
+  decided = true;
+  redirected = own;
+  if (FILE* f = fopen((own / "shader_compiler.txt").string().c_str(), "rb")) {
+    char line[512] = {};
+    if (!fgets(line, sizeof(line), f))
+      line[0] = 0;
+    fclose(f);
+    std::string s(line);
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' '))
+      s.pop_back();
+    if (s.empty())
+      s = "/switch/fc4-nx";
+    struct stat st;
+    if (stat(s.c_str(), &st) == 0 && S_ISDIR(st.st_mode))
+      redirected = std::filesystem::path(s);
+  }
+  return redirected;
+#else
   return GetExecutablePath().parent_path();
+#endif
 }
 
 std::filesystem::path GetUserFolder() {

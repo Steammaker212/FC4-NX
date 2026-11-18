@@ -1035,6 +1035,7 @@ namespace plume {
     // image heap's empty chunks given back on request (a governor).
     void Deko3DSetDedicatedTargets(bool on);
     uint64_t Deko3DReleaseEmptyImageChunks();
+    uint32_t Deko3DPendingCompiles();  // fc4-nx (hw48): queued or running uam compiles and cache reads
     // sasrt-nx (2026-11-11, the stutter hunt: a dynamic-resolution step made ~33 dedicated blocks in one frame, ~2.5 ms
     // each, and destroyed the old ones two frames later): an emptied dedicated target's block stays, up to this many
     // MB in all, for the next target of its size or up to an eighth smaller; given back with the empty image chunks

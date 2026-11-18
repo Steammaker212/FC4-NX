@@ -1785,7 +1785,17 @@ bool Deko3DCompileWaitBoostOn() { return REXCVAR_GET(banjo_deko3d_compile_wait_b
 bool Deko3DFastFirstCompileOn() { return REXCVAR_GET(banjo_deko3d_fast_first_compile); }  // port 56
 bool Deko3DAsyncCacheReadsOn() { return REXCVAR_GET(banjo_deko3d_async_cache_reads); }
 int Deko3DBackgroundCompileShare() {
+  if (ShaderCompilerMode())
+    return 100;  // fc4-nx (hw48): the compiler NRO's whole job
   return std::clamp<int32_t>(REXCVAR_GET(banjo_deko3d_background_compile_share), 1, 100);
+}
+
+bool ShaderCompilerMode() {
+  static const bool on = [] {
+    std::error_code ec;
+    return std::filesystem::exists(rex::filesystem::GetExecutablePath().parent_path() / "shader_compiler.txt", ec);
+  }();
+  return on;
 }
 
 
@@ -2384,6 +2394,8 @@ uint32_t PrebuildReleaseSeconds() {
 uint32_t PrebuildWorkers(uint32_t renut_count) {
 #if REX_PLATFORM_SWITCH
   (void)renut_count;
+  if (ShaderCompilerMode())
+    return 3;  // fc4-nx (hw48)
   return uint32_t(std::clamp<int32_t>(REXCVAR_GET(banjo_prewarm_threads), 1, 3));
 #else
   return renut_count;
