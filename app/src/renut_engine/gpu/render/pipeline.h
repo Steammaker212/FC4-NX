@@ -171,9 +171,8 @@ bool LastPipelineProvisionalLocked();
 // banjo-nx (2026-10-28, the heap): the prebuilt pipelines no draw has taken for banjo_renut_prebuild_release_s go
 // back to the heap (their jobs stay: built again if a draw asks). Render thread, once a frame (checks every 20 s).
 void ReleaseIdlePrebuiltPipelines();
-// fc4-nx (2026-11-18, hw48): the shader compiler NRO (ShaderCompilerMode): progress every 10 s; once every listed
-// pipeline is built (or waits for shaders no level has loaded) and no compile is left, a summary next to the NRO
-// (shader_compiler_done.txt) and the process exits. Render thread.
+// fc4-nx (2026-11-18, hw48 / hw48c): the shader compiler NRO (ShaderCompilerMode, a playable game that compiles at full
+// speed): progress every 10 s in the log and in shader_compiler_status.txt beside its NRO. Render thread.
 void ShaderCompilerTick();
 
 } // namespace renut::gpu

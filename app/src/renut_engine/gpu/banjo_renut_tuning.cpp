@@ -1790,17 +1790,6 @@ int Deko3DBackgroundCompileShare() {
   return std::clamp<int32_t>(REXCVAR_GET(banjo_deko3d_background_compile_share), 1, 100);
 }
 
-namespace {
-std::function<void()> g_quit_handler;  // set once at start (the app's setup), before any render-thread call
-}
-void SetQuitHandler(std::function<void()> handler) { g_quit_handler = std::move(handler); }
-bool RequestQuit() {
-  if (!g_quit_handler)
-    return false;
-  g_quit_handler();
-  return true;
-}
-
 bool ShaderCompilerMode() {
   static const bool on = [] {
     std::error_code ec;

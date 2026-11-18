@@ -1802,6 +1802,13 @@ the default settings on the base on as they are tuned for accuracy and performan
   app sets a quit handler at start (renut_app.h: the window closed on the UI thread), so the compiler quits as a
   player does (OnClosing: the title ended, then the system closes the application). Its rex profile / stderr logs go
   to its own folder (switch/fc4-nx-shaders/logs): harmless.
+- hw48c (the user: the compiler playable but focused on compiling, slower; the game version as fast as it can be,
+  reading the compiler's cache): ShaderCompilerTick no longer closes anything; it writes shader_compiler_status.txt
+  beside the compiler NRO every 10 s ("The pipeline list is done" once every listed pipeline is built) and logs once
+  when the list is done. The quit handler of hw48b is gone. The compiler keeps its compile share of 100 % and three
+  prebuild workers; the game NRO keeps 10 % of core 2 for what the cache lacks (skipping those compiles would leave
+  draws on the slower generic variants, as hw46 showed). Both share switch/fc4-nx/deko3d_shaders.bin. The SD's toml:
+  switch_profile_stacks off again (it cost fps); the GPU profile lines stay for the GPU round's measurement.
 
 ## hw49 (2026-11-18): where the lighting's GPU time goes, fetches hoisted in the overrides' run-time path
 - The lighting shaders run in two states, all three together (6C05F76B, 610E7809, 0A05D945, per profile block): 9.0-10.5

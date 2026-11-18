@@ -8,14 +8,18 @@ at the stock clocks, much slower).
 1. Copy the "switch" folder of this package to the root of the SD card (it adds switch/fc4-nx and switch/fc4-nx-shaders).
 2. Extract your disc image and copy its files (default.xex, common.dat, common.fat and the rest) into
    switch/fc4-nx/game_root/ on the SD card.
-3. Start "Far Cry 4" in hbmenu and play. The package already holds the shaders compiled on a Switch
-   (switch/fc4-nx/deko3d_shaders.bin), so it runs smoothly from the first start. A shader the cache does not have yet
-   is compiled while you play (a short hitch the first time, kept for the next time).
-4. "Far Cry 4 shader compiler" (the second hbmenu entry) compiles, on your console, every shader in
-   switch/fc4-nx/pipeline_list.bin that the cache lacks, then goes back to hbmenu by itself (a summary is written to
-   switch/fc4-nx-shaders/shader_compiler_done.txt). Run it when a new package brings new optimised shaders or a bigger
-   pipeline list, or if you started without the cache. The game starts behind it: leave it at the menus. With a full
-   cache it is done in a few minutes; from nothing it can take an hour (keep the console charging).
+Two hbmenu entries, one game folder (switch/fc4-nx), one shader cache (switch/fc4-nx/deko3d_shaders.bin):
+
+3. "Far Cry 4" is the version to play: everything set for the most frame rate. It loads its shaders from the cache
+   (the package already holds the shaders compiled on a Switch, so it runs smoothly from the first start). A shader
+   the cache lacks is compiled slowly in the background, on a sliver of one core, so play stays smooth; until it is
+   there that draw uses a slower general version of the shader.
+4. "Far Cry 4 shader compiler" is the same game, playable, but focused on compiling: it builds every shader in
+   switch/fc4-nx/pipeline_list.bin that the cache lacks and every new one you meet, at full speed. Expect a lower
+   frame rate while it works. Use it after installing a new package (new optimised shaders, a bigger pipeline list)
+   and for exploring new areas; then play with "Far Cry 4", which uses what it compiled. Its progress is in
+   switch/fc4-nx-shaders/shader_compiler_status.txt ("The pipeline list is done" when the list is finished). It does
+   not close by itself: quit it as you quit the game.
 
 Settings: switch/fc4-nx/katamari.toml (written at the first start; the comments explain each one).
 

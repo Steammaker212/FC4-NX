@@ -1614,10 +1614,7 @@ void ShaderCompilerTick() {
   if (!banjo::renut_gpu::ShaderCompilerMode())
     return;
   static int64_t next_ms = 0, started_ms = 0;
-  static uint32_t quiet = 0;
-  static bool quitting = false;  // hw48b: the quit asked for once
-  if (quitting)
-    return;
+  static bool list_done_logged = false;
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                           std::chrono::steady_clock::now().time_since_epoch())
                           .count();
@@ -1644,26 +1641,23 @@ void ShaderCompilerTick() {
   RGPU_INFO("[shader compiler] {:.0f} s: {} of {} listed pipelines built, {} to go, {} waiting for shaders no level "
             "loaded; {} compiles queued; {} compiled so far, {} read from the cache", double(now - started_ms) / 1000.0,
             done, listed, left, no_shaders, compiles, uint64_t(st.shaderCompiles), uint64_t(st.shaderCacheHits));
-  // Done: nothing left twice in a row (10 s apart), after the list was read (a minute in at least).
-  quiet = (listed && !left && !compiles && now - started_ms > 60000) ? quiet + 1 : 0;
-  if (quiet < 2)
-    return;
-  const std::filesystem::path own = rex::filesystem::GetExecutablePath().parent_path() / "shader_compiler_done.txt";
+  // hw48c (the user): the compiler is a playable game that compiles at full speed; it stays open (hw48 / hw48b closed
+  // it when the list was done, and std::_Exit's way faulted). Its state beside its NRO, every 10 s.
+  const bool list_done = listed && !left && !compiles && now - started_ms > 60000;
+  const std::filesystem::path own = rex::filesystem::GetExecutablePath().parent_path() / "shader_compiler_status.txt";
   if (FILE *f = std::fopen(own.string().c_str(), "wb")) {
-    std::fprintf(f, "%zu of %zu listed pipelines built (%zu wait for shaders no level loaded); %llu shaders compiled, "
-                 "%llu read from the cache, in %.0f s.\n", done, listed, no_shaders,
-                 static_cast<unsigned long long>(st.shaderCompiles), static_cast<unsigned long long>(st.shaderCacheHits),
-                 double(now - started_ms) / 1000.0);
+    std::fprintf(f, "%s\n%zu of %zu listed pipelines built (%zu wait for shaders no level loaded); %u compiles queued; "
+                 "%llu shaders compiled and %llu read from the cache in %.0f s of this session.\n",
+                 list_done ? "The pipeline list is done: new areas you visit compile as you play."
+                           : "Compiling the pipeline list.",
+                 done, listed, no_shaders, compiles, static_cast<unsigned long long>(st.shaderCompiles),
+                 static_cast<unsigned long long>(st.shaderCacheHits), double(now - started_ms) / 1000.0);
     std::fclose(f);
   }
-  // hw48b: the app's own quit (the window closed: the title ended, then the system closes the application), as when the
-  // player quits. std::_Exit (hw48) returned to hbloader with the game's threads alive: hbmenu loaded over their heap
-  // and one faulted (2345-0102). Every cache record was flushed as it was written.
-  quitting = true;
-  const bool asked = banjo::renut_gpu::RequestQuit();
-  RGPU_INFO("[shader compiler] done: every listed pipeline's shaders are in the cache; {}",
-            asked ? "closing the application" : "no quit handler: close it with HOME");
-  std::fflush(nullptr);
+  if (list_done && !list_done_logged) {
+    list_done_logged = true;
+    RGPU_INFO("[shader compiler] every listed pipeline's shaders are in the cache; new ones compile as they are met");
+  }
 #endif
 }
 

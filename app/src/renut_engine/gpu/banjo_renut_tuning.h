@@ -23,7 +23,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <functional>
 #include <string>
 
 #include <xxhash.h>
@@ -125,13 +124,10 @@ void OnBackgroundThreadStart(const char *what);
 uint32_t PrebuildWorkers(uint32_t renut_count);
 // banjo-nx (2026-10-28, the heap): banjo_renut_prebuild_release_s (0: prebuilt pipelines stay).
 uint32_t PrebuildReleaseSeconds();
-// fc4-nx (2026-11-18, hw48): this NRO is the shader compiler (shader_compiler.txt beside it): it builds every listed
-// pipeline's shaders into the game folder's cache at full speed and exits (ShaderCompilerTick).
+// fc4-nx (2026-11-18, hw48 / hw48c): this NRO is the shader compiler (shader_compiler.txt beside it): a playable game that
+// compiles at full speed (every listed pipeline's shaders, then each new one as it is met) into the game folder's
+// cache, which the game NRO then reads (ShaderCompilerTick reports its progress).
 bool ShaderCompilerMode();
-// fc4-nx (2026-11-18, hw48b): the app's own quit (the window closed on the UI thread: OnClosing ends the title and
-// asks the system to close the application), set by the app at start. RequestQuit: false when none was set.
-void SetQuitHandler(std::function<void()> handler);
-bool RequestQuit();
 // banjo_renut_upload_cached (the Switch only): the upload ring in CPU-cached memory (backend/video.cpp).
 bool UploadCached();
 // banjo_renut_push_point_only: the draw's push constant only for point sprites (render/draw.cpp).

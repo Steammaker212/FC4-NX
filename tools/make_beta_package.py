@@ -12,8 +12,9 @@ Makes <out>/fc4-nx-beta-<date>/switch/ with
   fc4-nx/deko3d_shaders.bin       the maintainer console's compiled shader cache (--sd; compiled on a Switch by the
                                   game's own uam, so it runs from the first start without compiling; --no-cache: left out)
   fc4-nx-shaders/fc4-nx-shaders.nro  the same NRO named "Far Cry 4 shader compiler" in hbmenu, with
-  fc4-nx-shaders/shader_compiler.txt (its first line: the game folder): it compiles every listed pipeline's shaders into
-                                  fc4-nx/deko3d_shaders.bin on the tester's console, then exits
+  fc4-nx-shaders/shader_compiler.txt (its first line: the game folder): a playable game focused on compiling (every
+                                  listed pipeline's shaders and each new one, at full speed) into the game folder's
+                                  deko3d_shaders.bin, which the game NRO then reads
 and the licences and README-BETA.txt. The tester adds game_root (their own disc's files). No settings file: the game
 writes its defaults at the first start. The package holds game-derived files (the NRO's recompiled code, the shader
 package, the override shaders): it is for the testers, not for the public repository or its releases.
@@ -71,7 +72,7 @@ open(os.path.join(game, 'fc4-nx.nro'), 'wb').write(nro)
 open(os.path.join(comp, 'fc4-nx-shaders.nro'), 'wb').write(rename_nacp(nro, 'Far Cry 4 shader compiler'))
 open(os.path.join(comp, 'shader_compiler.txt'), 'w', newline='\n').write(
     '/switch/fc4-nx\n'
-    'This NRO compiles the shaders of the game in the folder named on the first line, then exits.\n')
+    'This NRO is the game in the folder named on the first line, compiling its shaders at full speed.\n')
 shutil.copy2(os.path.join(a.sd, 'deko3d_glsl.bin'), game)
 if not a.no_cache:  # never a PC-built cache (hw30-hw35's GPU faults): this one is the console's own
     shutil.copy2(os.path.join(a.sd, 'deko3d_shaders.bin'), game)

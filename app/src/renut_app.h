@@ -25,7 +25,6 @@
 // (app/src/renut_engine/gpu, tools/renut_gpu_import.py, docs/renut-renderer-port.md).
 #if BANJO_RENUT_RENDERER
 #include "renut_engine/gpu/banjo_renut_select.h"
-#include "renut_engine/gpu/banjo_renut_tuning.h"  // fc4-nx (hw48b): SetQuitHandler
 #include "renut_engine/gpu/overlay/app_integration.h"
 #include "renut_engine/gpu/banjo_renut_capture.h"
 #endif
@@ -243,16 +242,6 @@ public:
         // starts (reNut upstream's installer, renut_engine/dlc_install.cpp, as banjo-nx does).
         renut::dlc::InstallPackages(runtime());
         fc4::StartStackReport();  // fc4-nx (2026-11-10): off unless fc4_stack_report_s
-#if BANJO_RENUT_RENDERER
-        // fc4-nx (2026-11-18, hw48b): the shader compiler NRO quits through here when it is done (the window closed on the
-        // UI thread: OnClosing ends the title and closes the application as a player's quit does).
-        banjo::renut_gpu::SetQuitHandler([this] {
-            app_context().CallInUIThreadDeferred([this] {
-                if (window())
-                    window()->RequestClose();
-            });
-        });
-#endif
         // One log line with every enhancement and whether it is active (src/cpu/banjo_enhancements.h).
         banjo::LogEnhancements();
         // katamari-nx (2026-11-01): katamari_diag_game_state (off): the stage fields of the game state, as they change.
