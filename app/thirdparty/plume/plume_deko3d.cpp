@@ -1221,7 +1221,92 @@ namespace plume {
             dkDeviceDestroy(dk);
     }
 
+    // fc4-nx (2026-11-18, hw47): every memory block's GPU range (live, and the last 512 destroyed), so a GPU fault's
+    // address (the channel's error info) can be named at the failure: Deko3DLogBlocksNear.
+    struct BlockRecord {
+        uint64_t gpu, size;
+        const char *what;
+        bool live;
+    };
+    static std::mutex g_blockRecordMutex;
+    static std::vector<BlockRecord> g_blockRecords;
+    static uint32_t g_blockRecordsDead = 0;
+
+    static void recordBlock(DkMemBlock block, const char *what) {
+        if (!block)
+            return;
+        const uint64_t gpu = dkMemBlockGetGpuAddr(block);
+        if (gpu == DK_GPU_ADDR_INVALID)
+            return;
+        std::lock_guard<std::mutex> lock(g_blockRecordMutex);
+        g_blockRecords.push_back({gpu, dkMemBlockGetSize(block), what, true});
+    }
+
+    static void recordBlockGone(DkMemBlock block) {
+        const uint64_t gpu = dkMemBlockGetGpuAddr(block);
+        std::lock_guard<std::mutex> lock(g_blockRecordMutex);
+        for (size_t i = g_blockRecords.size(); i-- > 0;) {
+            if (g_blockRecords[i].live && g_blockRecords[i].gpu == gpu) {
+                g_blockRecords[i].live = false;
+                ++g_blockRecordsDead;
+                break;
+            }
+        }
+        if (g_blockRecordsDead > 1024) {  // the oldest destroyed ones go: 512 kept
+            uint32_t drop = g_blockRecordsDead - 512;
+            std::vector<BlockRecord> kept;
+            kept.reserve(g_blockRecords.size());
+            for (const BlockRecord &r : g_blockRecords) {
+                if (!r.live && drop) {
+                    --drop;
+                    continue;
+                }
+                kept.push_back(r);
+            }
+            g_blockRecords.swap(kept);
+            g_blockRecordsDead = 512;
+        }
+    }
+
+    void Deko3DLogBlocksNear(uint64_t address) {
+        std::lock_guard<std::mutex> lock(g_blockRecordMutex);
+        uint64_t lo = ~0ull, hi = 0;
+        uint32_t live = 0;
+        for (const BlockRecord &r : g_blockRecords) {
+            if (r.live) {
+                ++live;
+                lo = std::min(lo, r.gpu);
+                hi = std::max(hi, r.gpu + r.size);
+            }
+            if (address >= r.gpu && address < r.gpu + r.size)
+                logf("GPU fault address %010" PRIx64 ": in %s block %s at %010" PRIx64 " (%" PRIu64 " KiB), offset %" PRIx64,
+                     address, r.live ? "the live" : "a DESTROYED", r.what, r.gpu, r.size >> 10, address - r.gpu);
+        }
+        logf("memory blocks: %u live from %010" PRIx64 " to %010" PRIx64 " (%zu records)", live, lo, hi,
+             g_blockRecords.size());
+        // The neighbours: the closest live block below and above the address.
+        const BlockRecord *below = nullptr, *above = nullptr;
+        for (const BlockRecord &r : g_blockRecords) {
+            if (!r.live)
+                continue;
+            if (r.gpu <= address && (!below || r.gpu > below->gpu))
+                below = &r;
+            if (r.gpu > address && (!above || r.gpu < above->gpu))
+                above = &r;
+        }
+        if (below)
+            logf("  below: %s at %010" PRIx64 " (%" PRIu64 " KiB)", below->what, below->gpu, below->size >> 10);
+        if (above)
+            logf("  above: %s at %010" PRIx64 " (%" PRIu64 " KiB)", above->what, above->gpu, above->size >> 10);
+    }
+
     DkMemBlock Deko3DDevice::makeBlock(uint32_t size, uint32_t flags, const char *what) {
+        DkMemBlock block = makeBlockInner(size, flags, what);
+        recordBlock(block, what);
+        return block;
+    }
+
+    DkMemBlock Deko3DDevice::makeBlockInner(uint32_t size, uint32_t flags, const char *what) {
         DkMemBlockMaker m;
         dkMemBlockMakerDefaults(&m, dk, alignUp(size, DK_MEMBLOCK_ALIGNMENT));
         m.flags = flags;
@@ -1372,6 +1457,7 @@ namespace plume {
                 g_regionBlocks.erase(it);
             }
         }
+        recordBlockGone(block);  // fc4-nx (hw47)
         dkMemBlockDestroy(block);
         if (range.second) {
             std::lock_guard<std::mutex> lock(g_regionMutex);
@@ -2383,7 +2469,11 @@ namespace plume {
         // sasrt-nx (2026-11-08, sasrt_gpu_clip_spec): 929, the user clip distance (written by default; the draws that set
         // the clip slot off ignore it).
         return (id >= 1000 && id <= 1255) || id == 900 || id == 901 || id == 903 || id == 904 || id == 905 || id == 906 ||
-               id == 909 || (id >= 920 && id <= 923) || id == 929;
+               id == 909 || (id >= 920 && id <= 923) || id == 929 ||
+               // fc4-nx (2026-11-18, hw47): the fetch conversion words (950-973): with them left out the shader
+               // reads the same words from the draw's constants (pass fetchconv's default). hw46: the generic variant kept
+               // them, so each new one compiled on the drawing thread (360 compiles, the render thread at 60-98 ms).
+               (id >= 950 && id <= 973);
     }
 
     void Deko3DSetBackgroundThread(bool background) { t_backgroundThread = background; }

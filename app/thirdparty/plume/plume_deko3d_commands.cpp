@@ -29,11 +29,12 @@ namespace plume {
 #define logf deko3dLog
 
     // fc4-nx (2026-11-10, Deko3DSetBindTrace): the last kBindTraceSize pipeline binds' vertex and pixel shader names.
-    static constexpr uint32_t kBindTraceSize = 256;
+    static constexpr uint32_t kBindTraceSize = 4096;  // fc4-nx (hw47): 256 covered a tenth of a frame
     static bool g_bindTrace = false;
     static std::atomic<uint32_t> g_bindTraceNext{0};
     static char g_bindTraceRing[kBindTraceSize][2][24];
     void Deko3DSetBindTrace(bool on) { g_bindTrace = on; }
+    void Deko3DLogBlocksNear(uint64_t address);  // plume_deko3d.cpp (fc4-nx, hw47)
 
     // The ring's distinct shader pairs, newest first, a few to a line (the hung submission is among the last recorded).
     static void logBindTrace() {
@@ -2304,6 +2305,14 @@ namespace plume {
              unsigned(e.info[1]), unsigned(e.info[2]), unsigned(e.info[3]), unsigned(e.info[4]), unsigned(e.info[5]),
              unsigned(e.info[6]), unsigned(e.info[7]), submitSerial.load(), completedSerial.load(), pending, waiting,
              lists);
+        // fc4-nx (2026-11-18, hw47): the blocks around the fault address (info[3]:info[2] in hw30-hw46's faults, all
+        // 0x1_00xxxxxx), and the shaders bound last (the present aborts the process right after this).
+        if (re == 0) {
+            Deko3DLogBlocksNear((uint64_t(e.info[3]) << 32) | e.info[2]);
+            Deko3DLogBlocksNear((uint64_t(e.info[1]) << 32) | e.info[0]);
+        }
+        if (g_bindTrace)
+            logBindTrace();
     }
 
     Deko3DCommandQueue::Deko3DCommandQueue(Deko3DDevice *device, RenderCommandListType type) : device(device), type(type) {

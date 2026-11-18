@@ -21,6 +21,7 @@
 #include "renut_engine/gpu/d3d/d3d.h"
 #include "renut_engine/gpu/render/format.h"
 #include "renut_engine/gpu/render/graphics_options.h"
+#include "renut_engine/gpu/render/pipeline.h"  // fc4-nx (hw47): ReleaseIdlePrebuiltPipelines
 #include "renut_engine/gpu/render/textures.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/guest/widescreen.h"
@@ -806,6 +807,10 @@ void LatchResolutionScaleLocked() {
     const bool low = banjo::renut_gpu::MemoryLow(), critical = banjo::renut_gpu::MemoryCritical();
     if (!emergency && banjo::renut_gpu::g_memory_emergency_looks.load(std::memory_order_relaxed))
       banjo::renut_gpu::g_memory_emergency_looks.fetch_sub(1, std::memory_order_relaxed);
+    // fc4-nx (2026-11-18, hw47): the prebuilt pipelines no draw took go back while memory is short (its own clock: every
+    // 5 s when low, 20 s otherwise; only under 256 MB of sbrk room or the low mark). Declared since banjo-nx but never
+    // called in this tree: hw46 held 4,005 of 4,837 prebuilt unused with the heap at 11 MB.
+    ReleaseIdlePrebuiltPipelines();
     // the GPU region's free bottom back to the heap while the heap itself (the CPU side's) is short: SASRT's docked race
     // crashed with the command buffers' arena out of heap and 500-700 MB free in the region
     if ((heap >> 20) < 192) {

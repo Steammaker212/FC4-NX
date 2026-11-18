@@ -857,6 +857,7 @@ namespace plume {
 
         // internal
         DkMemBlock makeBlock(uint32_t size, uint32_t flags, const char *what);
+        DkMemBlock makeBlockInner(uint32_t size, uint32_t flags, const char *what);  // fc4-nx (hw47)
         void destroyBlock(DkMemBlock block);
         // PLUME_DEKO3D_GUARDS (debug builds): every block's storage has guard bytes after it, checked here.
         void checkGuards();

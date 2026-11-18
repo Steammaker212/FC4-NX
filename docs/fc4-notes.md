@@ -1743,3 +1743,32 @@ the default settings on the base on as they are tuned for accuracy and performan
   out/shader_override_hw46 (game-derived: not in git) -> shader_override/; the SD's toml names them
   (banjo_renut_shader_overrides) and the NRO's default list matches. switch_profile_stacks on for the render thread's
   next profile.
+
+## Console run hw46 (2026-11-18 02:06-02:13): a GPU fault at the surface, the overrides mostly on their generic variants
+- The user: ran a while, many activities; slower than before; crashed surfacing from water after a glide. Clips: colours
+  normal everywhere (no teal), so hw30-32's colours were not the pass. Crash 2359-0001 (GPU queue failed at the
+  present): error info type 1: 00000100 00000006 0079E000 00000001 (hw30-35: 0x1_00219000, 00406000, 00A22000,
+  00B1E000; hw34's data bug 0x1_05242000).
+- The session compiled 360 shader variants (uam average 400 -> 1050 ms), 3 code blocks (hw45: 2); the render thread
+  took blocking compiles itself (nv50_ir in its stacks), 52-98 ms a frame until the end (32-45). Most of the override
+  shaders' run-time variants carried no 950-957: the pipeline's generic (sasrt_words zero) while its own was built, and
+  plume's generic variant kept 950-957 (not in genericDrops), so each new one compiled on the drawing thread. Per pixel
+  the lighting shaders did not change (6C05F76B 7.5 -> 7.8 ns/px): still the generic code. The PC uam's instruction
+  counts price 6C05F76B's old code at 2.8 ms for 0.37 M pixels at 768 MHz (measured 2.78): ALU-bound, so the folded
+  variants (509 instructions) should show once they are the ones drawn. The SD's DKSH cache grew 2.2 MB (kept).
+- Memory: the GPU region 982 MB with 353 MB free in 41 ranges, the heap at 11 MB (critical): ~1,000 textures released
+  every 10 s by the reserve rule, image chunks given back 800 times (each made again: makeBlock + nvMapCreate 4.5 % of
+  the render thread's link-register samples, ReadLevel 7.3 %). 4,005 of 4,837 prebuilt pipelines unused, none given
+  back: ReleaseIdlePrebuiltPipelines is declared but was never called in this tree.
+- hw47: (1) genericDrops takes 950-973 (the generic variant reads the same words from the constants); (2) the governor
+  calls ReleaseIdlePrebuiltPipelines; (3) diagnostics: every memory block's GPU range recorded (live and the last 512
+  destroyed), and at a queue failure the blocks around info[3]:info[2] and info[1]:info[0] logged, plus the bind trace
+  (now 4,096 binds; banjo_deko3d_bind_trace on in the SD's toml).
+- hw46b (2026-11-18 03:19-03:28; hw45 NRO, hw46's overrides, the DKSH cache warm from hw46; no crash): 54 compiles.
+  20-25 fps around the world, render thread 22-30 ms (hw45b 35-66), GPU 40-43 ms: the GPU is the limit. Per pixel:
+  6C05F76B 7.5 -> 5.6 ns/px, 610E7809 7.7 -> 6.2, D51046C5 2.0 -> 1.3, 39DBD733 2.0 -> 1.3, E3DCF3E1 5.4 -> 2.7. The
+  folds cover nearly every hot shader there (the others 0.43 ms a frame). Profiled frames (36.7 ms): pixel-shader draws
+  at 1280x704 15.0, 1280x720 5.1, 640x352 2.0; EDRAM copies ~9.6 (colour hand-over: per 10 s 3,405 not drawn, 2,497
+  drawn after all because a draw writes the target again, 4,174 partial resolves into another size, 908 format or kind:
+  copies near memory bandwidth, inherent to the 360's resolve rules); shadow maps ~0.9.
+- hw47 built and on the SD (fc4-nx.hw47.nro, renut_hw47.elf; the new functions are inlined: the strings are in it).
