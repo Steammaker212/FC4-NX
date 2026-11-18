@@ -1722,3 +1722,24 @@ the default settings on the base on as they are tuned for accuracy and performan
   images 385 MB, buffers 104 MB, host command buffers 59 MB, stream cache pool 64 MB, upload rings 32 MB.
 - The lighting shaders decode the 360's piecewise-linear gamma per fetch (7 blocks, 30 compares each): not the
   host's sRGB, so no exact hardware path.
+
+## Console run hw45b (2026-11-18 01:03-01:08) and hw46: the conversion constants again, compiled on the console
+- hw45b (hw45 NRO, both hw45 steps off): gameplay 14-22 fps, GPU 41-47 ms a frame, render thread 35-66 ms: both over
+  the 33 ms budget. Busy window (hw45's 8 profiles, 47.8 ms): pixel-shader draws at 1280x704 24.3 ms, 1280x720 5.7,
+  640x352 2.5; EDRAM copies (resolves, depth resolves, colour to depth) ~10 ms.
+- Why hw30-32 / hw35 broke: both shader sets (fetchconv's split form, and hw35's expfast, an exact rewrite) came as
+  PC-built packages whose DKSH the PC's uam compiled; the console's uam makes other bytes for the same text, and the
+  emulator-based difftest cannot see a hardware-only fault (scheduling words, register counts). hw40's overrides of the
+  same expfast text, compiled on the console, have run clean since. So the pass was never the fault.
+- hw46: pass fetchconv also over a text it already took in part (tools/deko3d_glsl_opt.py: the hw29b package's
+  shaders kept their split-form sign / gamma reads when it returned early). glsl_opt35 + fetchconv ->
+  out/deko3d_shaders/glsl_opt46. The real variants of the hottest shaders (pipeline list, constants 950-957), PC uam:
+  6C05F76B 1512 -> 509 instructions, 610E7809 1465 -> 480, 68FD791C 1732 -> 696, D51046C5 1056 -> 151 (44 -> 22 GPRs),
+  00C341C5 378 -> 43 (33 -> 12 GPRs), 1CBF5202 639 -> 239-287, 97F6587D 621 -> 218, 50D2DE53 226 -> 93-108.
+- Checks: tools/difftest/fetchconv_variants.py (shtool rebuilt in the scratchpad against _tools/ryujinx-fork/build,
+  DIFFTEST_FLAGS=1471) over the 120 listed variants with 950-957, 40 trials: 104 bit-exact, 12 with 1-8 of 40 trials
+  off by float rounding (max 1.2e-7: multiply-add fusion), 4 skipped (cos); --break caught 11 of 11.
+- Shipped as overrides (no new package, no PC DKSH): 73 pixel shaders (hw45's top 70 by GPU time plus hw41's list),
+  out/shader_override_hw46 (game-derived: not in git) -> shader_override/; the SD's toml names them
+  (banjo_renut_shader_overrides) and the NRO's default list matches. switch_profile_stacks on for the render thread's
+  next profile.

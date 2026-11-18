@@ -1296,7 +1296,10 @@ def pass_fetchconv(text):
     words in bits 0-3, 4-6 and 7-12; each read of them becomes the constant, so the selects fold to the conversions this
     draw's texture has on the channels that have them, and the block's condition to false where none (as pass plainfetch,
     which it runs after). Default 0: each read as it was. Same values: the same pixels."""
-    if 'SPIRV_CROSS_CONSTANT_ID_950' in text or ('>> 16u) & 15u;' not in text and not _FC_SIGNS2.search(text)):
+    # fc4-nx (2026-11-18, hw46): also over a text the pass already took in part (the hw29b package's: its split-form
+    # sign and gamma reads were left when the pass returned early on the one-line form). The reads it already replaced
+    # do not match the patterns again; a slot's declaration is added only once.
+    if '>> 16u) & 15u;' not in text and not _FC_SIGNS2.search(text) and not _FC_EXP.search(text):
         return text
     used = set()
 
@@ -1361,9 +1364,10 @@ def pass_fetchconv(text):
     # vivapinata-nx (2026-11-12, A/B 150): a samplerk read (its line after SK_MARK) takes the known word only with 975
     text, marked = re.subn(r'(' + re.escape(SK_MARK) + r'\n[ \t]*uint _\d+ = )g_sasrtConvKnown(\d+) \?',
                            r'\1(g_vivaRound && g_sasrtConvKnown\2) ?', text)
-    decl = ''.join(_fc_decl(r) for r in sorted(used))
+    decl = ''.join(_fc_decl(r) for r in sorted(used) if f'const uint g_sasrtConv{r} =' not in text)
     decl += ''.join(f'#ifndef SPIRV_CROSS_CONSTANT_ID_{c}\n#define SPIRV_CROSS_CONSTANT_ID_{c} 0u\n#endif\n'
-                    f'const uint g_sasrtExp{c} = SPIRV_CROSS_CONSTANT_ID_{c};\n' for c in sorted(used3))
+                    f'const uint g_sasrtExp{c} = SPIRV_CROSS_CONSTANT_ID_{c};\n' for c in sorted(used3)
+                    if f'const uint g_sasrtExp{c} =' not in text)
     text = insert_globals(text, decl)
     return with_viva_round(text) if marked else text
 
