@@ -1706,3 +1706,19 @@ the default settings on the base on as they are tuned for accuracy and performan
   The SD toml's A/B for hw45: "240" (off 5 s, on 5 s) to measure it.
 - The render-thread rewrite in steps, each tested on the console: (1) hw45 fills; (2) the texture reads (ReadLevel's
   untiling) on the worker; (3) per-draw state work.
+
+## Console run hw45 (2026-11-17 23:33-23:40): both steps measured, both off
+- 19 clips, no crash. Gameplay 15-24 fps, render thread 22-53 ms, GPU 47-63 ms: in this area the GPU is the limit
+  now (profile 23:36-23:40, 48 ms timed: lighting 6C05F76B 3.57 / 610E7809 2.13 / 68FD791C 1.60, G-buffer 50D2DE53
+  3.05 / 1CBF5202 1.71 / 39DBD733 1.52 / 2419F081 1.52, composites D51046C5 2.04 / 97F6587D 1.81 / 00C341C5 1.15,
+  resolves and copies ~9 ms: 1280x704 colour 1.78, 640x352 1.17, shadow cascades into the 2304x768 atlas 1.16,
+  colour to depth 640x352 1.02, 1280x720 1.02, 1280x704 depth 0.97).
+- A/B 240 (parallel fills), two cycles: on 33.5 / 36.2 ms render thread, off 29.7 / 34.0; GPU on 61.2 / 61.5, off
+  55.9 / 61.0: no gain (the worker took 40 % of 656 k pieces, 254 KB a kick); the copies compete for the memory the GPU
+  reads. Off by default.
+- banjo_renut_texture_urgency_by_heap: still 100-1150 textures released every 10 s, now by the governor's critical
+  mark: with textures kept longer the heap fell to 27-59 MB free (hw44 91-110); the GPU region keeps ~290 MB free in
+  39 ranges (largest 29 MB) that the heap cannot use. Off by default (hw44's rule). The thrash is a memory limit:
+  images 385 MB, buffers 104 MB, host command buffers 59 MB, stream cache pool 64 MB, upload rings 32 MB.
+- The lighting shaders decode the 360's piecewise-linear gamma per fetch (7 blocks, 30 compares each): not the
+  host's sRGB, so no exact hardware path.

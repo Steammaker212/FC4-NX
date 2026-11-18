@@ -2390,7 +2390,7 @@ uint32_t PrebuildWorkers(uint32_t renut_count) {
 #endif
 }
 
-REXCVAR_DEFINE_BOOL(banjo_renut_texture_urgency_by_heap, true, "Banjo/Renut",
+REXCVAR_DEFINE_BOOL(banjo_renut_texture_urgency_by_heap, false, "Banjo/Renut",
                     "fc4-nx (2026-11-17, hw45, A/B 239): banjo_renut_memory_policy releases idle textures after 8 frames "
                     "only when sasrt_memory_governor finds the heap critical (30 when low, else 120), not whenever the "
                     "budget left is under half of banjo_renut_textures_reserve_mb (always so with FC4's 768 MB)");
@@ -2398,7 +2398,7 @@ bool TextureUrgencyByHeapOn() {
   static const bool on = REXCVAR_GET(banjo_renut_texture_urgency_by_heap);
   return on && g_ab_off.load(std::memory_order_relaxed) != 239;
 }
-REXCVAR_DEFINE_BOOL(banjo_renut_parallel_fills, true, "Banjo/Renut",
+REXCVAR_DEFINE_BOOL(banjo_renut_parallel_fills, false, "Banjo/Renut",
                     "fc4-nx (2026-11-17, hw45, A/B 240): the vertex conversions and fetch copies of a kick "
                     "(FlushVertexFillsLocked) shared with a worker on banjo_renut_parallel_fills_core when they are "
                     "64 KB or more: the same bytes into the same places, done before the list is submitted");
