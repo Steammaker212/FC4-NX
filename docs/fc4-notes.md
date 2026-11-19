@@ -1895,3 +1895,16 @@ the default settings on the base on as they are tuned for accuracy and performan
   (shader name, stage, the constants that differ from its defaults) is appended every 10 s; the shader compiler NRO
   queues each listed variant whose shader a level has loaded and the cache lacks (Deko3DVariantListTick, every 5 s,
   48 a tick), and its status file counts them. The package ships the union of testers' lists.
+
+## Console run hw50 (2026-11-18 23:50-00:05): no fault in either NRO; the tester beta
+- out/switch_runs/hw50 (compiler.log, play.log, 23 captures). The compiler NRO first (6 min; the variant list did not
+  exist yet, so it listed 0 and wrote 2,929 variants), then the play NRO (8.5 min, read 2,929 variants of 903 shaders).
+  No GPU queue failure, no crash report (hw48d's two runs faulted at 4-5 minutes). The play NRO compiled 17 variants
+  and read 2,320 from the cache in the background.
+- Play NRO in the world: 14-27 fps, mostly 17-23; GPU 30-46 ms; render thread 23-63 ms, which follows the draws: about
+  1,100-1,300 draws a frame cost 40-50 ms (35-40 us a draw), 400-700 draws 23-28 ms. Both are above 33 ms: next, the
+  render thread's cost per draw and the GPU's main pass (30 ms of 52 in hw48d's tail).
+- Not yet run on the console: the compiler NRO building listed variants its cache lacks (the list was empty at its
+  start). The beta package ships the list with a cache that already has those variants.
+- Tester beta: out/beta/fc4-nx-beta-20261119(.zip) (hw50 NROs, hw49's 74 overrides, the SD's DKSH cache, 4,991
+  pipelines, 2,968 variants). For testers only (game-derived files).

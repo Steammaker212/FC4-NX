@@ -23,6 +23,10 @@ Two hbmenu entries, one game folder (switch/fc4-nx), one shader cache (switch/fc
    switch/fc4-nx-shaders/shader_compiler_status.txt ("The pipeline list is done" when the list is finished). It does
    not close by itself: quit it as you quit the game.
 
+What to expect (beta, 2026-11-19): native 720p with the game's own look; menus at 30 fps, the open world at about
+17-25 fps (both the GPU and the drawing thread are still above the 33 ms a frame that 30 fps needs; work goes on).
+The first minutes in a new area can stutter while shaders compile. Crashes: send the crash report and the log.
+
 Settings: switch/fc4-nx/katamari.toml (written at the first start; the comments explain each one).
 
 Sending findings back (this is how the shader work of all testers gets combined):

@@ -35,6 +35,7 @@ ap.add_argument('--nro', default=os.path.join(ROOT, 'app', 'out', 'switch-pgo-us
 ap.add_argument('--sd', default='D:/switch/fc4-nx', help='the game folder on the maintainer\'s SD card')
 ap.add_argument('--overrides', default=os.path.join(ROOT, 'out', 'shader_override_hw49'))
 ap.add_argument('--list', action='append', default=[], help='pipeline lists to merge (default: the SD\'s)')
+ap.add_argument('--variants', action='append', default=[], help='variant lists to merge (default: the SD\'s)')
 ap.add_argument('--out', default=os.path.join(ROOT, 'out', 'beta'))
 ap.add_argument('--zip', action='store_true')
 ap.add_argument('--no-cache', action='store_true', help='leave the compiled shader cache out (testers compile all)')
