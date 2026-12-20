@@ -1030,19 +1030,8 @@ void D3D_Lock3DSurface_hook(u32 texture, u32 level, mapped_u32 locked_box, mappe
 // and calls D3D_LockSurface with (texture, r4, slice r5, level r6, flags r7, the four outputs r8-r10 and +84 on the
 // stack); D3D_LockResource reads r3-r10, one more than the base's form. Lock3DSurface keeps the base's form (it calls
 // LockSurface with 0, 0 for the unused argument and the slice).
-[[maybe_unused]] u32 LockResource_unused_hook(u32 resource, u32 /*unused*/, u32 type, u32 mip_lock, u32 base_address,
-                                              u32 mip_address, u32 address, u32 size, u32 flags, u32 cache_flags) {
-  return LockResource_hook(resource, type, mip_lock, base_address, mip_address, address, size, flags, cache_flags);
-}
-[[maybe_unused]] void D3D_LockSurface_unused_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level, u32 flags,
-                                                  mapped_u32 address, mapped_u32 row_pitch, mapped_u32 slice_bytes,
-                                                  mapped_u32 tail_offset) {
-  D3D_LockSurface_hook(texture, slice, level, flags, address, row_pitch, slice_bytes, tail_offset);
-}
-[[maybe_unused]] void D3D_Lock2DSurface_unused_hook(u32 texture, u32 /*unused*/, u32 slice, u32 level,
-                                                    mapped_u32 locked_rect, mapped_u32 rect, u32 flags) {
-  D3D_Lock2DSurface_hook(texture, slice, level, locked_rect, rect, flags);
-}
+// fc4-nx (2026-12-20, the ultimate sync): Far Cry 4's LockResource_hook and D3D_LockSurface_hook above already take
+// the unused argument (its XDK's form), so these wrappers are not needed here.
 
 // The lock entry points, which only pick the texture, slice and level.
 void D3DArrayTexture_LockRect_hook(u32 texture, u32 slice, u32 level, mapped_u32 locked_rect,

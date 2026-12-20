@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdio>  // fc4-nx
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/string.h>
@@ -947,6 +948,10 @@ u32 XamShowDeviceSelectorUI_entry(u32 user_index, u32 content_type, u32 content_
 void XamShowDirtyDiscErrorUI_entry(u32 user_index) {
   REXKRNL_ERROR("XamShowDirtyDiscErrorUI called! user_index={}", uint32_t(user_index));
   REXKRNL_ERROR("This indicates a disc/file read error - check that all game files exist");
+  // fc4-nx (2026-12-20): to stderr too (rex_stderr.log); the "[io] read FAILED" lines before it name the file.
+  std::fprintf(stderr, "[xam] XamShowDirtyDiscErrorUI: the game reported a disc read error and will stop (the [io] lines "
+               "above name the read that failed; check that file in game_root)\n");
+  std::fflush(stderr);
 
   const Runtime* emulator = REX_KERNEL_STATE()->emulator();
   ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();

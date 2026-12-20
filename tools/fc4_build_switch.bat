@@ -13,7 +13,7 @@ rem fc4-nx: no Mesa/NVK SDK here; deko3d only, so only Vulkan headers are needed
 if "%NVK_SDK%"=="" set "NVK_SDK=%~dp0..\sdk\thirdparty\vulkan-headers"
 if "%BUILD_DIR%"=="" set "BUILD_DIR=%ROOT%\app\out\switch"
 if "%JOBS%"=="" set "JOBS=10"
-if not exist "%BUILD_DIR%\CMakeCache.txt" (
+if not exist "%BUILD_DIR%\build.ninja" (
   cmake -S "%ROOT%\app" -B "%BUILD_DIR%" -G Ninja -DCMAKE_BUILD_TYPE=Release ^
     "-DCMAKE_TOOLCHAIN_FILE=%ROOT%\tools\switch\cmake\switch-devkitA64.cmake" ^
     "-DREXSDK_DIR=%ROOT%\sdk" "-DREXGLUE_SWITCH_NVK_SDK=%NVK_SDK%" ^

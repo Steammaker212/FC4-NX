@@ -2199,7 +2199,7 @@ namespace plume {
     // them back never raised sbrk's room: Far Cry 4 at 720p has ~200 MB of it and ~120 MB free in the region, and every
     // frame that retired an image gave back its chunks and the target-block cache (19 MiB), made again the next frame
     // (the log's "image heap: 19 MiB of empty chunks given back" each frame; 7,434 target blocks made in 4 minutes).
-    static bool heapRoomShort(uint64_t kept) {
+    static bool heapRoomShort(uint64_t kept = 0) {
         char *brk = static_cast<char *>(sbrk(0));
         uint64_t room = (brk && fake_heap_end > brk) ? uint64_t(fake_heap_end - brk) : 0;
         Deko3DGpuRegionInfo region{};
@@ -3976,7 +3976,7 @@ namespace plume {
     namespace {
     struct VariantListEntry {
         std::string name, compact;  // compact: "id=value,..." (the defines, plume's order)
-        std::shared_ptr<const std::string> glsl;  // once a shader of the name was met
+        std::shared_ptr<Deko3DGlslSource> glsl;  // once a shader of the name was met (the base's packed source)
         DkStage stage = DkStage_Vertex;
         bool done = false;
     };
@@ -4118,7 +4118,10 @@ namespace plume {
                     if (e.done || !e.glsl)
                         continue;
                     const std::string defines = vlDefines(e.compact);
-                    const std::string &glsl = *e.glsl;
+                    const std::shared_ptr<const std::string> glslText = e.glsl->text();
+                    if (!glslText)
+                        continue;
+                    const std::string &glsl = *glslText;
                     const size_t nl = glsl.find('\n');
                     std::string source;
                     if (nl == std::string::npos || defines.empty()) {

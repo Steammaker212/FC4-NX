@@ -13,6 +13,7 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <atomic>
+#include <cstdio>  // fc4-nx: NoteReadFailure
 #include <chrono>
 #include <condition_variable>  // pgr3-nx (2026-12-02): the async reads
 #include <deque>
@@ -554,6 +555,20 @@ AsyncReads& Async() {
   return a;
 }
 
+// fc4-nx (2026-12-20, a tester's crash in the village defence): a read that failed is written to stderr (rex_stderr.log,
+// which testers send) with the file, place and status. Far Cry 4 answers a failed read with XamShowDirtyDiscErrorUI and
+// exits, and nothing said which file it was. The first 32 a run; end of file is not a failure here.
+std::atomic<uint32_t> g_read_failures_logged{0};
+void NoteReadFailure(XFile& file, X_STATUS status, uint64_t offset, uint32_t length, uint32_t got) {
+  if (status == X_STATUS_END_OF_FILE || XSUCCEEDED(status))
+    return;
+  if (g_read_failures_logged.fetch_add(1, std::memory_order_relaxed) >= 32)
+    return;
+  std::fprintf(stderr, "[io] read FAILED: %s at %llu, %u bytes asked, %u read, status %08X\n", file.path().c_str(),
+               static_cast<unsigned long long>(offset), length, got, static_cast<uint32_t>(status));
+  std::fflush(stderr);
+}
+
 void AsyncReadMain() {
   AsyncReads& a = Async();
   for (;;) {
@@ -568,6 +583,7 @@ void AsyncReadMain() {
     const uint64_t t0 = NowUs();
     const X_STATUS result = r.file->Read(r.buffer, r.length, r.offset, &bytes_read, r.apc_context);
     ReleasePendingRange(r.pending_slot);  // pgr3-nx (2026-12-03): its bytes written, their pages marked
+    NoteReadFailure(*r.file, result, r.offset, r.length, bytes_read);  // fc4-nx
     const uint64_t t1 = NowUs();
     NoteRead(t1 - t0, bytes_read, r.file->path(), r.offset);
     MaybeSummaryIo(t1);
@@ -1005,6 +1021,7 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, mapped_void apc_routine_
                           /*notify_completion=*/!complete_after_iosb);  // port 898: told below, after the status block
       read_status = result;
       read_bytes = bytes_read;
+      NoteReadFailure(*file, result, displacement, buffer_length, bytes_read);  // fc4-nx
       if (const int32_t us_kb = REXCVAR_GET(masseffect_io_us_per_kb); us_kb > 0 && bytes_read) {
         std::this_thread::sleep_for(std::chrono::microseconds(uint64_t(us_kb) * bytes_read / 1024));
       }

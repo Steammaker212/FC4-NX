@@ -4286,23 +4286,24 @@ bool RestoreDepthFromColorLocked(HostSurface *depth, HostSurface *color);  // sa
 
 // blur-nx (2026-11-13, #55): GatherTargets on the target words (draw.h kResolveTargetWords: the four render targets,
 // then the depth-stencil surface), as a queued clear keeps them.
-bool GatherTargetsWords(const u32 *words, Targets &t);
+// fc4-nx (2026-12-20): with the device, its surfaces placed with the register copies (DeviceSurfaceLocked).
+bool GatherTargetsWords(const u32 *words, Targets &t, const GuestDevice *device = nullptr);
 bool GatherTargets(const GuestDevice &device, Targets &t) {
   u32 words[kResolveTargetWords];
   ReadResolveTargets(device.Bytes(0), words);
-  return GatherTargetsWords(words, t);
+  return GatherTargetsWords(words, t, &device);
 }
-bool GatherTargetsWords(const u32 *words, Targets &t) {
+bool GatherTargetsWords(const u32 *words, Targets &t, const GuestDevice *device) {
   for (u32 i = 0; i < d3d::kMaxRenderTargets; ++i) {
     const u32 va = words[i];
     if (!va)
       break;
-    HostSurface *surface = DeviceSurfaceLocked(device, i);  // fc4-nx (2026-11-11)
+    HostSurface *surface = device ? DeviceSurfaceLocked(*device, i) : GetHostSurfaceLocked(va);  // fc4-nx (2026-11-11)
     if (!surface || surface->depth)
       break;
     t.colors[t.color_count++] = surface;
   }
-  HostSurface *depth = DeviceSurfaceLocked(device, 4);  // fc4-nx (2026-11-11)
+  HostSurface *depth = device ? DeviceSurfaceLocked(*device, 4) : GetHostSurfaceLocked(words[4]);  // fc4-nx
   if (depth && depth->depth) {
     // rr6-nx (2026-11-02, rr6_depth_covers_colour): a colour target larger than the depth surface under it.
     if (t.color_count && depth->scale == t.colors[0]->scale &&
@@ -7077,15 +7078,15 @@ REXCVAR_DEFINE_BOOL(banjo_renut_spec_from_held, true, "Banjo/Renut",
                     "fc4-nx (2026-11-13, hw32): a pushed draw's fetch constants 950-973 (sign, gamma and exponent words) "
                     "from the words the GPU reads (the held copy of the pushed block), not the draw's block: the same "
                     "values its shader reads without them, so the same pixels. Off: from the draw's block (hw30-hw31)");
-uint64_t g_spec_held_differ = 0;
+uint64_t g_fc_spec_held_differ = 0;
 [[gnu::cold, gnu::noinline]] void NoteSpecHeldDiffer(const ShaderCacheEntry *ps_entry, u32 r, u32 own, u32 gpu,
                                                      const char *what) {
-  ++g_spec_held_differ;
+  ++g_fc_spec_held_differ;
   static u32 logged = 0;
-  if (logged < 32 || std::has_single_bit(g_spec_held_differ)) {
+  if (logged < 32 || std::has_single_bit(g_fc_spec_held_differ)) {
     ++logged;
     RGPU_WARN("[renut] spec words from the GPU's: PS {:016X} fetch {} {} word {:08X}, the draw's {:08X} ({} so far; "
-              "banjo_renut_spec_from_held)", ps_entry ? ps_entry->hash : 0, r, what, gpu, own, g_spec_held_differ);
+              "banjo_renut_spec_from_held)", ps_entry ? ps_entry->hash : 0, r, what, gpu, own, g_fc_spec_held_differ);
   }
 }
 // The block a pushed draw's fetch constants are made from (null: sc itself).
@@ -10733,17 +10734,17 @@ REXCVAR_DEFINE_BOOL(renut_fetch_copy_census, false, "Renut/Diagnostics",
                     "vertex shader), logged every 10 s as \"[fetch census]\" lines. Diagnostics only: no change to "
                     "what is drawn")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-struct FetchCensusEntry {
+struct PgrFetchCensusEntry {
   u32 size = 0;
   uint64_t vs = 0;
   uint64_t copies = 0;
   uint64_t bytes = 0;
 };
-std::unordered_map<uint64_t, FetchCensusEntry> g_fetch_census;  // key: guest physical address << 32 | size
+std::unordered_map<uint64_t, PgrFetchCensusEntry> g_pgr_fetch_census;  // key: guest physical address << 32 | size
 uint64_t g_fetch_census_vs = 0;  // the draw's vertex shader, set by UploadVertexFetchData's callers
 uint64_t g_fetch_census_kicks = 0, g_fetch_census_kicks_all = 0;
-RENUT_SWITCH_HOT(FetchCensusOn, ::banjo::renut_gpu::kDsFetchCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
-bool FetchCensusOn_slow_() {
+RENUT_SWITCH_HOT(PgrFetchCensusOn, ::banjo::renut_gpu::kDsFetchCensusOn)  // pgr4-nx (2026-12-09, the inlining pass)
+bool PgrFetchCensusOn_slow_() {
   static const bool on = REXCVAR_GET(renut_fetch_copy_census);
   return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsFetchCensusOn, on);
 }
@@ -12791,9 +12792,9 @@ UploadAllocation UploadVertexFetchData(const GuestDevice &device, const DrawCall
         ++g_fetch_census_copies[5];
         g_fetch_census_copies[6] += c.size;
       }
-      if (queued && FetchCensusOn()) [[unlikely]] {
+      if (queued && PgrFetchCensusOn()) [[unlikely]] {
         // pgr4-nx (2026-12-05, renut_fetch_copy_census): this draw queued a copy of the buffer.
-        FetchCensusEntry &e = g_fetch_census[(uint64_t(PhysicalOf(c.src + c.lead)) << 32) | (c.size - c.lead)];
+        PgrFetchCensusEntry &e = g_pgr_fetch_census[(uint64_t(PhysicalOf(c.src + c.lead)) << 32) | (c.size - c.lead)];
         if (!e.copies) {
           e.size = c.size - c.lead;
           e.vs = g_fetch_census_vs;
@@ -17174,7 +17175,7 @@ void FlushVertexFillsLocked() {
       g_contained_draws = g_contained_bytes = 0;
     }
   }
-  if (FetchCensusOn()) [[unlikely]] {
+  if (PgrFetchCensusOn()) [[unlikely]] {
     // pgr4-nx (2026-12-05, renut_fetch_copy_census): the kicks, and every 10 s the buffers copied most (by bytes).
     ++g_fetch_census_kicks_all;
     if (had_copies)
@@ -17182,7 +17183,7 @@ void FlushVertexFillsLocked() {
     static auto next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     if (std::chrono::steady_clock::now() >= next) {
       next = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-      std::vector<std::pair<uint64_t, FetchCensusEntry>> top(g_fetch_census.begin(), g_fetch_census.end());
+      std::vector<std::pair<uint64_t, PgrFetchCensusEntry>> top(g_pgr_fetch_census.begin(), g_pgr_fetch_census.end());
       std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
       uint64_t all_bytes = 0, all_copies = 0;
       for (const auto &t : top) {
@@ -17195,7 +17196,7 @@ void FlushVertexFillsLocked() {
         RGPU_INFO("[fetch census]   {:08X} {} bytes: {} copies, {:.1f} MB; first vertex shader {:016X}",
                   uint32_t(top[i].first >> 32), top[i].second.size, top[i].second.copies,
                   double(top[i].second.bytes) / 1048576.0, top[i].second.vs);
-      g_fetch_census.clear();
+      g_pgr_fetch_census.clear();
       g_fetch_census_kicks = g_fetch_census_kicks_all = 0;
     }
   }
@@ -19398,7 +19399,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // pgr4-nx (A/B 555): the switch first (off for PGR4), then the write sequence's global.
   if (!targets_changed && targets.depth &&
       (ab == 555 ? g_surface_write_seq != f.sasrt_write_seq && DepthRestoreSw()
-                 : DepthRestoreSw() && g_surface_write_seq != f.sasrt_write_seq)) &&
+                 : DepthRestoreSw() && g_surface_write_seq != f.sasrt_write_seq) &&
       !ColorToDepthDueLocked(targets.depth)) {  // fc4-nx (2026-11-12): see GatherTargets
     if (HostSurface *color = DepthRestoreSourceLocked(targets.depth))
       RestoreDepthFromColorLocked(targets.depth, color);
@@ -20106,7 +20107,7 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     }
     const uint64_t old_data = sc.vertex_fetch_data;
     const u32 old_bytes = sc.vertex_fetch_bytes;
-    if (FetchCensusOn()) [[unlikely]]
+    if (PgrFetchCensusOn()) [[unlikely]]
       g_fetch_census_vs = vs->hash;  // pgr4-nx (renut_fetch_copy_census)
     if (ReuseCensusOn()) [[unlikely]]
       ReuseCensusFetch(device, call, fetch_mask);  // pgr4-nx (renut_reuse_census)
@@ -25942,7 +25943,7 @@ bool DrawStateLockedInner(const u8 *device_state, const DrawCall &call, const Re
     g_fetch_record.count = 0;
     g_fetch_record.unusable = call.up_vertices != nullptr;
   } else {
-    if (FetchCensusOn()) [[unlikely]]
+    if (PgrFetchCensusOn()) [[unlikely]]
       g_fetch_census_vs = vs ? vs->hash : 0;  // pgr4-nx (renut_fetch_copy_census)
     fetch_alloc = UploadVertexFetchData(device, call, fetch_mask, sc);
     // banjo-nx (2026-10-26): what it set: the mask's slots and the data's address and size.

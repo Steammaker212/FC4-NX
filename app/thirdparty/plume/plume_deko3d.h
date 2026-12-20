@@ -1447,11 +1447,6 @@ namespace plume {
     void Deko3DSetLeanBarriers(bool on);   // fc4-nx (2026-11-11): in-run A/B targets 71, 72, 74
     void Deko3DSetMergeBarriers(bool on);
     void Deko3DSetDiscardClears(bool on);
-    void Deko3DInvalidateZcull(RenderCommandList *commandList);  // fc4-nx (2026-11-12): after a shader-written depth
-    // banjo-nx (2026-10-28, render-thread round): how many graphics pipelines are provisional now (made at creation,
-    // dropped when refreshPipeline finds every variant or the pipeline goes), and whether a draw may take a zero count
-    // as its answer (Deko3DSetProvisionalCount; Banjo's A/B 68). Every draw asked its pipeline (a line of the pipeline
-    // object: night_gpu5's profile had the check at 0.9 % of the render thread) although nearly every frame has none.
     extern std::atomic<int> g_deko3dProvisionalPipelines;
     extern bool g_deko3dProvisionalCount;
     void Deko3DSetProvisionalCount(bool on);
@@ -1526,11 +1521,6 @@ namespace plume {
         // fc4-nx (2026-11-13, hw31): colour targets with hardware compression (as before: on). Off: a test of Far Cry 4's
         // black 16x16 tiles (where a flat surface covers a whole tile: the tiles compression packs).
         bool colorCompression = true;
-        // fc4-nx (2026-11-11): discardTexture clears a new render or depth target (bound alone, then the command
-        // list's framebuffer again). Images are sub-allocated from reused memory with hardware compression: a target
-        // held the bytes and compression state of whatever was there before, and a blend into it, or a read of a part
-        // not yet drawn, gave that back (D3D12 discards; plume's deko3d discard did nothing).
-        bool discardClears = true;
         bool zcull = false;
         // sasrt-nx (2026-11-11, port 82; its GPU list's row 2; UNTESTED), sasrt_gpu_precise_stencil_write: a pipeline's
         // "may write the depth target" (writesDepthStencil, the mark a read decompresses after) leaves out the stencil
@@ -1596,7 +1586,7 @@ namespace plume {
         // Port 558 (banjo_deko3d_discard_clears): discardTexture (a new render target, no defined content) clears it,
         // colour to 0 and depth to 1 with stencil 0xFF (decompressed), instead of leaving the memory it was given as it
         // was: Watch Dogs' and Far Cry 4's menus showed a reused target's old tiles as stripes on the console.
-        bool discardClears = false;
+        bool discardClears = true;  // fc4-nx: on (Far Cry 4 needs it; its own copy merged into this one)
         // Port 564 (fnv-nx, CypherNoodle/FNV-NX at e9e53ce; banjo_deko3d_compile_recheck): a draw and the prebuild can
         // queue the same cache miss before either result exists, and the one uam thread compiled it twice. Each compile
         // a thread waits for is stored in the cache file by the uam thread as it finishes, and the next such job looks

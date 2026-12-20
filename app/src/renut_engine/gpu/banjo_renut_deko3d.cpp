@@ -52,11 +52,7 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_compile_lend_draw_only, true, "Banjo/Renut",
                     "lends nothing (Theft4-NX: its 0x3B lent to 13 s compiles starved a game thread on the same core, "
                     "freezes of 1-8 s). false: every blocking compile lends, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(banjo_deko3d_discard_clears, true, "Banjo/Renut",
-                    "deko3d: a render target renut has just made is cleared (colour 0, depth 1) instead of keeping what "
-                    "its memory held: a reused target's old tiles showed through Watch Dogs' and Far Cry 4's menus as "
-                    "stripes on the console. false: left as it was, as before")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DECLARE(bool, banjo_deko3d_discard_clears);  // fc4-nx: one definition, in banjo_renut_tuning.cpp (A/B 903)
 REXCVAR_DEFINE_INT32(banjo_deko3d_warp_scratch_kb, 128, "Banjo/Renut",
                      "deko3d: each GPU warp's scratch memory, KiB (32-1024), fixed at start; a shader that needs more is "
                      "not loaded and the log says so. 128 (about 16 MB in all); a port with bigger shaders raises it "

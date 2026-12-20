@@ -9,6 +9,10 @@ project(renut LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# fc4-nx (2026-12-20, the ultimate sync): Far Cry 4 has no Opus media (its audio is XMA, its movies Bink), so the base's
+# switch-libopus link (sdk/src/filesystem, REX_SWITCH_OPUS) stays off: no portlib needed, nothing linked for it.
+set(REX_SWITCH_OPUS OFF CACHE BOOL "Switch: link devkitPro's switch-libopus (Far Cry 4: no Opus media)")
+
 # banjo-nx (from peggle2-nx, 2026-10-13): -mearly-ra=none for everything compiled for the console. devkitA64 GCC 16.1
 # runs an AArch64 "early register allocation" pass at -O2 and above (-mearly-ra=all). In Peggle 2's console build it
 # dropped 38 of the table lookups of the XDK's streaming copy (the two-register lookup of the NEON vperm helper,

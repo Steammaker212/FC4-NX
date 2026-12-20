@@ -540,9 +540,6 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface, uint32_t source_override,
   }
   if (!pipeline)
     return false;
-  plume::RenderPipeline *rcas = filter == 2 ? Pipeline(s, surface->format, 3) : nullptr;
-  if (filter == 2 && !rcas)
-    return false;
   HostSurface *ui = UiSurfaceLocked(surface);
   const uint32_t source_slot = source_override != kInvalidDescriptor ? source_override : SurfaceSampleSlotLocked(surface);
   if (!ui || source_slot == kInvalidDescriptor)

@@ -625,7 +625,7 @@ SsFilterMemo g_ssfilter_memo[kTouchSlots][2][26];
 // be another device's too). Its test compares the device's current words with the result it stored, so a hit is the
 // computation's own answer whichever device wrote it; this one is the drawing thread's.
 SsFilterMemo g_ssfilter_memo_draw[2][26];
-void SsFilter(Device d, u32 s, u32 v, bool mag) {  // 0x821FE308 / 0x821FE3D0
+void SsFilter(Device d, u32 s, u32 v, bool mag) {  // 0x8222F1B8 / 0x8222F280 (Far Cry 4)
   const bool memo_on = ::ssasr::host50::On(::ssasr::host50::N(61)) && d.slot - 1 < kTouchSlots - 1 && s < 26;  // (a slot of its own)
   SsFilterMemo *memo = memo_on ? &g_ssfilter_memo[d.slot][mag ? 1 : 0][s] : nullptr;
   if (!memo && (g_setter_hot.round3 & kRound3SsFilter) && d.va && d.va == g_setter_hot.dev_va && s < 26 &&
@@ -645,8 +645,8 @@ void SsFilter(Device d, u32 s, u32 v, bool mag) {  // 0x821FE308 / 0x821FE3D0
   const bool memo_hit = memo && memo->valid && memo->v == v && memo->dword4 == d.W(Fetch(s, 4)) &&
                         memo->dword3 == d.W(Fetch(s, 3)) && memo->aniso == d.B(kMaxAnisotropy + s) &&
                         memo->z == d.B(kZFilter + s);
-void SsFilter(Device d, u32 s, u32 v, bool mag) {  // 0x8222F1B8 / 0x8222F280
-  const u32 aniso = kAnisoFilter[d.B(kMaxAnisotropy + s) % kAnisoFilter.size()];
+  const u32 hit_d3 = d.W(Fetch(s, 3)), hit_d4 = d.W(Fetch(s, 4));
+#endif
   const u32 anisotropic = v >> 2;
   const u32 dword4 = d.W(Fetch(s, 4));
   const u32 other = Extract(dword4, mag ? 11 : 10, 1);

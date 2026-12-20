@@ -5,6 +5,7 @@
 // Each comes back with its own file once it has been moved to Beautiful Katamari's functions (docs/katamari-notes.md).
 
 #include <rex/cvar.h>
+#include <rex/logging.h>
 
 #include <atomic>
 #include <chrono>
@@ -44,12 +45,50 @@ REXCVAR_DEFINE_STRING(frame_cap, "Off", "Katamari/Performance",
 // renut_engine/frameHooks.cpp, called at the end of the game's Swap (d3d/hooks/device.cpp). With the display's refresh
 // known (the Switch) a frame is released at a refresh plus the measured phase (renut_engine/display_sync.h), else on its
 // own timer; a late frame goes at once. Off, it returns at the first test and starts no thread.
+// fc4-nx (2026-12-20, the ultimate sync): the base's live cap (blur-nx's game menu), "Game" (pgr3-nx: the game's
+// presentation interval, from device.cpp's Swap and CreateDevice hooks) and LSFG's hold (port 742), ahead of the limiter.
+static std::atomic<int> g_game_interval_fps{0};
+void renutSetPresentationInterval(uint32_t interval) {
+  const int fps = interval == 2 ? 30 : interval == 4 ? 20 : interval == 8 ? 15 : 0;
+  static std::atomic<bool> logged{false};
+  if (g_game_interval_fps.exchange(fps, std::memory_order_relaxed) != fps || fps ||
+      !logged.exchange(true, std::memory_order_relaxed))
+    REXLOG_INFO("[renut] the game's presentation interval {:08X}: frame_cap \"Game\" paces {}", interval,
+                fps ? std::to_string(fps) + " frames a second" : std::string("as \"Off\" (the display's refresh)"));
+}
+namespace {
+// frame_cap's value as frames a second; -1 for "Game" (the game's interval, read at each frame).
+int FrameCapSetting() {
+  const std::string &v = REXCVAR_GET(frame_cap);
+  if (v == "Game" || v == "game")
+    return -1;
+  return v.empty() || v == "Off" ? 0 : std::atoi(v.c_str());
+}
+}  // namespace
+// The cap chosen in the game menu, from the next frame (-1: frame_cap's; -2: "Game").
+static std::atomic<int> g_frame_cap_live{-1};
+void BlurSetFrameCapLive(int fps) {
+  g_frame_cap_live.store(fps == -2 ? -2 : fps < 0 ? 0 : fps, std::memory_order_relaxed);
+}
+int BlurFrameCapNow() {
+  const int live = g_frame_cap_live.load(std::memory_order_relaxed);
+  if (live >= 0)
+    return live;
+  const int setting = live == -2 ? -1 : FrameCapSetting();
+  return setting < 0 ? g_game_interval_fps.load(std::memory_order_relaxed) : setting;
+}
+// Port 742 (renut_lsfg_low_latency): the rate LSFG holds the game to (0: none), from lsfg_present.cpp.
+std::atomic<int> g_renut_lsfg_hold_fps{0};
+
 void renutFrameLimit() {
   using clock = std::chrono::steady_clock;
-  static const int fps = [] {
-    const std::string &v = REXCVAR_GET(frame_cap);
-    return v.empty() || v == "Off" ? 0 : std::atoi(v.c_str());
-  }();
+  static const int configured = FrameCapSetting();
+  const int live = g_frame_cap_live.load(std::memory_order_relaxed);
+  int fps = live >= 0 ? live
+            : (live == -2 || configured < 0) ? g_game_interval_fps.load(std::memory_order_relaxed)  // "Game"
+                                             : configured;
+  if (const int held = g_renut_lsfg_hold_fps.load(std::memory_order_relaxed); held > 0 && (fps <= 0 || fps > held))
+    fps = held;
   // pacman-nx (2026-11-03, pacman_vblank_display_sync, futari-nx's): with no frame cap the display's refresh starts the
   // game's next frame (display_sync.h). The game's speed follows its frames.
   if (fps <= 0) {
