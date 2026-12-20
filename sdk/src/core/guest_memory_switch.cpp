@@ -10,6 +10,7 @@
 #include <switch.h>
 
 #include <algorithm>
+#include <memory>  // ssasr-nx (2026-11-27): the TLB test's heap line
 #include <map>
 #include <set>
 #include <atomic>
@@ -185,6 +186,75 @@ Handle SelfProcessHandle() {
 
 // banjo-nx (2026-10-17): hbloader passes the process handle; an emulator (Ryujinx) runs NROs without a loader, so
 // there is none: a handle got from a session to itself (above), else the current-process pseudo-handle.
+/*
+ * Port 832 (pes13-nx, f44d36ae, 2026-12-10, GPL-3.0): without a loader the pseudo-handle is not enough on every emulator.
+ * Eden (like the real kernel, which resolves svcMapProcessMemory's handle without pseudo-handles) answered 0xE401 to
+ * every view map ("[gm diag] ... last result 0xE401, mapped 0 KB"), and the game wrote into an unmapped window. A real
+ * handle to this process comes from copying the pseudo-handle over IPC to ourselves: the kernel turns a copied
+ * pseudo-handle into a real one. Done once, from RexGmInit, before virtmemLock (threadCreate takes it too).
+ *
+ * REX_GM_SELF_HANDLE (0 by default: the build option for an emulator that needs it; Ryujinx runs with the pseudo-handle
+ * as before). Only without a loader (envGetOwnProcessHandle() is INVALID_HANDLE); any failure keeps the pseudo-handle.
+ * The helper thread waits at most kSelfHandleWaitNs and the client session is closed before it is waited for, so a
+ * kernel that does not support the IPC can neither hang the start nor leak a thread.
+ */
+#ifndef REX_GM_SELF_HANDLE
+#define REX_GM_SELF_HANDLE 0
+#endif
+Handle g_self_handle = INVALID_HANDLE;
+uint32_t g_self_handle_rc = 0xFFFFFFFFu;  /* not tried */
+
+#if REX_GM_SELF_HANDLE
+constexpr u64 kSelfHandleWaitNs = 2000000000ull;
+
+struct SelfHandleServer {
+    Handle server;
+    Handle got;
+    Result rc;
+};
+
+void SelfHandleServerMain(void* arg) {
+    auto* ctx = static_cast<SelfHandleServer*>(arg);
+    s32 idx = 0;
+    ctx->rc = svcReplyAndReceive(&idx, &ctx->server, 1, INVALID_HANDLE, kSelfHandleWaitNs);
+    if (R_FAILED(ctx->rc)) return;
+    const HipcParsedRequest req = hipcParseRequest(armGetTls());
+    if (req.meta.num_copy_handles == 1) ctx->got = req.data.copy_handles[0];
+    hipcMakeRequestInline(armGetTls(), .type = 0);
+    svcReplyAndReceive(&idx, &ctx->server, 0, ctx->server, 0);  /* the reply; its timeout result is expected */
+}
+
+void InitSelfHandle() {
+    if (g_self_handle_rc != 0xFFFFFFFFu) return;
+    if (envGetOwnProcessHandle() != INVALID_HANDLE) { g_self_handle_rc = 0; return; }
+    Handle server = INVALID_HANDLE, client = INVALID_HANDLE;
+    Result rc = svcCreateSession(&server, &client, false, 0);
+    if (R_FAILED(rc)) { g_self_handle_rc = rc; return; }
+    SelfHandleServer ctx{server, INVALID_HANDLE, 0};
+    Thread t;
+    rc = threadCreate(&t, SelfHandleServerMain, &ctx, nullptr, 0x4000, 0x2C, -2);
+    if (R_SUCCEEDED(rc)) {
+        rc = threadStart(&t);
+        if (R_SUCCEEDED(rc)) {
+            HipcRequest req = hipcMakeRequestInline(armGetTls(), .type = 4, .num_copy_handles = 1);
+            req.copy_handles[0] = CUR_PROCESS_HANDLE;
+            rc = svcSendSyncRequest(client);
+        }
+        svcCloseHandle(client);  /* also when the send failed: the server's wait ends (session closed) */
+        client = INVALID_HANDLE;
+        threadWaitForExit(&t);
+        threadClose(&t);
+    }
+    if (client != INVALID_HANDLE) svcCloseHandle(client);
+    svcCloseHandle(server);
+    if (R_SUCCEEDED(rc) && R_FAILED(ctx.rc)) rc = ctx.rc;
+    if (R_SUCCEEDED(rc) && ctx.got == INVALID_HANDLE) rc = REX_GM_ERR_NOMEM;  /* no handle came: any non-zero */
+    if (R_SUCCEEDED(rc)) g_self_handle = ctx.got;
+    g_self_handle_rc = R_SUCCEEDED(rc) ? 0 : rc;
+}
+#else
+void InitSelfHandle() {}
+#endif
 Handle Proc() {
   const Handle h = envGetOwnProcessHandle();
   if (h != INVALID_HANDLE) return h;
@@ -500,6 +570,7 @@ uint8_t* RexGmInit(size_t size) {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.base) return s.base;
+    InitSelfHandle();  /* port 832: before virtmemLock (see Proc) */
 
     // fc4-nx (2026-11-09): the process handle now, outside virtmemLock: without a loader Proc() starts a thread
     // (SelfProcessHandle), and threadCreate takes virtmemLock for the stack (RexGmCommit calls Proc() under it: hang).
@@ -602,6 +673,8 @@ int RexGmProtectionMode(void) {
         default: return 0;
     }
 }
+
+uint32_t RexGmSelfHandleResult(void) { return g_self_handle_rc; }
 
 uint32_t RexGmLastResult(void) {
     State& s = S();
@@ -996,6 +1069,16 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
     return true;
 }
 
+/* Port 960 (renut-ultimate, 2026-12-19): is there committed backing behind this window address (outside every view:
+ * no)? For the exception handler's commit-on-first-touch step (RexGmQueryProtect answers such a page as found, no
+ * access). */
+bool RexGmIsCommitted(uint64_t window_address) {
+    State& s = S();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (!s.base) return false;
+    return IsCommittedWindowAddress(s, window_address);
+}
+
 bool RexGmQueryProtect(uint8_t* address, size_t* length, RexGmAccess* out_access) {
     State& s = S();
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -1243,6 +1326,52 @@ extern "C" void RexGmLatencyTest(void (*emit)(const char*)) {
         Shuffle(grouped);
         const double f = ChaseNs(scattered.data(), scattered.size()), n = ChaseNs(grouped.data(), grouped.size());
         EmitPair(emit, "read-only data", f, n, scattered.size(), grouped.size());
+        // ssasr-nx (2026-11-27, loads batch L24): the data and bss after it (on blocks with ssasr_code_blocks_data).
+        // The first writable region after the read-only data: the relocation part (.init_array, .data.rel.ro, .got,
+        // read-only after start) can lie between them (loadsE's census race printed no line: it took that part).
+        MemoryInfo rw = {};
+        u64 at = ro.addr + ro.size;
+        for (int k = 0; k < 3 && R_SUCCEEDED(svcQueryMemory(&rw, &page_info, at)) && rw.size &&
+                        (rw.perm & Perm_Rw) != Perm_Rw;
+             ++k)
+            at = rw.addr + rw.size;
+        if ((rw.perm & Perm_Rw) == Perm_Rw && rw.size >= 64 * kPageSize) {
+            scattered.clear();
+            grouped.clear();
+            CodeAddresses(rw.addr, rw.size, false, scattered, grouped);
+            Shuffle(scattered);
+            Shuffle(grouped);
+            const double f2 = ChaseNs(scattered.data(), scattered.size()), n2 = ChaseNs(grouped.data(), grouped.size());
+            EmitPair(emit, "data and bss", f2, n2, scattered.size(), grouped.size());
+        }
+    }
+    // ssasr-nx (2026-11-27, the 2 MB follow-up; loads batch L80: 72 % of the game thread's heap samples in one 2.2 MB
+    // region, the guest register context and the hot host structures): the host heap's own mapping, from the region
+    // a fresh allocation lands in. 2048 pages over a 64 MB window around it: on 4 KB pages that is a TLB miss a
+    // load, on 2 MB blocks 32 blocks (no miss). Only loads; the heap is committed whole (svcSetHeapSize).
+    {
+        const std::unique_ptr<u8[]> probe(new u8[64]);
+        MemoryInfo heap = {};
+        if (R_SUCCEEDED(svcQueryMemory(&heap, &page_info, reinterpret_cast<u64>(probe.get()))) &&
+            (heap.perm & Perm_Rw) == Perm_Rw && heap.size >= 64 * kPageSize) {
+            constexpr u64 kWindow = 64ull << 20;
+            const u64 at = reinterpret_cast<u64>(probe.get());
+            u64 lo = heap.addr, size = heap.size;
+            if (size > kWindow) {
+                lo = std::max<u64>(heap.addr, (at - std::min<u64>(at - heap.addr, kWindow / 2)) & ~u64(kPageSize - 1));
+                size = std::min<u64>(kWindow, heap.addr + heap.size - lo);
+            }
+            scattered.clear();
+            grouped.clear();
+            CodeAddresses(lo, size, false, scattered, grouped);
+            Shuffle(scattered);
+            Shuffle(grouped);
+            const double f3 = ChaseNs(scattered.data(), scattered.size()), n3 = ChaseNs(grouped.data(), grouped.size());
+            char what[96];
+            snprintf(what, sizeof(what), "host heap (type %u, %llu MB region, %llu MB of it)", unsigned(heap.type),
+                     static_cast<unsigned long long>(heap.size >> 20), static_cast<unsigned long long>(size >> 20));
+            EmitPair(emit, what, f3, n3, scattered.size(), grouped.size());
+        }
     }
 }
 

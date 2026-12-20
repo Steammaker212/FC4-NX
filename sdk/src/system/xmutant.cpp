@@ -13,7 +13,9 @@
 
 #include <rex/logging.h>
 #include <rex/stream.h>
+#include <rex/sys_counters.h>  // port 405
 #include <rex/system/kernel_state.h>
+#include <rex/system/wait_registry.h>
 #include <rex/system/xmutant.h>
 #include <rex/system/xthread.h>
 
@@ -40,6 +42,7 @@ void XMutant::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
 }
 
 X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon, bool wait) {
+  REX_SYS_CENSUS(rex::syscount::kCensusMutantRelease, 1);  // port 405
   // Call should succeed if we own the mutant, so go ahead and do this.
   if (owning_thread_ == XThread::GetCurrentThread()) {
     owning_thread_ = nullptr;
@@ -60,6 +63,8 @@ X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon, bool 
                   handle());
     return X_STATUS_MUTANT_NOT_OWNED;
   }
+  // blur-nx (2026-11-14, rex/system/wait_registry.h): the stall dumps' record of this release.
+  waitreg::NoteSignalOf(this, waitreg::kRelease);
   if (mutant_->Release()) {
     return X_STATUS_SUCCESS;
   } else {

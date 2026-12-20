@@ -158,7 +158,7 @@ def is_code(line):
 class Counts:
     def __init__(self):
         self.done = self.already = self.with_call = self.unknown_name = self.no_regs = self.from_below = 0
-        self.functions = self.registers = self.read_only = self.stubs = 0
+        self.functions = self.registers = self.read_only = self.stubs = self.open_block = 0
         self.unknown = {}
 
 
@@ -191,6 +191,12 @@ def convert(body, c):
             continue
         if any(CALL.search(l) for l in code):
             c.with_call += 1
+            continue
+        # tekken6-nx (2026-11-19; renut-ultimate port 398): a stretch that ends inside a block it opened (its last jump back is a `case` of a
+        # switch, as in sub_8256D5B8) is left alone: the switch's later cases leave it through their `case` labels,
+        # not through a goto, so they would get no exit stub and the stores after the last line would be dead code.
+        if sum(l.count('{') - l.count('}') for l in code) != 0:
+            c.open_block += 1
             continue
         names = {n for l in code for n in NAME.findall(l) if not KNOWN.match(n)}
         if names:

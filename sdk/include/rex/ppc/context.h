@@ -36,6 +36,28 @@ constexpr float kPack2101010_Max10 = std::bit_cast<float>(0x404001FFu);
 constexpr float kPack2101010_Min2 = std::bit_cast<float>(0x40400000u);
 constexpr float kPack2101010_Max2 = std::bit_cast<float>(0x40400003u);
 
+// renut-ultimate (2026-11-16, port 144; tw2de_nx's): the Xenon's spin-wait hints (db16cyc, or r1,r1,r1) with the
+// codegen option spin_hint_yield call this (sdk/src/system/xthread.cpp): the thread yields its core, so a spinning
+// thread lets the one it waits for run (the 360 had six hardware threads; the Switch gives a game three cores).
+extern "C" void rex_spin_hint(void);
+// Port 801 (sdk/src/core/trail.cpp): the trail ring of the threads nobody follows (half a megabyte on a megabyte; never null on the Switch).
+// Elsewhere (the PC, tools and tests, which write no trail) null, as before.
+#if defined(__SWITCH__)
+extern "C" uint32_t* rex_trail_idle_ring(void) noexcept;
+#define REX_TRAIL_IDLE_RING() rex_trail_idle_ring()
+#else
+#define REX_TRAIL_IDLE_RING() nullptr
+#endif
+// The redesign table's T14 (2026-12-17, rex/runahead.h): the run-ahead ring of the threads nobody follows (never null on the Switch).
+#ifndef REX_RUNAHEAD_IDLE_BOX
+#if defined(__SWITCH__)
+extern "C" uint64_t* rex_runahead_idle_box(void) noexcept;
+#define REX_RUNAHEAD_IDLE_BOX() rex_runahead_idle_box()
+#else
+#define REX_RUNAHEAD_IDLE_BOX() nullptr
+#endif
+#endif
+
 namespace rex::ppc {
 
 //=============================================================================
@@ -92,14 +114,24 @@ struct CRRegister {
     lt = left < right;
     gt = left > right;
     eq = left == right;
+    REX_NX_CENSUS_IF(xer.so, 11);
+#if defined(REX_NX_XER_SO_ZERO)
+    so = 0;  // blur-nx (2026-11-13, #5 of docs/cpu-near-exact-50-1113.md): diet_ops.h
+#else
     so = xer.so;
+#endif
   }
 
   REX_SMALL_HELPER void compare(double left, double right) noexcept {
 #ifndef REX_NO_FAST_FCMP
     // Mass Effect diet: same truth table, but the quiet comparison builtins let one fcmp serve all four
     // flags (the relational operators and == compiled to fcmpe and fcmp pairs plus NaN tests).
+    REX_NX_CENSUS_IF(__builtin_isunordered(left, right), 5);
+#if defined(REX_NX_FCMP_NO_UN)
+    un = 0;  // blur-nx (2026-11-13, #41): diet_ops.h (lt, gt and eq are 0 for a NaN either way)
+#else
     un = __builtin_isunordered(left, right);
+#endif
     lt = __builtin_isless(left, right);
     gt = __builtin_isgreater(left, right);
     eq = left == right;
@@ -242,6 +274,7 @@ struct FPSCRRegister {
   }
 
   inline uint32_t loadFromHost() noexcept {
+    REX_NX_CENSUS(10);  // blur-nx (2026-11-13, #4)
     csr = getcsr();
     REX_FPU_CENSUS_CLEAN(csr);
     return HostToGuest[(csr & RoundMaskVal) >> RoundShift];
@@ -252,8 +285,24 @@ struct FPSCRRegister {
                    : (value & kRoundMask) == kRoundTowardZero ? rex::syscount::kCensusRoundZero
                                                               : rex::syscount::kCensusRoundUpDown,
                    1);
-    csr &= ~RoundMaskVal;
-    csr |= Platform::GuestToHost[value & kRoundMask];
+    // blur-nx (2026-11-13, docs/cpu-near-exact-50-1113.md #3): the census of the writes; the write itself (an `msr fpcr`,
+    // dozens of cycles on the A57) skipped when the host's word already is what it would write (exact: read back with
+    // `mrs`, not taken from the cached copy, which a thread-context restore sets without writing the host's;
+    // REX_FPSCR_WRITE_ALWAYS: every write, as before). REX_NX_RN_ONLY (near-exact, NOT for Blur: its census shows
+    // round-toward-zero selected, 11,776 times against 23,629 to nearest): the rounding mode stays round-to-nearest.
+    const uint32_t next = uint32_t((csr & ~RoundMaskVal) | Platform::GuestToHost[value & kRoundMask]);
+    REX_NX_CENSUS(7);
+    REX_NX_CENSUS_IF(next != csr, 8);
+    REX_NX_CENSUS_IF((value & kRoundMask) != kRoundNearest, 9);
+#if defined(REX_NX_RN_ONLY)
+    return;
+#endif
+    csr = next;
+#if !defined(REX_FPSCR_WRITE_ALWAYS)
+    if (next == getcsr()) {
+      return;
+    }
+#endif
     setcsr(csr);
   }
 
@@ -280,6 +329,14 @@ struct FPSCRRegister {
   }
 
   REX_SMALL_HELPER void enableFlushMode() noexcept {
+#if defined(REX_FPCR_ONE_MODE) && defined(REX_FPCR_SET_AT_START)
+    // renut-ultimate (2026-12-13, game-code idea 168; docs/game-code-ideas.md): with one mode, every thread that runs
+    // guest code sets it before its first guest instruction (InitHost in XThread::Execute and XHostThread::Execute) and no
+    // guest write of the FPSCR clears it (storeFromGuest changes the rounding bits only), so there is nothing to test.
+    // The test (ctx's word loaded, a constant, the compare and its branch) stood in front of every stretch of vector
+    // code: 0.9 G times in 24 minutes of the release build.
+    return;
+#endif
     if ((csr & FlushMask) != FlushMask) [[unlikely]] {
       REX_FPU_CENSUS_REGION_END();
       REX_SYS_CENSUS_SITE(rex::syscount::kCensusFlushWrite);
@@ -379,6 +436,9 @@ struct alignas(0x40) PPCContext {
   PPCCRRegister cr7;
   PPCFPSCRRegister fpscr;
   uint8_t vscr_sat = 0;  // VSCR saturation flag (for vector ops)
+  // renut-ultimate (2026-11-16, port 144; tw2de_nx's): VSCR NJ as mtvscr wrote it (1 at reset), for mfvscr
+  // (codegen option extra_instructions). In the padding after vscr_sat: no field moves. The vector unit always flushes.
+  uint8_t vscr_nj = 1;
 
   /**
    * Last indirect call target address. Set by REX_CALL_INDIRECT_FUNC before
@@ -555,8 +615,17 @@ struct alignas(0x40) PPCContext {
   // (on the Switch each access is a call to __aarch64_read_tp) and no counter shared by all threads (a cache line
   // bouncing between cores on every hooked call). Not guest state: never saved, restored or compared; a context
   // copied and copied back only repeats a few counts. Zero in a new thread's context (value-initialised).
-  static constexpr size_t kHostCounters = 64;
+  static constexpr size_t kHostCounters = 80;
+  // renut-ultimate (2026-12-14, game-code batch 4, idea 256; rex/kernel/guest_block_hook.h): the wait gate's number at
+  // this thread's last full wait, and its reader stripe in the handle table.
+  static constexpr size_t kWaitGateSlot = 64, kHandleStripeSlot = 65;
   uint32_t host_counters[kHostCounters];
+  // renut-ultimate (2026-12-14, port 779; rex/trail.h): where this thread's next trail entry goes. Host scratch too.
+  // Port 801: never null: a thread nobody follows writes into the shared idle ring (sdk/src/core/trail.cpp), so the write needs no test.
+  uint32_t* trail = REX_TRAIL_IDLE_RING();
+  // The redesign table's T14 (2026-12-17, rex/runahead.h): where this thread's next run-ahead post goes (REX_PF_RUN). Never null on the
+  // Switch: a thread the helper does not follow posts into the shared idle ring.
+  uint64_t* run_box = REX_RUNAHEAD_IDLE_BOX();
 
   //--- Non-volatile register save/restore --------
   // Layout: r14-r31 (144) | f14-f31 (144) | v14-v31 (288) | v64-v127 (1024)

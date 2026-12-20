@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <functional>
 #include <mutex>
 #include <thread>
 
@@ -52,12 +53,21 @@ double Ms(uint64_t from, uint64_t to) { return to > from ? double(to - from) / 1
 std::atomic<FrameReadDelayFunction> g_delay_fn{nullptr};
 std::atomic<uint64_t> g_delayed_frame{0};  // the frame whose first read was delayed (or looked at)
 
+// kanelynch-nx (2026-12-05): banjo_late_input delays a frame's first controller read and assumes it is on the thread
+// that swaps (Sonic 4 read on a frame thread of its own and ran at a quarter speed). The report says which it is: the
+// frames' first reads on the host thread of the last Swap, and on another.
+std::atomic<size_t> g_swap_thread{0};
+std::atomic<uint64_t> g_read_same{0}, g_read_other{0};
+size_t ThisThread() { return std::hash<std::thread::id>{}(std::this_thread::get_id()); }
+
 }  // namespace
 
 void NoteInputRead() {
   const uint64_t frame = g_swaps.load(std::memory_order_relaxed) + 1;
   if (g_input_frame.load(std::memory_order_relaxed) == frame) return;  // not the frame's first read
   g_input_frame.store(frame, std::memory_order_relaxed);
+  (ThisThread() == g_swap_thread.load(std::memory_order_relaxed) ? g_read_same : g_read_other)
+      .fetch_add(1, std::memory_order_relaxed);
   Frame& f = g_frames[frame % kFrames];
   f.ordinal.store(0, std::memory_order_relaxed);
   f.swap.store(0, std::memory_order_relaxed);
@@ -67,6 +77,7 @@ void NoteInputRead() {
 
 void NoteGuestSwap() {
   const uint64_t frame = g_swaps.fetch_add(1, std::memory_order_relaxed) + 1;
+  g_swap_thread.store(ThisThread(), std::memory_order_relaxed);
   Frame& f = g_frames[frame % kFrames];
   if (f.ordinal.load(std::memory_order_acquire) == frame) f.swap.store(Now(), std::memory_order_release);
 }
@@ -114,6 +125,9 @@ std::string Report() {
   if (g_input_gpu.n)
     line += fmt::format("; input -> GPU done {:.1f} ms (max {:.1f}, {} frames)", g_input_gpu.Mean(), g_input_gpu.max,
                         g_input_gpu.n);
+  line += fmt::format("; first reads on the swapping thread {}, on another {}",
+                      g_read_same.exchange(0, std::memory_order_relaxed),
+                      g_read_other.exchange(0, std::memory_order_relaxed));
   g_input_swap = g_swap_present = g_input_present = g_input_gpu = Sum{};
   return line;
 }

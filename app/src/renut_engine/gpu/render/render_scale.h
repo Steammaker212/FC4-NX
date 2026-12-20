@@ -54,6 +54,10 @@ struct RenderScale {
 #else
   float Factor() const { return float(kNumerators[code]) / float(kDenominators[code]); }
 #endif
+  // Port 482 (sleeping-dogs-nx v1.0.5, 13ecffb8; sd_renut_scale_ratio_keys): the code's ratio as one word, numerator
+  // high. On deko3d SetRatio gives codes 4 and 6 another ratio at run time (dynamic resolution), so a cache keyed on
+  // the code alone keeps an answer made at the old one; the PC's ratios never change.
+  uint64_t Ratio() const { return uint64_t(kNumerators[code]) << 32 | kDenominators[code]; }
   bool operator==(const RenderScale &) const = default;
 
   // A guest pixel edge in host pixels, to the nearest: rects that share an

@@ -306,7 +306,9 @@ def transform_function(lines, stats):
     return lines
 
 
-FUNC_START = re.compile(r'^(?:\[\[gnu::always_inline\]\] )?static (?:inline )?void ([fo])_sub_[0-9A-F]+\(.*\{\s*$')
+# (renut-ultimate 2026-12-13, game-code idea 162: every form tools/localize_native.py writes: the roots' BANJO_HOT_ROOT_SPEC, the
+# out-of-line members' [[gnu::noinline, gnu::cold]]; the pattern before passed the roots by, 1,567 copies of 1,567)
+FUNC_START = re.compile(r'^(?:(?:\[\[[\w:, ]+\]\]|BANJO_HOT_ROOT_SPEC) )?static (?:inline )?void ([fo])_sub_[0-9A-F]+\(.*\{\s*$')
 
 
 def main():

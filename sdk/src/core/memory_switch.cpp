@@ -46,8 +46,11 @@
 
 // kameo-nx (2026-11-05): defined at the end of this file.
 bool RexWindowBlocksOn();
+// renut-ultimate port 892: defined at the end of this file.
+bool RexPhysicalViewWrapOn();
 // kameo-nx (2026-11-05): what ui/switch_code_blocks.cpp did, before there was a log.
 extern "C" const char* RexCodeBlocksStatus(void);
+#include <rex/memory/physical_view_wrap.h>
 #include <rex/memory/utils.h>
 
 #include "guest_memory_switch.h"
@@ -313,6 +316,27 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
   if (!InWindow(base_address, length)) {
     return nullptr;
   }
+  // Port 892 (ncaa14-nx cce4e0bf; rex/memory/physical_view_wrap.h): the 0xE0000000 view's last page wraps to physical
+  // page 0, as on the 360. memory_physical_view_wrap = false: mapped flat, the last page unbacked, as before. A failed
+  // overhang is logged and left out (the view as before), never a failed boot.
+  if (const PhysicalViewSplit split = RexPhysicalViewWrapOn() ? SplitPhysicalView(file_offset, length) : PhysicalViewSplit{};
+      split.wraps) {
+    auto* const b = static_cast<uint8_t*>(base_address);
+    if (!RexGmAddView(b, file_offset, split.first)) {
+      REXLOG_ERROR("MapFileView: could not register the view 0x{:016X} (0x{:X} bytes from 0x{:X}); failure 0x{:08X}",
+                   reinterpret_cast<uintptr_t>(base_address), split.first, file_offset, RexGmLastResult());
+      return nullptr;
+    }
+    if (RexGmAddView(b + split.first, kPhysicalFileBegin, split.second)) {
+      REXLOG_INFO("MapFileView: the view at 0x{:016X} wraps: its last 0x{:X} bytes from physical 0 (as the 360)",
+                  reinterpret_cast<uintptr_t>(base_address), split.second);
+    } else {
+      REXLOG_WARN("MapFileView: could not wrap the view at 0x{:016X}'s last 0x{:X} bytes onto physical 0 (failure "
+                  "0x{:08X}); they stay unbacked",
+                  reinterpret_cast<uintptr_t>(base_address), split.second, RexGmLastResult());
+    }
+    return base_address;
+  }
   if (!RexGmAddView(static_cast<uint8_t*>(base_address), file_offset, length)) {
     REXLOG_ERROR("MapFileView: could not register the view 0x{:016X} (0x{:X} bytes from 0x{:X}); "
                  "failure 0x{:08X}",
@@ -340,8 +364,23 @@ REXCVAR_DEFINE_BOOL(banjo_window_blocks, true, "Banjo/Switch",
                     "false: anywhere, on 4 KB pages, as in version 1.0.0");
 REXCVAR_DEFINE_BOOL(banjo_code_blocks, true, "Banjo/Switch",
                     "The NRO's code and read-only data on 2 MB blocks (ui/switch_code_blocks.cpp, which reads this key "
-                    "from katamari.toml itself, because it runs before the cvars). false: on 4 KB pages, as in version 1.0.0");
+                    "from the player's toml next to the NRO itself, because it runs before the cvars). false: on 4 KB "
+                    "pages, as in version 1.0.0");
+// ssasr-nx (2026-11-27, loads batch L24; the user: "Definetely try and get the host code 2mb pages"): read the same way.
+REXCVAR_DEFINE_BOOL(ssasr_code_blocks_data, true, "Banjo/Switch",
+                    "With banjo_code_blocks: the NRO's data and bss (the host's globals; 35 MB in ssasr-nx) on a copy in line "
+                    "with 2 MB blocks too, swapped with the code (ui/switch_code_blocks.cpp; ssasr-nx: -0.35 ms a "
+                    "frame). The loader's copy stays: the data's size again in heap (Beautiful Katamari: 34 MB). On by "
+                    "default (the user, 2026-11-27); false in the player's toml (read from it before the cvars): "
+                    "the data where the loader left it, on 4 KB pages");
 
 bool RexWindowBlocksOn() { return REXCVAR_GET(banjo_window_blocks); }
+
+// renut-ultimate port 892 (ncaa14-nx cce4e0bf): read at the guest window's mapping, like banjo_window_blocks.
+REXCVAR_DEFINE_BOOL(memory_physical_view_wrap, true, "Memory",
+                    "The 0xE0000000 view of physical memory starts 4 KB in, so its last page (guest 0xFFFFF000) lies past "
+                    "physical memory's end: it wraps to physical page 0, as on the 360 (a read of -4 from a near-null "
+                    "pointer, NCAA Football 14's, is not a fault). false: mapped flat, that page unbacked, as before");
+bool RexPhysicalViewWrapOn() { return REXCVAR_GET(memory_physical_view_wrap); }
 
 #endif  // REX_PLATFORM_SWITCH

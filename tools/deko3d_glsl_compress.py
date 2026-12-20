@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-ZSTD = r'C:\devkitPro\msys2\usr\bin\zstd.exe'
+ZSTD = r'C:\devkitPro\msys2\usr\bin\zstd.exe' if os.name == 'nt' else 'zstd'  # port 637: zstd on the PATH elsewhere
 
 
 def raw_frame_text(data, at, size):

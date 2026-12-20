@@ -50,8 +50,24 @@ def CodeOnly(text):
     return re.sub(r'__imp__sub_[0-9A-Fa-f]{8}', ' ', text)
 
 
-def hooked():
+def code_address_re(gen):
+    """renut-ultimate (2026-11-16, port 144; tw2de_nx's): the guest code addresses the hook sources name: 82xxxxxx, and
+    83xxxxxx too when the game's code runs there (its function table, <project>_init.cpp, has entries at 0x83000000 and
+    above: TW2's sub_833C2518 ...); a hook there was not seen, so its calls went past it. A tree without such entries
+    reads the sources as before (an 83xxxxxx number there is not a function). fc4-nx: up to the highest 0x8N the table
+    has (Far Cry 4's code runs from 0x82 to 0x89; 8[23] missed every hook at 0x84000000 and above)."""
+    import glob as _glob
+    top = '2'
+    for p in _glob.glob(os.path.join(gen, '*_init.cpp')):
+        found = re.findall(r'\{ 0x8([2-9])[0-9A-Fa-f]{6},', open(p, encoding='utf-8', errors='ignore').read())
+        if found:
+            top = max(top, max(found))
+    return r'(?<![0-9A-Fa-f])(8[2-%s][0-9A-Fa-f]{6})(?![0-9A-Fa-f])' % top
+
+
+def hooked(gen=GEN):
     names = set()
+    addr_re = code_address_re(gen)  # port 144
     for root in SOURCES:
         if os.path.isfile(root):
             paths = [root]
@@ -59,6 +75,11 @@ def hooked():
             paths = [os.path.join(d, f) for d, _, fs in os.walk(root) for f in fs
                      if not f.endswith(('.a', '.obj', '.o', '.png', '.jpg', '.bin', '_all.inc', '_all.inc'))]
         for path in paths:
+            # Port 800's fix (2026-12-17): app/src/cpu/hot/banjo_hot_opt.inc gives roots compiler options by declaring them; it
+            # hooks and calls nothing. Read as hooks, its 267 names kept the job roots' calls weak and out of the copies (243 of
+            # Beautiful Katamari's copies gone at the next regeneration). RENUT_HOT_OPT_NAMED=1: read, as before the fix.
+            if os.path.basename(path) == 'banjo_hot_opt.inc' and os.environ.get('RENUT_HOT_OPT_NAMED', '0') != '1':
+                continue
             try:
                 text = open(path, encoding='utf-8', errors='ignore').read()
             except OSError:
@@ -73,7 +94,7 @@ def hooked():
             if os.path.basename(path) == 'renut_config.toml':
                 # non_argument_as_local's keep list names functions that keep r11/r12 in ctx, not hooks
                 text = re.sub(r'non_argument_as_local_keep\s*=\s*\[.*?\]', ' ', text, flags=re.S)
-            for m in re.findall(r'(?<![0-9A-Fa-f])(8[2-9][0-9A-Fa-f]{6})(?![0-9A-Fa-f])', text):
+            for m in re.findall(addr_re, text):
                 names.add('sub_' + m.upper())
     return names
 
@@ -89,7 +110,7 @@ def main():
     if '--hooked-list' in sys.argv:
         with_hook = set(open(sys.argv[sys.argv.index('--hooked-list') + 1], encoding='utf-8').read().split())
     else:
-        with_hook = hooked()
+        with_hook = hooked(gen)
     call = re.compile(r'(?<![\w])sub_([0-9A-F]{8})\(ctx, base\);')
     direct = re.compile(r'__imp__sub_([0-9A-F]{8})\(ctx, base\);')
     changed = 0

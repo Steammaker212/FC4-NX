@@ -16,8 +16,16 @@
 #include <vector>
 
 #include <rex/input/input_driver.h>
+#include <rex/input/switch/switch_pairing_plan.h>  // port 694
 
 namespace rex::input::nx {
+
+// blur-nx (2026-11-18, the game menu): the per-player button maps built again from input_p1_* ... input_p4_* (set those
+// first); Poll uses them from its next call. Any thread.
+void RebuildButtonMaps();
+// blur-nx (2026-11-18): the buttons that open the game menu from now on, as input_menu_combo writes them ("L+R+MINUS");
+// false (nothing changed) when the text is not two or more known buttons. Any thread.
+bool SetGameMenuCombo(const std::string& text);
 
 // Polls the pads directly from HID shared memory on the calling guest thread.
 // Unlike the SDL driver it needs no window and no UI-thread event pump.
@@ -55,6 +63,11 @@ class SwitchInputDriver final : public InputDriver {
     window_ui_.store(window, std::memory_order_release);
   }
 
+  // Port 694 (input_switch_pairing_plan): the system's controller applet, on the UI thread when there is one (one at a time;
+  // a request while it is open is dropped). rex_input_show_controller_applet is its C entry for an app. mutex_held: the
+  // caller holds mutex_ (Poll's shortcut). Takes mutex_ itself otherwise: never call it with the lock held but the flag false.
+  void RequestControllerApplet(bool prefer_multiplayer = false, bool mutex_held = false);
+
  private:
   // Holds libnx types, which stay out of this header: switch.h declares global
   // Thread, Mutex and Event types.
@@ -63,16 +76,32 @@ class SwitchInputDriver final : public InputDriver {
   // All of these require mutex_.
   Slot* FindSlot(DeviceId id);
   void Poll(size_t index);
+  ConsoleMode UpdateConsoleModeLocked();  // port 694
   /* SDK menus on the gamepad: L+R+D-pad. See the .cpp. */
   void DispatchMenuShortcuts(Slot& slot, uint64_t held);
   /* The system's controller applet (connect, reorder, split Joy-Cons), on the UI thread. */
-  void ShowControllerApplet();
+  void ShowControllerApplet(bool prefer_multiplayer = false, bool mutex_held = false);
 
   std::mutex mutex_;
   std::array<std::unique_ptr<Slot>, kSlotCount> slots_;
   uint32_t connection_counter_ = 0;
   bool initialized_ = false;
+  // Port 694 / 695: the keys, read in Setup; the console mode and the automatic applet's bookkeeping (mutex_).
+  bool pairing_plan_ = false;
+  bool latch_presses_ = false;
+  ConsoleMode console_mode_ = ConsoleMode::kHandheld;
+  bool console_mode_known_ = false;
+  bool had_connected_pad_ = false;
+  int64_t setup_ns_ = 0;
+  int64_t last_auto_applet_ns_ = 0;
+  int64_t neutral_until_ns_ = 0;
+  std::atomic<bool> applet_busy_{false};
   std::atomic<rex::ui::Window*> window_ui_{nullptr};
 };
 
 }  // namespace rex::input::nx
+
+// Port 694 (Street12-NX): an app asks for the system's controller applet (a game screen that wants the players paired, as
+// FIFA Street's Select Sides). Does nothing before the Switch driver is set up or after it is gone; with input_switch_pairing_plan
+// off the applet is the base's own (0-4 players).
+extern "C" void rex_input_show_controller_applet();

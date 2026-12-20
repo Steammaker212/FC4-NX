@@ -11,6 +11,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -24,7 +25,10 @@ namespace renut::gpu {
 // allocation's offset: the float constants' (all 256 registers) and SharedConstants'.
 // banjo-nx (2026-10-18): 256 registers and a zero register after them (tools/deko3d_glsl_opt.py, pass bonerow: a
 // relative read clamped to 256 reads zeros instead of selecting them).
-constexpr uint32_t kFloatConstantsUboBytes = 256 * 16 + 16;
+// ssasr-nx (2026-12-01): + registers 257-264, the preshader's (render/draw.cpp PushPreshaderLocked, constant 1406); the
+// pushed buffers' stride (rounded to 256 bytes) stays 4352.
+// ssasr-nx (2026-12-01, the second set): + registers 265-271 (constant 1408): 272 registers, the stride itself.
+constexpr uint32_t kFloatConstantsUboBytes = 256 * 16 + 16 + 15 * 16;
 constexpr uint32_t kSharedConstantsUboBytes = 1552;  // sizeof(SharedConstants), render/draw.cpp (2026-10-19: + pixel origin; halo3-nx: + loop constants)
 
 struct UploadAllocation {
@@ -81,6 +85,11 @@ public:
   }
   UploadAllocation Upload(const void *data, uint64_t size, uint64_t alignment = 256);
   uint64_t Bytes() const;
+  // Port 506 (dmc_upload_ring_reclaim): called when a chunk could not be made, before the smaller sizes are tried; without
+  // one, a failed chunk fails as before.
+  void SetReclaimCallback(std::function<void()> cb) { reclaim_fn_ = std::move(cb); }
+  // Port 506's test (dmc_upload_ring_fail_inject): every this many new chunks, the full-size tries are refused here.
+  void SetFailInject(uint32_t every) { fail_inject_ = every; }
 
 private:
   struct Chunk {
@@ -105,6 +114,9 @@ private:
   size_t window_chunks_ = 1;
   uint32_t window_resets_ = 0;
   static inline uint64_t s_resets_ = 1;
+  std::function<void()> reclaim_fn_;  // port 506
+  uint32_t fail_inject_ = 0;  // port 506's test
+  uint64_t chunks_tried_ = 0;
 };
 
 } // namespace renut::gpu

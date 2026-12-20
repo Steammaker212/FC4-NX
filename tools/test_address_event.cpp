@@ -1,6 +1,8 @@
 // sasrt-nx (2026-11-10, thread_event_address_wait): host stress test of sdk/src/core/address_event_core.h, the
 // events' address wait on the Switch, with Windows' WaitOnAddress standing in for svcWaitForAddress. The Event below
 // mirrors PosixCondition<Event> in threading_posix.cpp (its Wait, Signal, Reset, InterruptWaiters with the key on).
+// Port 404 (2026-11-30): `test_address_event strict` runs every test with the core's strict grants (SetStrict, what
+// thread_event_pulse_exact turns on); without it the core runs as before.
 //
 //   C:\devkitPro\msys2\clang64\bin\clang++.exe -O2 -std=c++20 tools/test_address_event.cpp -o out/test_address_event.exe -lsynchronization
 //
@@ -16,6 +18,7 @@
 #include <cstdio>
 #include <mutex>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -40,11 +43,13 @@ struct WinArbiter {
   }
 };
 
+bool g_strict = false;  // port 404
+
 enum class R { kSuccess, kTimeout };
 
 class Event {
  public:
-  explicit Event(bool manual) : manual_(manual) {}
+  explicit Event(bool manual) : manual_(manual) { core_.SetStrict(g_strict); }
   void Set() {
     int32_t wake;
     {
@@ -288,7 +293,9 @@ static bool RandomMix(bool manual, int C, int P, bool sleeps) {
   return counters && conserve;
 }
 
-int main() {
+int main(int argc, char** argv) {
+  g_strict = argc > 1 && std::string(argv[1]) == "strict";
+  std::printf("[%s grants]\n", g_strict ? "strict" : "base");
   bool ok = true;
   ok &= PingPong();
   ok &= MultiRelease(false);

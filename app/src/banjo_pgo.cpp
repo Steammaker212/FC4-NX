@@ -32,6 +32,13 @@ extern "C" {  // GCC's gcov.h has no C++ guard of its own
 }
 
 #include <rex/filesystem.h>
+// Port 701 (Street12-NX v0.91.0, 2026-11-29, GPL-3.0): on the Switch the dump thread is a libnx thread (lowest application
+// priority), not a std::thread: a pthread created from the SDK's thread hung the whole console in its first build.
+// -DBANJO_PGO_STD_THREAD (a compile definition: this file is only in the instrumented build) takes std::thread back.
+#if defined(__SWITCH__) && !defined(BANJO_PGO_STD_THREAD)
+#define BANJO_PGO_LIBNX_THREAD 1
+#include <switch.h>
+#endif
 
 // One pointer per instrumented object, in the section GNU ld brackets with these two symbols.
 extern "C" const struct gcov_info* const __start_gcov_info[];
@@ -48,6 +55,9 @@ std::mutex g_thread_mutex;
 std::condition_variable g_wake;
 bool g_stop = false;
 std::thread g_thread;
+#if defined(BANJO_PGO_LIBNX_THREAD)
+Thread *g_libnx_thread = nullptr;  // port 701
+#endif
 
 struct Stream {
   std::FILE* file = nullptr;
@@ -98,6 +108,15 @@ void DumpNow() {
   }
 }
 
+void Loop() {
+  std::unique_lock<std::mutex> lock(g_thread_mutex);
+  while (!g_wake.wait_for(lock, kPeriod, [] { return g_stop; })) {
+    lock.unlock();
+    DumpNow();
+    lock.lock();
+  }
+}
+
 void Start() {
   const std::filesystem::path folder = rex::filesystem::GetExecutableFolder() / "pgo";
   std::error_code ec;
@@ -112,14 +131,18 @@ void Start() {
     }
   }
   if (g_file.empty()) return;
-  g_thread = std::thread([] {
-    std::unique_lock<std::mutex> lock(g_thread_mutex);
-    while (!g_wake.wait_for(lock, kPeriod, [] { return g_stop; })) {
-      lock.unlock();
-      DumpNow();
-      lock.lock();
+#if defined(BANJO_PGO_LIBNX_THREAD)
+  // Port 701: a libnx thread at the application's lowest priority; a thread that does not start falls back to std::thread.
+  static Thread thread;
+  if (R_SUCCEEDED(threadCreate(&thread, [](void *) { Loop(); }, nullptr, nullptr, 0x10000, 0x3B, -2))) {
+    if (R_SUCCEEDED(threadStart(&thread))) {
+      g_libnx_thread = &thread;
+      return;
     }
-  });
+    threadClose(&thread);
+  }
+#endif
+  g_thread = std::thread(Loop);
 }
 
 void Stop() {
@@ -129,6 +152,13 @@ void Stop() {
   }
   g_wake.notify_all();
   if (g_thread.joinable()) g_thread.join();
+#if defined(BANJO_PGO_LIBNX_THREAD)
+  if (g_libnx_thread) {
+    threadWaitForExit(g_libnx_thread);
+    threadClose(g_libnx_thread);
+    g_libnx_thread = nullptr;
+  }
+#endif
   DumpNow();
 }
 

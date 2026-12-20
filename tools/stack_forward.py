@@ -16,6 +16,11 @@ the same form. --restore puts the original text back.
 
   python tools/stack_forward.py --gen app/generated [--restore] [--check]
 
+renut-ultimate (2026-12-15, game-code idea 274): two or three of the four words are enough: the others are loaded a word at a time, which
+waits for nothing (a vector whose x, y and z were just worked out and whose w stays is the usual case). And a store this pass does not follow
+(a vector's, one through a pointer) ends only what was stored before it, as it can only have changed that; it ended the search up to the next label.
+RENUT_STACK_FORWARD_FOUR=1: four words and the old rule.
+
 renut-ultimate (2026-11-12, port 121): as sasrt-nx sent it (batch_cc2); tools/post_codegen.py runs it last before the
 copies, after fma_single.py, and takes it back out first with the other rewrites.
 """
@@ -56,6 +61,7 @@ extern "C" void RexStackFwdMismatch(unsigned address) noexcept;
 #endif
 #endif
 '''
+LEAST = 4 if os.environ.get('RENUT_STACK_FORWARD_FOUR') == '1' else 2      # game-code idea 274
 DECL_MARK = '  // stack_forward captures'
 HEAD = re.compile(r'^DEFINE_REX_FUNC\((\w+)\) \{$')
 COMMENT = re.compile(r'^\t// (\S+)[ \t]*(.*)$')
@@ -64,7 +70,9 @@ STORE32 = re.compile(r'^(\t)REX_STORE_D_U32\(((?:ctx\.r1|r1l)\.u32), (-?\d+), (.
 VLOAD = re.compile(r'^\tsimde_mm_store_si128\(\(simde__m128i\*\)((?:ctx\.)?v\d+)\.u8, REX_BSWAP128\(simde_mm_load_si128'
                    r'\(\(simde__m128i\*\)REX_RAW_ADDR\(ea\)\)\)\);$')
 EA_LINE = re.compile(r'^\tea = \(.+\) & ~0xF;$')
-FWD = re.compile(r'^\tREX_STACK_FWD4\(((?:ctx\.)?v\d+), ea, .*\);$')
+# renut-ultimate (2026-11-20, port 199; deadpool-nx's bbccab91): a forward into a local vector register (l_vN, made by
+# the passes that keep registers as locals) is found too, so --restore puts its load back.
+FWD = re.compile(r'^\tREX_STACK_FWD4\(((?:ctx\.|l_)?v\d+), ea, .*\);$')
 CAPTURE = re.compile(r'\(rex_fw\d+ = \((.*?)\)\)\);$')
 STORE_MNEMONICS = re.compile(r'^(st|dcbz|dcbz128)')
 
@@ -96,6 +104,18 @@ def rewrite_function(lines, stats):
         while j < len(out) and not COMMENT.match(out[j]) and not LABEL.match(out[j]):
             j += 1
         body = range(i + 1, j)
+        # renut-ultimate (2026-11-20, port 199; deadpool-nx's bbccab91, its "stack forwarding fix"): the check at the top
+        # of the loop sees only the lines it visits there (an instruction's comment line, a label), and each instruction
+        # is stepped over whole (i = j): a call in a bl's body, a goto in a conditional branch's, a return or a switch
+        # never ended what was tracked. A call can write the slots (a pointer to the frame passed to it) between the
+        # stores and the load, which would then be given the values stored before the call. Any branch, or a body with
+        # a call, jump, return or switch, ends what is tracked: no store before it is forwarded past it (deadpool-nx also
+        # stopped every forward up to the next label; stores made after the branch are followed again here).
+        if mn.startswith('b') or any('goto ' in out[k] or 'return;' in out[k] or '(ctx, base)' in out[k] or
+                                     'switch (' in out[k] for k in body):
+            slots, base, foreign = {}, {'r1': 0}, False
+            i = j
+            continue
         writes_r1 = (ops and ops[0] == 'r1' and not mn.startswith('st')) or (
             mn in ('stwu', 'stdu', 'stwux', 'stdux') and len(ops) >= 2 and ops[1].endswith('(r1)'))
         if writes_r1:
@@ -118,14 +138,18 @@ def rewrite_function(lines, stats):
                 if STORE32.match(out[k]):
                     sk = k
             if d and st:
-                slots[int(d.group(1))] = (sk, st.group(2))
+                at = int(d.group(1))
+                slots = {x: v for x, v in slots.items() if not at - 4 < x < at + 4}      # (a word at an odd offset writes over two: port 789)
+                slots[at] = (sk, st.group(2))
                 i = j
                 continue
-            foreign = True   # a store this pass does not follow
+            foreign = LEAST == 4   # a store this pass does not follow: it may have changed what was stored before it
+            slots = {}
             i = j
             continue
         if STORE_MNEMONICS.match(mn):
-            foreign = True
+            foreign = LEAST == 4
+            slots = {}
             i = j
             continue
         if mn in ('lvx', 'lvx128') and len(ops) == 3 and ops[1] in ('r0', '0') and ops[2] in base and not foreign:
@@ -133,11 +157,16 @@ def rewrite_function(lines, stats):
             need = [a, a + 4, a + 8, a + 12]
             ea_k = next((k for k in body if EA_LINE.match(out[k])), None)
             ld_k = next((k for k in body if VLOAD.match(out[k])), None)
-            if all(x in slots for x in need) and ea_k is not None and ld_k is not None and a % 4 == 0:
-                exprs = {slots[x][1] for x in need}
+            known = [x for x in need if x in slots]
+            if len(known) >= LEAST and ea_k is not None and ld_k is not None and a % 4 == 0:
+                exprs = {slots[x][1] for x in known}
                 if len(exprs) == 1:
                     names = []
                     for x in need:
+                        if x not in slots:
+                            names.append('REX_LOAD_D_U32(%s, %d)' % (slots[known[0]][1], x))
+                            stats['words loaded'] += 1
+                            continue
                         k, _ = slots[x]
                         cap = CAPTURE.search(out[k])
                         if cap:
@@ -206,7 +235,7 @@ def main():
                     open(path, 'w', encoding='utf-8', newline='\n').write(new)
         print('stack_forward: restored %d forwarded loads' % total)
         return
-    stats = {'sites': 0, 'functions': 0, 'captures': 0}
+    stats = {'sites': 0, 'functions': 0, 'captures': 0, 'words loaded': 0}
     for path in files:
         lines = open(path, encoding='utf-8').read().split('\n')
         out = []
@@ -233,8 +262,8 @@ def main():
     text = open(pch, encoding='utf-8').read()
     if MARKER not in text and not a.check:
         open(pch, 'w', encoding='utf-8', newline='\n').write(text.rstrip('\n') + '\n\n' + MACROS)
-    print('stack_forward: %d vector loads of stack slots forwarded from their four stores, in %d functions '
-          '(%d captured values)' % (stats['sites'], stats['functions'], stats['captures']))
+    print('stack_forward: %d vector loads of stack slots forwarded from their stores, in %d functions '
+          '(%d captured values, %d words loaded alone)' % (stats['sites'], stats['functions'], stats['captures'], stats['words loaded']))
 
 
 if __name__ == '__main__':

@@ -12,6 +12,7 @@
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/devices/host_path_entry.h>
 #include <rex/filesystem/devices/host_path_file.h>
+#include <rex/filesystem/cache_id_rule.h>  // port 533 (tested)
 #include "startup_trace.h"
 
 #include <algorithm>
@@ -41,6 +42,19 @@
  */
 REXCVAR_DEFINE_INT32(masseffect_io_window_kb, 256, "Filesystem",
                      "Read-ahead per file, in KB (0 = off). Read-only data only.");
+// Port 620 (FNV-NX's, by way of f3-nx v1.0.2, YottaImoto/F3NX 5c276b60, its host_path_file.cpp): a read-only Bink movie
+// (.bik) reads ahead at least 512 KB (a movie streams a few hundred KB a second in reads of a frame or so). With the
+// read-ahead off (masseffect_io_window_kb = 0) nothing changes. The same bytes; one window of 512 KB while a movie is open.
+REXCVAR_DEFINE_BOOL(fnv_io_bink_read_ahead, true, "Filesystem",
+                    "A read-only Bink movie (.bik) reads ahead at least 512 KB (masseffect_io_window_kb above 0; "
+                    "FNV-NX / f3-nx). false: the window every file has");
+
+// Port 894 (upstream rexglue-sdk 3dcc18b, via ncaa14-nx, 2026-12-07; NCAA's saves are read back by size): a write that
+// grows a file updates the entry's cached size at once (a directory listing and NtQueryInformationFile report it).
+REXCVAR_DEFINE_BOOL(host_file_size_update_on_write, true, "Filesystem",
+                    "A write that grows a host file updates its entry's cached size at once, so a directory "
+                    "enumeration or a size query sees the new size (a stat only when the write passes the cached "
+                    "end). false: the size stays as it was when the entry was made or last updated");
 
 // How many windows can exist at once. A hard cap so that opening many files does not eat the RAM.
 // 128 was an arbitrary number; in a whole measured session there were never more than 10 live windows.
@@ -172,6 +186,14 @@ REXCVAR_DEFINE_INT32(masseffect_io_cache_mb, 0, "Filesystem",
  * Memory: it comes from the host heap (1,024 MB), not from the GPU heap. With ~506 MB for the guest
  * and the thread stacks, 64 MB leaves margin; 128 would not in the pessimistic case.
  */
+// Port 533 (wwe2k14-nx v1.0.1; rex/filesystem/cache_id_rule.h): the caches' file id by the absolute path, not the path
+// within the device (two packages' same names shared one id, and one's bytes answered the other's read).
+REXCVAR_DEFINE_BOOL(io_cache_id_absolute, true, "Filesystem",
+                    "The read caches key a file by its absolute path (its device's mount path included), so the same "
+                    "name in two devices (every DLC package's catalog files) is two files. false: the path within the "
+                    "device, as before (a read could be answered with another package's bytes)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_INT32(masseffect_io_ranges_mb, 64, "Filesystem",
                      "Cache of reads by exact range, total cap in MB (0 = off). 64 = the measured "
                      "footprint of a session (56.6 MB) without evictions; more buys nothing.");
@@ -648,10 +670,18 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
     : File(file_access, entry), file_handle_(std::move(file_handle)) {
   // The window is decided once, at open time. Conditions: there is a handle (it is not a directory),
   // the device is read-only, the file was not opened for writing and the cvar allows it.
-  const int32_t kb = REXCVAR_GET(masseffect_io_window_kb);
+  int32_t kb = REXCVAR_GET(masseffect_io_window_kb);
   const bool wants_write =
       (file_access & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
                       FileAccess::kFileAppendData | FileAccess::kGenericAll)) != 0;
+  // Port 620 (fnv_io_bink_read_ahead): a Bink movie's window at least 512 KB.
+  static const bool bink_read_ahead = REXCVAR_GET(fnv_io_bink_read_ahead);
+  if (bink_read_ahead && kb > 0 && kb < 512 && file_handle_ && entry && entry->is_read_only() && !wants_write) {
+    const auto& name = entry->name();
+    if (name.size() >= 4 && rex::string::compare_case(name.c_str() + name.size() - 4, ".bik") == 0) {
+      kb = 512;
+    }
+  }
   /*
    * The RAM cache, with the same conditions as the window except that it has its own cvar. The id
    * is requested once, at open time, so the path map is not touched on every read.
@@ -663,7 +693,9 @@ HostPathFile::HostPathFile(uint32_t file_access, HostPathEntry* entry,
    */
   if (file_handle_ && entry && entry->is_read_only() && !wants_write &&
       (REXCVAR_GET(masseffect_io_cache_mb) > 0 || REXCVAR_GET(masseffect_io_ranges_mb) > 0)) {
-    cache_id_ = IdOfPath(entry->path());
+    // Port 533 (wwe2k14-nx, 2026-11-20): the absolute path, mount path included (io_cache_id_absolute).
+    static const bool absolute = REXCVAR_GET(io_cache_id_absolute);
+    cache_id_ = IdOfPath(::rex::filesystem::CacheIdKey(absolute, entry->path(), entry->absolute_path()));
   }
   // Startup trace / preload (startup_trace.cpp): same read-only condition, so saves and profiles
   // are never recorded or served from the preload store.
@@ -686,10 +718,26 @@ HostPathFile::~HostPathFile() {
   if (counted_window_) {
     g_live_windows.fetch_sub(1, std::memory_order_relaxed);
   }
+  // culdcept-nx (2026-11-20, filesystem_keep_open): a read-only open of a read-only device leaves its handle parked for
+  // the next open of the same file (HostPathEntry::Park).
+  const bool wants_write =
+      (file_access() & (FileAccess::kGenericWrite | FileAccess::kFileWriteData |
+                        FileAccess::kFileAppendData | FileAccess::kGenericAll)) != 0;
+  if (file_handle_ && entry() && entry()->is_read_only() && !wants_write) {
+    static_cast<HostPathEntry*>(entry())->Park(std::move(file_handle_));
+  }
 }
 
 void HostPathFile::Destroy() {
+  // renut-ultimate (2026-11-20, port 203): sims3-nx (github.com/Zumoly/sims3-nx, GPL-3.0, v0.1.1). Nothing acted on FileDispositionInformation's delete flag
+  // (xboxkrnl_io_info.cpp records it on the entry), so a file a game marks for deletion stayed: The Sims 3 deletes a
+  // marker when a save is complete, and every save loaded as corrupt. Horizon cannot delete an open file, so this
+  // runs after the handle is closed; with another handle still open the delete fails, and that handle's close tries
+  // again.
+  rex::filesystem::Entry* const closing = entry();
+  const bool remove = closing && closing->delete_on_close();
   delete this;
+  if (remove) closing->Delete();
 }
 
 // fsync on POSIX, FlushFileBuffers on Windows. Called by NtFlushBuffersFile, which the game uses right
@@ -941,6 +989,12 @@ X_STATUS HostPathFile::WriteSync(std::span<const uint8_t> buffer, size_t byte_of
   window_bytes_ = 0;
 
   if (file_handle_->Write(byte_offset, buffer.data(), buffer.size(), out_bytes_written)) {
+    // Port 894: only a write that passes the cached end asks the disk (the entry's own stat; a rewrite in place costs
+    // nothing); no entry or no byte count, nothing.
+    if (entry_ && out_bytes_written && REXCVAR_GET(host_file_size_update_on_write) &&
+        uint64_t(byte_offset) + uint64_t(*out_bytes_written) > uint64_t(entry_->size())) {
+      entry_->update();
+    }
     return X_STATUS_SUCCESS;
   } else {
     return X_STATUS_END_OF_FILE;

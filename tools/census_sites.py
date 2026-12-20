@@ -20,7 +20,9 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # renut-ultimate (2026-11-13): also the PC build's own compiler folder (devkitPro's MSYS2 clang64, CMAKE_CXX_COMPILER).
 SYMBOLIZER = [os.path.join(os.path.dirname(ROOT), '_tools', 'llvm', 'bin', 'llvm-symbolizer.exe'),
-              'C:/devkitPro/msys2/clang64/bin/llvm-symbolizer.exe', 'llvm-symbolizer']
+              'C:/devkitPro/msys2/clang64/bin/llvm-symbolizer.exe',
+              'C:/Program Files/LLVM/bin/llvm-symbolizer.exe',  # port 610 (kanelynch-nx): an LLVM installed for Windows
+              'llvm-symbolizer']
 LINE = re.compile(r'\[census\] flush-mode switch sites.*?:((?: \+[0-9A-F]+:\d+)+)')
 # blur-nx (2026-11-12, codegen-ideas-3 CG-13's census): --denormal reads the denormal sites instead: the scalar results
 # one flush mode for all code would change (an any-mode cold path's caller, or the switch on that ended an FPU-mode

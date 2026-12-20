@@ -35,11 +35,21 @@ enum class AddressWaitResult { kSignaled, kGranted, kInterrupted, kTimeout };
 template <typename Arbiter>
 class AddressEventCore {
  public:
+  // Port 404 (2026-11-30; thread_event_pulse_exact, off; before any wait): strict grants. Without it a released
+  // thread that runs takes any grant left (a grant is a count): a thread that started waiting after a Set, and wakes
+  // before the thread the Set released (the 100 ms re-check, a spurious return), takes that thread's release and the
+  // other sleeps on (tools/tests/pulse_event_test.cpp's ping-pong: both threads parked for ever). Strict, a thread
+  // takes only a grant made after it started waiting (the newest grant's mark against its own; a thread waiting
+  // before the newest grant is a thread it could release), and a grant with more than one thread blocked wakes them
+  // all (Horizon wakes the highest priority sleeper of an address, which may not be one it is for). Counts, not a
+  // queue: of the threads that were waiting, which one is released is not first-come.
+  void SetStrict(bool on) { strict_ = on; }
+
   // Under the owner's mutex: a Set. Returns the threads to wake once the mutex is released (0, 1, or -1 for all).
   int32_t SetLocked(bool manual_reset, bool& signal) {
     int32_t wake = 0;
     if (manual_reset) {
-      signal = true;
+      __atomic_store_n(&signal, true, __ATOMIC_SEQ_CST);  // port 400 (sleeping-dogs-nx): ordered with the waiter's check
       if (blocked_ > grants_) {
         grants_ = blocked_;
         wake = -1;
@@ -48,9 +58,12 @@ class AddressEventCore {
       ++grants_;  // released directly: the event stays unsignalled
       wake = 1;
     } else {
-      signal = true;
+      __atomic_store_n(&signal, true, __ATOMIC_SEQ_CST);  // port 400 (sleeping-dogs-nx): ordered with the waiter's check
     }
-    if (wake) gen_.fetch_add(1, std::memory_order_relaxed);
+    if (wake) {
+      gen_.fetch_add(1, std::memory_order_relaxed);
+      wake = NoteGrantLocked(wake);
+    }
     return wake;
   }
 
@@ -63,13 +76,79 @@ class AddressEventCore {
 
   void Wake(int32_t count) { Arbiter::Wake(&gen_, count); }
 
+  // Port 404 (2026-11-30; tekken6-nx's exact PulseEvent, thread_event_pulse_exact; under the owner's mutex): a pulse
+  // releases what a Set would (a manual-reset pulse every thread blocked or armed now, an auto-reset one a single
+  // thread) and leaves the signal as it was; with nobody blocked that is not released already it does nothing (the
+  // 360 drops a pulse nobody waits for). Returns the threads to wake once the mutex is released.
+  int32_t PulseLocked(bool manual_reset) {
+    if (blocked_ <= grants_) return 0;
+    int32_t wake;
+    if (manual_reset) {
+      grants_ = blocked_;
+      wake = -1;
+    } else {
+      ++grants_;
+      wake = 1;
+    }
+    gen_.fetch_add(1, std::memory_order_relaxed);
+    return NoteGrantLocked(wake);
+  }
+
+  // Port 404, SignalObjectAndWait (under the owner's mutex; with strict grants): the thread counts as blocked before
+  // it signals the other object, so a Set or a pulse that lands before it blocks still releases it (a grant). Returns
+  // its mark (armed_gen). An armed thread then either reaches its wait (TakeGrantLocked first; then LeaveLocked, or
+  // Block(..., counted = true, armed_gen)) or does not wait at all (DisarmLocked). grants_ <= blocked_ throughout.
+  uint32_t ArmLocked() {
+    ++blocked_;
+    return gen_.load(std::memory_order_relaxed);
+  }
+  // An armed thread at its wait: takes a grant made since its arm, when one is left.
+  bool TakeGrantLocked(uint32_t armed_gen) {
+    if (!grants_ || !GrantForLocked(armed_gen, true)) return false;
+    --grants_;
+    --blocked_;
+    return true;
+  }
+  // An armed thread whose wait ends without blocking, after TakeGrantLocked found nothing for it (the grants left are
+  // other blocked threads').
+  void LeaveLocked() { --blocked_; }
+  // An armed thread that does not wait (its signal failed, or a user callback ran first) stops counting as blocked.
+  // A grant it could have taken goes on: an auto-reset one becomes the signal (any waiter may take it; the blocked
+  // ones are woken to look), a manual-reset one is dropped (every thread it was for has its own). Returns true when
+  // the signal was set (the caller tells WaitMultiple callers) and the threads to wake in `wake`.
+  bool DisarmLocked(bool manual_reset, bool& signal, uint32_t armed_gen, int32_t* wake) {
+    *wake = 0;
+    --blocked_;
+    bool pass_on = false;
+    if (grants_ && GrantForLocked(armed_gen, true)) {
+      --grants_;
+      pass_on = true;
+    } else if (grants_ > blocked_) {  // a net: never more grants than blocked threads
+      --grants_;
+      pass_on = true;
+    }
+    if (!pass_on || manual_reset) return false;
+    __atomic_store_n(&signal, true, __ATOMIC_SEQ_CST);
+    if (blocked_) {
+      gen_.fetch_add(1, std::memory_order_relaxed);
+      *wake = -1;
+    }
+    return true;
+  }
+
   // With the owner's mutex held (lock), the event found unsignalled, the interrupt not raised and the timeout not
   // over: blocks until released. Returns with the lock held again. kSignaled: the caller consumes the signal (an
-  // auto-reset event's post_execution); kGranted: nothing to consume.
+  // auto-reset event's post_execution); kGranted: nothing to consume. `counted` (port 404): the thread is armed
+  // (ArmLocked, its mark armed_gen) and counted already, and TakeGrantLocked found nothing for it in the same hold of
+  // the lock. With strict grants it takes only a grant made after it started waiting (its arm, or here).
+  // `late_grant` (port 405, optional): set when the grant it returns with was made before this thread began waiting
+  // (possible only without strict grants: the case thread_event_pulse_exact fixes; the census counts it).
   template <typename Lock, typename Clock = std::chrono::steady_clock>
   AddressWaitResult Block(Lock& lock, const bool& signal, const std::atomic<bool>* interrupt, bool infinite,
-                          typename Clock::time_point deadline, int64_t safety_ns) {
-    ++blocked_;
+                          typename Clock::time_point deadline, int64_t safety_ns, bool counted = false,
+                          uint32_t armed_gen = 0, bool* late_grant = nullptr) {
+    if (!counted) ++blocked_;
+    const uint32_t start = counted ? armed_gen : gen_.load(std::memory_order_relaxed);
     for (;;) {
       const uint32_t seen = gen_.load(std::memory_order_relaxed);
       lock.unlock();
@@ -82,7 +161,8 @@ class AddressEventCore {
       }
       const bool woken = Arbiter::WaitIfEqual(&gen_, seen, ns);
       lock.lock();
-      if (grants_) {
+      if (grants_ && GrantForLocked(start, strict_)) {
+        if (late_grant) *late_grant = !GrantForLocked(start, true);  // port 405
         --grants_;
         --blocked_;
         if (!woken && gen_.load(std::memory_order_relaxed) == seen) NoteSafety();
@@ -111,10 +191,23 @@ class AddressEventCore {
 
  private:
   static void NoteSafety() { safety_releases_.fetch_add(1, std::memory_order_relaxed); }
+  // Port 404: a grant was made (gen_ bumped). Strict, with more than one thread blocked every one is woken.
+  int32_t NoteGrantLocked(int32_t wake) {
+    last_grant_gen_ = gen_.load(std::memory_order_relaxed);
+    if (strict_ && wake == 1 && blocked_ > 1) return -1;
+    return wake;
+  }
+  // Port 404: a grant is for a thread that started waiting at mark `start` when the newest grant came after it.
+  // `strict` false: any grant left is (the base's rule).
+  bool GrantForLocked(uint32_t start, bool strict) const {
+    return !strict || static_cast<int32_t>(last_grant_gen_ - start) > 0;
+  }
 
   std::atomic<uint32_t> gen_{0};  // the address the blocked threads sleep on; changed under the owner's mutex
   uint32_t blocked_ = 0;          // threads inside Block
   uint32_t grants_ = 0;           // of those, released by a Set and not yet run (always <= blocked_)
+  uint32_t last_grant_gen_ = 0;   // port 404: gen_ as of the newest grant
+  bool strict_ = false;           // port 404: SetStrict
   static inline std::atomic<uint64_t> safety_releases_{0};
 };
 

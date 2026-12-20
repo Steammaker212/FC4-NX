@@ -76,12 +76,22 @@ class FunctionDispatcher : public IModuleRegistrar {
 
   // Shared thunk region size per module.
   static constexpr uint32_t kThunkReserveSize = 0x10000;  // 64KB
+  // renut-ultimate (2026-12-09, game-code idea 56): the range the generated code's indirect calls check before they read
+  // the table, code_size + kThunkReserveSize rounded up to 4 KB (the generator's REX_DISPATCH_CHECK_SIZE), so that the
+  // check is one compare with an encodable immediate (cmp w, #N, lsl #12) and no constant to build at each call. The
+  // table covers the whole checked range (twice it, in bytes), its tail null: a target there finds no function and
+  // goes to ResolveIndirectFunction, as a target past the range did before.
+  static constexpr uint32_t DispatchCheckSize(uint32_t code_size) {
+    return (code_size + kThunkReserveSize + 0xFFFu) & ~0xFFFu;
+  }
 
   // rexglue function table management (per-module table at IMAGE_BASE + IMAGE_SIZE)
   // Set is_entrypoint=true exactly once for the host-loaded entrypoint so
   // AllocateThunk(caller_address=0) can route to its pool.
+  // street12-nx (2026-11-28): table_base, the table's address when the generator moved it off the image end
+  // (PPCImageInfo::function_table_base); 0 = image_base + image_size.
   bool InitializeFunctionTable(uint32_t code_base, uint32_t code_size, uint32_t image_base,
-                               uint32_t image_size, bool is_entrypoint = false);
+                               uint32_t image_size, bool is_entrypoint = false, uint32_t table_base = 0);
   bool SetFunction(uint32_t guest_address, ::PPCFunc* func) override;
   ::PPCFunc* GetFunction(uint32_t guest_address);
   bool HasAnyFunctionTable() const { return !module_tables_.empty(); }
@@ -125,6 +135,7 @@ class FunctionDispatcher : public IModuleRegistrar {
     uint32_t code_size;
     uint32_t image_base;
     uint32_t image_size;
+    uint32_t table_base;  // street12-nx: where its dispatch table is (the image end unless moved)
     uint32_t next_thunk_address;
     uint32_t thunk_limit;
   };

@@ -50,6 +50,8 @@ class Image:
             sys.exit('crt_signatures: %s is not a PE image dump' % path)
         sections, opt = struct.unpack_from('<H', d, pe + 6)[0], struct.unpack_from('<H', d, pe + 20)[0]
         self.base = struct.unpack_from('<I', d, pe + 24 + 28)[0]
+        if not 0x80000000 <= self.base < 0xA0000000:  # pgr3-nx: XDK 2.0.2099's PE header says 0x00400000
+            self.base = 0x82000000
         self.code = []  # (rva, size) of executable sections
         table = pe + 24 + opt
         for i in range(sections):

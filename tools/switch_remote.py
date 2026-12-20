@@ -6,7 +6,8 @@ card). Outbound connections only; nothing on this PC listens. docs/porting-a-360
 the setup and the order of a console run.
 
 The rule: on the SD card only this port's own folder may be touched. Every ftp path is checked against it and refused
-otherwise, relative paths are taken from it, nothing on the card is ever deleted (there is no delete command), and raw
+otherwise, relative paths are taken from it, nothing on the card is deleted but by rm (one file of the port's folder,
+only at the size given: the owner's word for those files first; ssasr-nx, 2026-12-01), and raw
 takes only commands that cannot reach the card or write memory. The Album is read only; /atmosphere is not read. Every
 console run needs the console owner's word first.
 
@@ -23,9 +24,17 @@ console run needs the console owner's word first.
   ls [PATH]                  ftp listing (default: the port's folder)
   get REMOTE [LOCAL]         ftp download (a folder: every file in it, one level)
   put LOCAL REMOTE           ftp upload (overwrites a file of that name in the folder)
+  append LOCAL REMOTE        ftp append (APPE): LOCAL's bytes added at the end of REMOTE in the folder
+  mv REMOTE NEW              ftp rename inside the port's folder; refused when NEW exists (it would be replaced)
+  rm REMOTE SIZE             ftp delete of one file of the port's folder, only when the card's file is exactly SIZE
+                             bytes (a folder, another size or a missing file is refused); the owner's word first
   raw "CMD ..."              a sys-botbase command as it is, the reply printed
   album-ls [PATH]            the Album, read only: /Nintendo/Album... or /emuMMC/<folder>/Nintendo/Album...
   album-get REMOTE [LOCAL]   one Album file downloaded (read only; nothing in the Album is written or deleted)
+  crash-ls                   Atmosphere's crash reports, read only: /atmosphere/crash_reports
+  crash-get NAME [LOCAL]     one crash report downloaded (read only; nothing there is written or deleted)
+  stall-dump                 an empty logs/rex/stall_dump in the port's folder: the running game's stall watchdog
+                             (banjo_stall_watch_*) dumps every thread and the guest waits, then deletes it
 
 The host comes from --host, else the SWITCH_HOST environment variable, else out/switch_host.txt's first line. The
 port's folder on the card comes from --root, else SWITCH_SD_ROOT, else out/switch_sd_root.txt's first line (for example
@@ -46,7 +55,13 @@ RAW_ALLOWED = ('click', 'press', 'release', 'setStick', 'pixelPeek', 'getTitleID
                'configure',
                # sasrt-nx (2026-11-10): the virtual controller dropped while the console slept (presses ignored after
                # the wake); detaching makes the next press attach a new one. No memory, no files.
-               'detachController')
+               'detachController',
+               # ssasr-nx (2026-11-28): the four-pad build's extra virtual pads taken away after a split-screen test.
+               'detachPad',
+               # ssasr-nx (2026-12-02): ends any touch sequence. Tried when HOME stopped taking the d-pad with its
+               # "+ Options" box highlighted (no button press, detachController or release cleared it): it did not
+               # clear that one either (a physical press is what is left).
+               'touchCancel')
 
 
 def root_of(args):
@@ -80,6 +95,20 @@ def sd_path(path=''):
     if full != SD_ROOT and not full.startswith(SD_ROOT + '/'):
         sys.exit('refused: %s is outside %s' % (path, SD_ROOT))
     return full
+
+
+# blur-nx (2026-11-13, the user: "You can open the folder the crash report in"): Atmosphere's crash reports, read only,
+# for crash-ls and crash-get: one folder, listed, and its files downloaded by name. Nothing here writes, renames or
+# deletes, and no other part of /atmosphere is reached.
+CRASH_ROOT = '/atmosphere/crash_reports'
+
+
+def crash_path(name=None):
+    if name is None:
+        return CRASH_ROOT
+    if ':' in name or '/' in name or chr(92) in name or name in ('', '.', '..'):
+        sys.exit('refused: %s is not a file name in %s' % (name, CRASH_ROOT))
+    return CRASH_ROOT + '/' + name
 
 
 # sasrt-nx (2026-11-09, the user: "grab screenshots I took from the emunand album, do not delete any files"): the Album
@@ -295,16 +324,36 @@ def ftp_sizes(host, remote):
     return ftp_retry(host, run)
 
 
+BUTTONS = ('A B X Y L R ZL ZR PLUS MINUS HOME CAPTURE DUP DDOWN DLEFT DRIGHT LSTICK RSTICK').split()
+
+
 def main():
     global SD_ROOT
     args = sys.argv[1:]
+    # ssasr-nx (2026-11-28, from sasrt-nx's of 2026-11-19; the user: "test 2 and 4 player multiplayer ... sysbot base
+    # lets you connect multiple controllers"): --pad N (1-4), the virtual pad the presses go to (sys-botbase
+    # "2.6-files-kill-pads": its "pad N" command; pads 2-4 attach when first selected). Pad 1 is selected again after.
+    pad = 0
+    if '--pad' in args:
+        i = args.index('--pad')
+        pad = int(args[i + 1])
+        del args[i:i + 2]
     host = host_of(args)
     SD_ROOT = root_of(args)
     if not args:
         sys.exit(__doc__)
     cmd, rest = args[0], args[1:]
     if cmd in ('shot', 'click', 'hold', 'chord', 'stick', 'title', 'version', 'heap', 'peek', 'raw'):
+        # 2026-12-12: sys-botbase takes a button name it does not know as A. "click RIGHT" (the d-pad is DRIGHT) started
+        # the selected game from the Home menu, twice. Unknown names are refused before anything is sent.
+        if cmd in ('click', 'hold', 'chord'):
+            names = rest[:1] if cmd == 'hold' else [r for r in rest if not r.isdigit()]
+            unknown = [n for n in names if n.upper() not in BUTTONS]
+            if unknown or not names:
+                sys.exit('%s: no such button: %s (known: %s)' % (cmd, ' '.join(unknown) or '-', ' '.join(BUTTONS)))
         b = Bot(host)
+        if pad:
+            b.send('pad %d' % pad)
         try:
             if cmd == 'shot':
                 out = rest[0] if rest else time.strftime('shot_%H%M%S.jpg')
@@ -346,6 +395,8 @@ def main():
                     sys.exit('refused: raw takes only ' + ', '.join(RAW_ALLOWED))
                 print(b.ask(' '.join(rest)))
         finally:
+            if pad and pad != 1:
+                b.send('pad 1')  # the next caller's presses go to pad 1, as before
             b.close()
     elif cmd in ('album-ls', 'album-get'):
         # sasrt-nx (2026-11-09): the Album, read only (album_path above).
@@ -359,9 +410,47 @@ def main():
             remote = album_path(rest[0])
             local = rest[1] if len(rest) > 1 else os.path.basename(remote)
             print(local, ftp_get_file(host, remote, local), 'bytes')
-    elif cmd in ('ls', 'get', 'put'):
-        # Refused before any connection is made: the card path is rest[1] for put, rest[0] for the others.
-        sd_path(rest[1] if cmd == 'put' else (rest[0] if rest else ''))
+    elif cmd in ('crash-ls', 'crash-get'):
+        # blur-nx (2026-11-13): Atmosphere's crash reports, read only (crash_path above).
+        if cmd == 'crash-ls':
+            lines = []
+            ftp_retry(host, lambda f: (f.cwd(crash_path()), f.retrlines('LIST', lines.append)))
+            for line in lines:
+                print(line)
+        else:
+            remote = crash_path(rest[0] if rest else '')
+            local = rest[1] if len(rest) > 1 else rest[0]
+            print(local, ftp_get_file(host, remote, local), 'bytes')
+    elif cmd == 'stall-dump':
+        # blur-nx (2026-11-14, app/src/profiler/stall_watch_switch.cpp): the watchdog looks for the file once a second and
+        # deletes it before it dumps, so only the upload is checked (a size check afterwards could race the delete).
+        import io
+        remote = sd_path('logs/rex/stall_dump')
+        ftp_retry(host, lambda f: f.storbinary('STOR ' + remote, io.BytesIO(b'')))
+        print('requested a stall dump:', remote, time.strftime('%H:%M:%S'))
+    elif cmd == 'rm':
+        # ssasr-nx (2026-12-01; the user, for the files named to them: "Yes, after the races"): one file of the port's
+        # folder deleted, only when its size on the card is the size given (a typo'd path, a folder or a file that
+        # changed since it was looked at is refused, and nothing is deleted).
+        if len(rest) != 2 or not rest[1].isdigit():
+            sys.exit('usage: rm REMOTE SIZE')
+        remote, want = sd_path(rest[0]), int(rest[1])
+        if remote == SD_ROOT:
+            sys.exit('refused: the port folder itself')
+        parent, name = posixpath.split(remote)
+        sizes = ftp_sizes(host, parent)  # files only: a folder of that name is not listed
+        if name not in sizes:
+            sys.exit('refused: %s is not a file in %s' % (name, parent))
+        if sizes[name] != want:
+            sys.exit('refused: %s is %d bytes, not %d' % (remote, sizes[name], want))
+        ftp_retry(host, lambda f: f.delete(remote), tries=1)
+        print('deleted', remote, want, 'bytes')
+    elif cmd in ('ls', 'get', 'put', 'mv', 'append'):
+        # Refused before any connection is made: the card path is rest[1] for put and append, rest[0] for the others (both
+        # for mv).
+        sd_path(rest[1] if cmd in ('put', 'append') else (rest[0] if rest else ''))
+        if cmd == 'mv':
+            sd_path(rest[1])
         if cmd == 'ls':
             lines = []
             ftp_retry(host, lambda f: (f.cwd(sd_path(rest[0] if rest else '')), f.retrlines('LIST', lines.append)))
@@ -390,8 +479,38 @@ def main():
                 print('%d files, %d failed' % (len(sizes), len(failed)))
         elif cmd == 'put':
             print('put', rest[0], '->', sd_path(rest[1]), ftp_put_file(host, rest[0], sd_path(rest[1])), 'bytes')
+        elif cmd == 'append':
+            # banjo-nx (2026-11-22): a file's bytes added at the end of one in the port's folder (FTP APPE), its size
+            # checked to have grown by exactly that much: records added to the DKSH shader cache, whose loader walks
+            # the ones after its index. Nothing already there is changed.
+            remote = sd_path(rest[1])
+            want = os.path.getsize(rest[0])
+
+            def run(f):
+                f.voidcmd('TYPE I')
+                before = f.size(remote)
+                with open(rest[0], 'rb') as src:
+                    f.storbinary('APPE ' + remote, src, blocksize=1 << 16)
+                f.voidcmd('TYPE I')
+                return before, f.size(remote)
+            before, after = ftp_retry(host, run, tries=1)
+            if after != before + want:
+                sys.exit('append: %s grew from %d to %d bytes, not by %d' % (remote, before, after, want))
+            print('appended', rest[0], '->', remote, want, 'bytes (now %d)' % after)
+        elif cmd == 'mv':
+            # blur-nx (2026-11-18): a rename inside the port's folder (both paths checked), in place of a delete: an A/B of
+            # packed and raw game files sets the raw ones aside and puts them back. Here it also refuses a destination
+            # that exists: a rename over it would replace it (only rm deletes, a file at a given size).
+            src, dst = sd_path(rest[0]), sd_path(rest[1])
+            parent, name = posixpath.split(dst)
+            listed = []
+            ftp_retry(host, lambda f: (f.cwd(parent), f.retrlines('NLST', listed.append)))
+            if any(posixpath.basename(n.rstrip('/')) == name for n in listed):
+                sys.exit('refused: %s exists (a rename over it would replace it)' % dst)
+            ftp_retry(host, lambda f: f.rename(src, dst))
+            print('renamed', src, '->', dst)
     else:
-        sys.exit('unknown command %s (no delete command: nothing on the card is deleted)' % cmd)
+        sys.exit('unknown command %s' % cmd)
 
 
 if __name__ == '__main__':

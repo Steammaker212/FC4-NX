@@ -163,6 +163,8 @@ bool RexGmProtect(uint8_t* address, size_t length, RexGmAccess access, RexGmAcce
 
 /* Queries the logical permissions. length receives the size of the uniform range. */
 bool RexGmQueryProtect(uint8_t* address, size_t* length, RexGmAccess* out_access);
+/* Port 960: committed backing behind this window address (false outside every view). */
+bool RexGmIsCommitted(uint64_t window_address);
 
 /**
  * Equivalent address in the shadow alias, always accessible even where the
@@ -208,6 +210,10 @@ int RexGmProtectionMode(void);
  * it stopped.
  */
 uint32_t RexGmLastResult(void);
+
+/* port 832 (pes13-nx): how the real process handle was had without a loader (REX_GM_SELF_HANDLE=1): 0 = a real handle
+ * (the loader's, or the pseudo-handle copied over IPC to ourselves), else the failing result; 0xFFFFFFFF not tried. */
+uint32_t RexGmSelfHandleResult(void);
 
 /* port 56 (mk9-nx's boot-hang fallbacks): the waits of 100 ms for the kernel's memory blocks (RexGmCommit), the
  * chunks FaultIn mapped page by page, the unmaps done page by page and their failed pages, and the result of the first

@@ -1,7 +1,9 @@
 // banjo-nx (2026-10-19, latency batch 3): see display_sync.h. After futari-nx's futari_vblank_display_sync and
 // futari_vblank_phase_auto (the user's own port, docs/futari-notes.md "Input lag"), for a game paced by the frame
 // limiter rather than by its vertical blank, whose frames take more than one refresh from release to image.
+#include "renut_engine/frame_cap_grid.h"  // port 741
 #include "renut_engine/display_sync.h"
+#include "renut_engine/present_cadence_rule.h"  // port 957
 
 #include <algorithm>
 #include <atomic>
@@ -9,6 +11,8 @@
 #include <cmath>
 #include <condition_variable>
 #include <mutex>
+#include <string>
+#include <thread>
 
 #include <fmt/format.h>
 
@@ -25,6 +29,12 @@
 #if REX_PLATFORM_SWITCH
 #include <switch.h>  // viGetDisplayVsyncEvent
 #endif
+
+// Port 258 (sasrt-nx's sync note, 2026-11-22): the FPS overlay's "Shown" counter (port 196) through a function, so a port
+// without the base's overlay (renut_engine/Fps.h, hooks.h) builds this file unchanged: renut_engine/FPS.cpp has the real
+// one, and this weak empty one stands in where it is missing.
+void RenutCountShownFrame();
+__attribute__((weak)) void RenutCountShownFrame() {}
 
 REXCVAR_DEFINE_BOOL(banjo_display_sync, false, "Banjo/Enhancements",
                     "OFF by default (2026-10-19): in Ryujinx every run with the thread active stalled or hung (runs 65, "
@@ -46,6 +56,11 @@ REXCVAR_DEFINE_INT32(banjo_display_phase_us, 0, "Banjo/Enhancements",
                      "banjo_display_sync with banjo_display_phase_auto off: the release this long after the refresh "
                      "(microseconds)")
     .range(0, 16000);
+// Port 954 (hydro-thunder-nx 92606f50, 2026-12-15): counting only (the [display] line gains one count of four numbers).
+REXCVAR_DEFINE_BOOL(banjo_display_sync_image_gaps, true, "Banjo/Enhancements",
+                    "banjo_display_sync's [display] line also counts the refreshes between two images the display took: 1, 2, 3 "
+                    "and 4 or more (a 30 fps game on 60 Hz: all 2). false: not counted, not shown")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // sa2-nx (2026-10-28, sa2_renut_queue_drain; ketsui-nx's, passed on by futari-nx): display_sync.h. pacman-nx: on by
 // default, the user's call (2026-11-03).
@@ -124,8 +139,15 @@ void __nx_win_exit(void) {
 }  // extern "C"
 #endif
 
+int BlurFrameCapNow();  // katamari_keys.cpp: the frame cap now (0: off)
+
 namespace banjo::display_sync {
 namespace {
+// Port 172 (from fnxf_xiii, its notes of 2026-10-27 and 10-29; banjo_vblank_from_display): the display's refreshes, for
+// the SDK's guest vblank worker (sdk/src/graphics/graphics_system.cpp, rex::graphics::g_display_refresh_wait).
+std::atomic<uint64_t> g_refresh_count{0};
+std::mutex g_refresh_mutex;
+std::condition_variable g_refresh_cv;
 
 uint64_t NowNs() {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -182,6 +204,10 @@ struct Sum {
 Sum g_present_display, g_input_display, g_release_display;
 uint64_t g_refreshes = 0, g_superseded = 0, g_misses = 0, g_misses_total = 0, g_phase_ups = 0;
 uint64_t g_refreshes_with_image = 0;
+// Port 954 (hydro-thunder-nx 92606f50, 2026-12-15): the refreshes between two images the display took, counted 1, 2, 3 and 4 or more
+// (banjo_display_sync_image_gaps). The previous image's refresh stays across a report, so a long gap that spans two reports is counted once.
+uint64_t g_previous_image_refresh = 0;
+uint64_t g_image_gaps[4] = {};
 // Diagnostics (2026-10-19, emulator runs 65 and 67 stalled with the display's refresh followed): the slowest fence test
 // and the longest release wait asked for since the last report.
 std::atomic<uint64_t> g_fence_test_max_ns{0}, g_release_wait_max_ns{0}, g_release_clamped{0};
@@ -367,6 +393,17 @@ void AtRefresh(uint64_t now, uint64_t period) {
   if (newest < 0)
     return;  // dropped meanwhile (eight presents without a refresh)
   ++g_refreshes_with_image;
+  static const bool gaps_on = REXCVAR_GET(banjo_display_sync_image_gaps);  // port 954
+  if (gaps_on) {
+    const uint64_t refresh = g_refresh_count.load(std::memory_order_relaxed);
+    if (g_previous_image_refresh && refresh > g_previous_image_refresh)
+      ++g_image_gaps[std::min<uint64_t>(refresh - g_previous_image_refresh, 4) - 1];
+    g_previous_image_refresh = refresh;
+  }
+  // renut-ultimate (2026-11-20, port 196): S4ep1-nx's of 2026-11-15 (github.com/FurryLilManChild/S4ep1-nx, GPL-3.0).
+  // The FPS counter counts what the player sees: refreshes that showed a new image. The overlay's only other counter
+  // ("Tick", renut_engine/FPS.cpp) is N&B's appMainTickPreDraw hook, built for no other game, so it showed nothing.
+  RenutCountShownFrame();  // port 258
   g_superseded += uint64_t(newest);
   const Shown s = g_shown[(g_shown_head + uint32_t(newest)) % kShown];
   g_shown_head = (g_shown_head + uint32_t(newest) + 1) % kShown;
@@ -435,6 +472,11 @@ void Run() {
     last = now;
     g_period.store(uint64_t(period), std::memory_order_relaxed);
     g_last_vsync.store(now, std::memory_order_release);
+    {
+      std::lock_guard lock(g_refresh_mutex);  // port 172: a refresh for the vblank worker
+      g_refresh_count.fetch_add(1, std::memory_order_release);
+    }
+    g_refresh_cv.notify_all();
     // sa2-nx (2026-10-28, sa2_renut_queue_drain): the newest image at this refresh, before AtRefresh's own fence tests.
     const uint64_t presented = renut::gpu::Video::PresentCount();
     const bool new_image = presented != g_presented_at_vsync;
@@ -494,7 +536,7 @@ void WaitForFrameStart() {
   // the game thread waiting, not its work: frame_stats' CPU time (the FPS overlay's, and sasrt_dynamic_cpu_aware's
   // budget, port 52) leaves it out. It had counted it, so a paced game's CPU side was its whole frame.
   renut::frame_stats::OnGameThreadWait(
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waiting).count());
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waiting).count(), 2);
 }
 
 bool QueueDrainOn() {
@@ -512,15 +554,55 @@ uint32_t LateInputGuardUs() {
   return g_guard_us.load(std::memory_order_relaxed);
 }
 
+// Port 172: the refreshes counted so far, once one past 'seen' has come or 'timeout_ns' has passed (0: at once).
+uint64_t WaitRefresh(uint64_t seen, uint64_t timeout_ns) {
+  std::unique_lock lock(g_refresh_mutex);
+  if (timeout_ns)
+    g_refresh_cv.wait_for(lock, std::chrono::nanoseconds(timeout_ns),
+                          [&] { return g_refresh_count.load(std::memory_order_acquire) != seen; });
+  return g_refresh_count.load(std::memory_order_acquire);
+}
+
 void Start() {
 #if REX_PLATFORM_SWITCH
   static std::once_flag once;
   std::call_once(once, [] {
-    if (REXCVAR_GET(banjo_display_sync))
+    if (REXCVAR_GET(banjo_display_sync)) {
       banjo::renut_gpu::StartLongLivedThread(&Run, 128 * 1024);
+      rex::graphics::g_display_refresh_wait = &WaitRefresh;  // port 172 (used with banjo_vblank_from_display)
+    }
   });
 #endif
 }
+
+// banjo-nx (2026-11-23): see NextRelease (banjo_display_sync_no_late_snap).
+REXCVAR_DEFINE_BOOL(banjo_display_sync_no_late_snap, true, "Banjo/Enhancements",
+                    "Frame cap with the display's refresh (2026-11-23): a frame is never held past its own time (the "
+                    "previous release plus the frame) to meet the refresh grid: after a late frame went off the grid, "
+                    "the next one waited up to a whole refresh more (Nutty Acres' 1 % lows below the cap)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(banjo_display_sync_no_late_snap_multi, false, "Banjo/Enhancements",
+                    "Port 677 (prototype-nx, 2026-12-07; OFF: a frame released off the refresh grid can be shown for an "
+                    "uneven number of refreshes, a pacing change one game's console run measured only): "
+                    "banjo_display_sync_no_late_snap also at caps of two refreshes or more (30 fps at 60 Hz): a frame "
+                    "below the cap is never held past the previous release plus the frame to meet the grid")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 741 (blacklight_reswitch): see frame_cap_grid.h.
+REXCVAR_DEFINE_BOOL(display_sync_timed_caps, true, "Banjo/Enhancements",
+                    "A frame cap that is no whole number of refreshes (35, 40, 45, 50 and 55 at 60 Hz) is paced by the "
+                    "limiter's own timer: one frame every 1 / cap seconds, each shown at the refresh after it. false: by "
+                    "the refresh grid, which rounds it (35 and 40 ran at 30, 45 to 55 at 60), as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+bool TimedCapsOn() {
+  static const bool on = REXCVAR_GET(display_sync_timed_caps);
+  return on;
+}
+std::atomic<uint64_t> g_late_snaps_avoided{0};
+bool NoLateSnapOn() {
+  static const bool on = REXCVAR_GET(banjo_display_sync_no_late_snap);
+  return on && banjo::renut_gpu::g_ab_off_plain != 205;  // A/B 205 (banjo-nx's 322, port 188): the off half as before
+}
+uint64_t LateSnapsAvoided() { return g_late_snaps_avoided.load(std::memory_order_relaxed); }
 
 uint64_t NextRelease(uint64_t now, uint64_t previous, uint64_t frame_ns, bool *anchored) {
   *anchored = false;
@@ -530,7 +612,9 @@ uint64_t NextRelease(uint64_t now, uint64_t previous, uint64_t frame_ns, bool *a
   const uint64_t period = g_period.load(std::memory_order_relaxed);
   if (!vsync || !period || now > vsync + kGridStaleNs)
     return 0;
-  const uint64_t refreshes = std::max<uint64_t>(1, uint64_t(std::llround(double(frame_ns) / double(period))));
+  const uint64_t refreshes = CapRefreshes(frame_ns, period, TimedCapsOn());
+  if (!refreshes)
+    return 0;  // port 741: the limiter's timer
   const uint64_t frame = refreshes * period;
   // A frame that ended after its time: at once, as the timer did (no waiting for a later refresh: no 20 fps).
   if (previous && now >= previous + frame)
@@ -542,7 +626,24 @@ uint64_t NextRelease(uint64_t now, uint64_t previous, uint64_t frame_ns, bool *a
   const int64_t from = int64_t(earliest) - int64_t(vsync + phase);
   const int64_t n = from <= 0 ? -((-from) / int64_t(period)) : (from + int64_t(period) - 1) / int64_t(period);
   const int64_t at = int64_t(vsync + phase) + n * int64_t(period);
-  const uint64_t release = uint64_t(std::max<int64_t>(at, int64_t(now)));
+  uint64_t release = uint64_t(std::max<int64_t>(at, int64_t(now)));
+  // banjo-nx (2026-11-23, the Nutty Acres work, banjo_display_sync_no_late_snap): never held past the frame's own time
+  // (the previous release plus the frame) for the grid. Below the cap the game's frames end late and go at once, off the
+  // grid; a frame that then ends a little early (14 ms after such a release, at a 60 cap) was held to the grid's next
+  // point at or after it: up to a whole refresh more (the console's slowest frames in Nutty Acres, 2026-11-23: 27-33 ms
+  // with 15-17 ms of that in the limiter, the GPU 18 ms, the 1 % lows 33-35 fps). It goes at its own time instead; at or
+  // above the cap the releases are the grid's (the previous one on it, the frame a whole number of refreshes), the same.
+  // A frame of one refresh only (a 60 cap at 60 Hz: each image is shown at the refresh after it, on the grid or not); a
+  // cap of two refreshes or more keeps its cadence by the grid, as before.
+  // Port 677 (prototype-nx, 2026-12-07, run131: in the seconds below 30 fps the game thread still slept 53 ms a second in the
+  // limiter, 7.5 waits of 7 ms: frames that ended early after a late one, held to the grid at a 30 cap):
+  // banjo_display_sync_no_late_snap_multi extends the rule to caps of two refreshes or more. At the cap the releases
+  // are still the grid's (the previous one on it, the frame a whole number of refreshes): the same cadence.
+  static const bool multi = REXCVAR_GET(banjo_display_sync_no_late_snap_multi);
+  if (previous && (refreshes == 1 || multi) && release > previous + frame && NoLateSnapOn()) {
+    g_late_snaps_avoided.fetch_add(1, std::memory_order_relaxed);
+    return std::max(now, previous + frame);  // not anchored: off the grid, as a late frame's release
+  }
   const uint64_t wait = release - now;
   if (wait > g_release_wait_max_ns.load(std::memory_order_relaxed))
     g_release_wait_max_ns.store(wait, std::memory_order_relaxed);
@@ -553,6 +654,94 @@ uint64_t NextRelease(uint64_t now, uint64_t previous, uint64_t frame_ns, bool *a
   }
   *anchored = true;
   return release;
+}
+
+// Port 697 (Street12-NX v0.91.0, 2026-11-30, the 30 fps release; GPL-3.0): see HoldPresentForCadence (display_sync.h). At a 30 cap the console
+// showed most images at the refresh after their frame's release (light scenes: game, render thread and GPU within 16 ms)
+// and some at the second (a spike): each of those a visible judder (one image held three refreshes, the next one), 0-6
+// a 10 s window docked at 1785 MHz (out/console/F30a, F30b; swap interval 2 the same). Holding every present until the
+// frame's last refresh shows each image two refreshes after its frame began: the same cadence as the game's frames.
+REXCVAR_DEFINE_BOOL(street12_present_two_refreshes, false, "Street12/Pacing",
+                    "With a numeric frame_cap of two refreshes or more (30 at 60 Hz): each image is presented no sooner "
+                    "than half a refresh before its frame's last refresh, so all are shown the same number of refreshes "
+                    "after their frame began (even 33.3 ms steps). false: an image goes to the display as soon as it is "
+                    "drawn. Off in the base (it holds the render thread up to a frame: for a game fixed at a cap of two "
+                    "refreshes); a port with a 30 fps release turns it on")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// Port 957 (hydro-thunder-nx 92606f50, 2026-12-14): see present_cadence_rule.h. Not the game's own pacing, a choice that measured better at
+// race start and worse for input latency (+8 ms), so off.
+REXCVAR_DEFINE_BOOL(street12_present_after_submit, false, "Street12/Pacing",
+                    "With street12_present_two_refreshes: the frame is submitted at once and only the queueing of its image waits "
+                    "(on the presenting thread, the command stage's when it presents). A cap of two refreshes (30 fps at 60 Hz) "
+                    "queues each image 1 ms after the second refresh from the frame's anchor, for the third; slower caps queue "
+                    "half a refresh before the end of their frame. false: the render thread waits before it submits, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+std::atomic<uint64_t> g_cadence_holds{0}, g_cadence_hold_ns{0}, g_cadence_late{0};
+
+bool HoldPresentAtQueue() {
+  static const bool on = REXCVAR_GET(street12_present_two_refreshes) && REXCVAR_GET(street12_present_after_submit);
+  return on;
+}
+
+void HoldPresentForCadence(uint64_t swap) {
+  static const bool on = REXCVAR_GET(street12_present_two_refreshes);
+  if (!on || !g_running.load(std::memory_order_acquire))
+    return;
+  const int fps = ::BlurFrameCapNow();
+  const uint64_t period = g_period.load(std::memory_order_relaxed);
+  if (fps <= 0 || !period)
+    return;
+  const uint64_t frame_ns = 1'000'000'000ull / uint64_t(fps);
+  const uint64_t refreshes = CapRefreshes(frame_ns, period, TimedCapsOn());  // (0: no cadence on the grid, port 741)
+  if (refreshes < 2)
+    return;
+  uint64_t at = 0, anchor = 0;
+  {
+    std::lock_guard lock(g_mutex);
+    const Release &r = g_releases[swap % kReleases];
+    if (r.swap == swap && r.anchor) {
+      at = r.at;
+      anchor = r.anchor;
+    }
+  }
+  if (!at)
+    return;
+  const CadenceTargets cadence = CadenceFor(HoldPresentAtQueue(), refreshes, period, at, anchor);  // port 957
+  const uint64_t target = cadence.target;
+  uint64_t now = NowNs();
+  if (now >= target) {
+    if (now > cadence.deadline)
+      g_cadence_late.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  if (target - now > refreshes * period)
+    return;  // a release that does not fit this frame: never hold the render thread long
+  const uint64_t from = now;
+  constexpr uint64_t kTail = 50'000;
+  while (now < target) {
+    if (target - now > kTail)
+      std::this_thread::sleep_for(std::chrono::nanoseconds(target - now - kTail));
+    else {
+#if defined(__aarch64__)
+      __asm__ __volatile__("yield");
+#else
+      std::this_thread::yield();
+#endif
+    }
+    now = NowNs();
+  }
+  g_cadence_holds.fetch_add(1, std::memory_order_relaxed);
+  g_cadence_hold_ns.fetch_add(now - from, std::memory_order_relaxed);
+}
+
+std::string CadenceReport() {
+  const uint64_t holds = g_cadence_holds.exchange(0, std::memory_order_relaxed);
+  const uint64_t ns = g_cadence_hold_ns.exchange(0, std::memory_order_relaxed);
+  const uint64_t late = g_cadence_late.exchange(0, std::memory_order_relaxed);
+  if (!holds && !late)
+    return {};  // port 697: nothing to say (the key is off, or the cap is not two refreshes)
+  return fmt::format("presents held for the cadence {} (mean {:.1f} ms), {} past the intended refresh (street12_present_two_refreshes)",
+                     holds, holds ? double(ns) / double(holds) / 1e6 : 0.0, late);
 }
 
 void NoteRelease(uint64_t at, bool anchored) {
@@ -567,8 +756,12 @@ void NoteRelease(uint64_t at, bool anchored) {
 }
 
 void NotePresented(uint64_t swap) {
-  if (!g_running.load(std::memory_order_acquire))
+  if (!g_running.load(std::memory_order_acquire)) {
+    // Port 196: without the display thread (it starts with the frame limiter; Katamari uncapped, the PC) the FPS
+    // counter counts each image presented, since no refresh says which were shown (Ryujinx, 2026-11-20: "0 FPS").
+    RenutCountShownFrame();  // port 258
     return;
+  }
   const uint64_t now = NowNs();
   const uint64_t index = renut::gpu::Video::PresentCount();
   const uint64_t input = rex::latency::InputTimeOf(swap);
@@ -606,6 +799,14 @@ std::string Report() {
       g_misses_total, g_phase_ups, double(g_fence_test_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
       double(g_release_wait_max_ns.exchange(0, std::memory_order_relaxed)) / 1e6,
       g_release_clamped.exchange(0, std::memory_order_relaxed));
+  line += fmt::format("; frames not held past their time for the grid (banjo_display_sync_no_late_snap) {} since the start",
+                      LateSnapsAvoided());
+  if (REXCVAR_GET(banjo_display_sync_image_gaps)) {  // port 954 (tools/pacing_windows.py reads this)
+    line += fmt::format("; refreshes between ready images (1 / 2 / 3 / 4+) {} / {} / {} / {}", g_image_gaps[0], g_image_gaps[1],
+                        g_image_gaps[2], g_image_gaps[3]);
+    for (uint64_t &count : g_image_gaps)
+      count = 0;
+  }
   g_present_display = g_input_display = g_release_display = Sum{};
   g_refreshes = g_refreshes_with_image = g_superseded = g_misses = g_phase_ups = 0;
   // sa2-nx (2026-10-28): with double buffering, the queue drain's counts (pacman_renut_queue_drain).

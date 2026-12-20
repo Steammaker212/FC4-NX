@@ -49,12 +49,44 @@ REXCVAR_DEFINE_BOOL(banjo_diag_runtime_census, false, "Banjo/Enhancements",
                     "10 s report")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// Port 425 (2026-11-30; Theft4-NX's per-site stack-forward lines, its U5a commit 5000be55): the stack-forward and
+// call-reload mismatch hooks' calling sites. The guest address alone does not say which forwarded load was wrong
+// (Theft4 in GTA IV: one stack slot, 60,434 differences in 120 s, all in the first 16 lines). Each new site (the hook's
+// return address: in the generated function or copy whose check it was) is logged once, up to 32 a hook, beside the
+// count-capped lines; the hook's own address is the anchor (its symbol in renut.pdb, or the NRO's map, gives the
+// image's offset), as the stale readers' census does. Diagnostic only (the lines), no key.
+namespace {
+struct MismatchSites {
+  static constexpr uint32_t kMax = 32;
+  std::mutex mutex;
+  const void* site[kMax] = {};
+  std::atomic<uint32_t> count{0};
+};
+MismatchSites g_stack_fwd_sites, g_call_fwd_sites;
+// True the first time 'site' is seen, for the first kMax sites; once kMax are kept, no lock is taken.
+bool NewMismatchSite(MismatchSites& t, const void* site) {
+  if (t.count.load(std::memory_order_acquire) >= MismatchSites::kMax) return false;
+  std::lock_guard<std::mutex> lock(t.mutex);
+  const uint32_t n = t.count.load(std::memory_order_relaxed);
+  if (n >= MismatchSites::kMax) return false;
+  for (uint32_t i = 0; i < n; ++i)
+    if (t.site[i] == site) return false;
+  t.site[n] = site;
+  t.count.store(n + 1, std::memory_order_release);
+  return true;
+}
+}  // namespace
+
 #if !REX_PLATFORM_SWITCH
 
 extern "C" {
 volatile unsigned long long g_rex_ro_checked = 0;      // plain lossy counts: "at least this many"
 volatile unsigned long long g_rex_promoted_calls = 0;
 unsigned char g_rex_indirect_census = 0;
+// renut-ultimate (2026-11-14, port 140): RexNxCasCensus (below) only while banjo_diag_runtime_census is on. Unguarded,
+// every guest compare-and-swap of a PC build took one global mutex: Katamari's start-up spin locks crawled for ~33 s
+// (the main thread caught in RexNxCasCensus; 2026-11-14 runs p138_*).
+unsigned char g_rex_cas_census = 0;
 volatile unsigned long long g_rex_flush_flow_checked = 0;
 // 2026-10-16 (the CPU codegen agent's aggressive round): tools/r1_local.py (the r1 mirror after kept or assumed calls,
 // REX_R1_CHECK) and tools/lr_preserve.py --rewrite (link-register write-backs proven redundant,
@@ -63,10 +95,139 @@ volatile unsigned long long g_rex_r1_checked = 0;
 volatile unsigned long long g_rex_lr_write_checked = 0;
 // sasrt-nx (2026-11-12, its idea 2; port 121): tools/stack_forward.py's REX_STACK_FWD_VERIFY (the hooked builds).
 volatile unsigned long long g_rex_stack_fwd_checked = 0;
+// ssasr-nx (2026-11-27, loads batch, idea 4): tools/call_reloads.py's REX_CALL_FWD (checked with REX_STACK_FWD_VERIFY).
+volatile unsigned long long g_rex_call_fwd_checked = 0;
 // rex/ppc/diet_ops.h, REX_DIET_CENSUS_ON: executions of the any-mode float helpers in the game code (conversions,
 // compares, arithmetic, cold paths, float copy loads and stores).
 volatile unsigned long long g_rex_diet_census[6] = {};
+// blur-nx (2026-11-13, docs/cpu-near-exact-50-1113.md): the near-exact ideas' census (rex/ppc/diet_ops.h REX_NX_CENSUS).
+volatile unsigned long long g_rex_nx_census[64] = {};
 }
+
+#if !defined(__SWITCH__)
+// ssasr-nx (2026-11-26, batch 4): the stale-read census of the frame elisions (tools/ssasr_stale_census.py,
+// REX_SSASR_STALE_CENSUS): the elided stores write the poison word while this is set; a load that reads it reports here
+// (the first 40 with their guest address, then a count every 10,000).
+thread_local int g_rex_poison_store = 0;
+// ssasr-nx (2026-11-26, batch 4, after the P3/P4 run's 272 M reads): the readers, by their host return address (in the
+// generated function or copy whose load it was: the load is inline there), counted in a small table and reported
+// with the census (StaleReadersReport, "+0x<offset> of the executable": llvm-symbolizer on renut.exe names them).
+namespace {
+constexpr uint32_t kStaleReaderSlots = 4096;
+std::atomic<uintptr_t> g_stale_reader_pc[kStaleReaderSlots];
+std::atomic<uint64_t> g_stale_reader_n[kStaleReaderSlots];
+std::atomic<uint64_t> g_stale_reader_lost{0};
+void NoteStaleReader(uintptr_t pc) {
+  uint32_t i = uint32_t((pc * 0x9E3779B97F4A7C15ull) >> 52) & (kStaleReaderSlots - 1);
+  for (uint32_t k = 0; k < 64; ++k, i = (i + 1) & (kStaleReaderSlots - 1)) {
+    uintptr_t seen = g_stale_reader_pc[i].load(std::memory_order_relaxed);
+    if (seen == 0 && g_stale_reader_pc[i].compare_exchange_strong(seen, pc, std::memory_order_relaxed))
+      seen = pc;
+    if (seen == pc) {
+      g_stale_reader_n[i].fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  }
+  g_stale_reader_lost.fetch_add(1, std::memory_order_relaxed);
+}
+}  // namespace
+extern "C" void RexStaleHit(uint32_t ea, uint64_t value, int width);
+void StaleReadersReport() {
+  struct Row {
+    uintptr_t pc;
+    uint64_t n;
+  };
+  std::vector<Row> rows;
+  for (uint32_t i = 0; i < kStaleReaderSlots; ++i)
+    if (const uintptr_t pc = g_stale_reader_pc[i].load(std::memory_order_relaxed))
+      rows.push_back({pc, g_stale_reader_n[i].load(std::memory_order_relaxed)});
+  if (rows.empty())
+    return;
+  std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.n > b.n; });
+  std::string top;
+  for (size_t i = 0; i < rows.size() && i < 40; ++i)
+    top += fmt::format(" {:#x} x{};", rows[i].pc, rows[i].n);
+  // The anchor: RexStaleHit's own address (its symbol's address in renut.pdb gives the image's offset).
+  REXLOG_INFO("[census] ssasr stale readers (cumulative, {} sites, {} not kept; RexStaleHit at {:#x}): {}", rows.size(),
+              g_stale_reader_lost.load(std::memory_order_relaxed), reinterpret_cast<uintptr_t>(&RexStaleHit), top);
+}
+extern "C" [[gnu::noinline]] void RexStaleHit(uint32_t ea, uint64_t value, int width) {
+  NoteStaleReader(reinterpret_cast<uintptr_t>(__builtin_return_address(0)));
+  static std::atomic<uint64_t> hits{0};
+  const uint64_t n = hits.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 40 || n % 10000 == 0)
+    REXLOG_INFO("[census] ssasr stale frame word read #{}: {}-byte load of {:#010x} returned the poison {:#x}", n,
+                width, ea, value);
+}
+#else
+void StaleReadersReport() {}
+#endif
+
+// ssasr-nx (2026-11-26, batch 4 row 11): the copies' redundancy census (cpu/banjo_hot_guest.cpp MemoReport).
+namespace banjo::hot {
+void MemoReport();
+}
+
+#if !defined(__SWITCH__)
+// blur-nx (2026-11-13, #32 of docs/cpu-near-exact-50-1113.md): the words the guest's compare-and-swaps write, and
+// whether more than one thread ever does (a word only one thread uses could take plain operations). An open-addressing
+// table of 65,536 words under a lock (the PC census only: tools/guest_cas.py's RexGuestCas calls it).
+namespace {
+struct CasWord {
+  uintptr_t word = 0;
+  uint32_t thread = 0;
+  bool shared = false;
+  uint64_t count = 0;
+};
+std::mutex g_cas_mutex;
+CasWord g_cas_words[65536];
+uint64_t g_cas_full = 0;
+uint32_t CasThreadId() {
+  static std::atomic<uint32_t> next{1};
+  thread_local uint32_t id = next.fetch_add(1, std::memory_order_relaxed);
+  return id;
+}
+}  // namespace
+extern "C" void RexNxCasCensus(const void* word) {
+  if (!g_rex_cas_census) [[likely]] return;  // renut-ultimate (2026-11-14): the census runs only
+  const uintptr_t w = reinterpret_cast<uintptr_t>(word);
+  const uint32_t thread = CasThreadId();
+  std::lock_guard<std::mutex> lock(g_cas_mutex);
+  size_t i = size_t((w >> 2) * 0x9E3779B97F4A7C15ull >> 48);
+  for (size_t probes = 0; probes < 65536; ++probes, i = (i + 1) & 65535) {
+    CasWord& c = g_cas_words[i];
+    if (c.word == w) {
+      if (c.thread != thread) c.shared = true;
+      ++c.count;
+      return;
+    }
+    if (c.word == 0) {
+      c.word = w;
+      c.thread = thread;
+      c.count = 1;
+      return;
+    }
+  }
+  ++g_cas_full;
+}
+static void CasCensusReport() {
+  std::lock_guard<std::mutex> lock(g_cas_mutex);
+  uint64_t words = 0, single = 0, single_count = 0, shared_count = 0;
+  for (const CasWord& c : g_cas_words) {
+    if (!c.word) continue;
+    ++words;
+    if (c.shared) {
+      shared_count += c.count;
+    } else {
+      ++single;
+      single_count += c.count;
+    }
+  }
+  REXLOG_INFO("[census] near-exact #32 (cumulative): {} words written by guest compare-and-swaps, {} of them by one "
+              "thread only ({} of {} compare-and-swaps; {} not tabled: the table full)",
+              words, single, single_count, single_count + shared_count, g_cas_full);
+}
+#endif
 
 #if defined(_WIN32)
 extern "C" __declspec(dllimport) void* __stdcall GetModuleHandleW(const wchar_t* name);
@@ -83,6 +244,7 @@ std::atomic<uint64_t> g_flush_flow_mismatches{0};
 std::atomic<uint64_t> g_r1_mismatches{0};
 std::atomic<uint64_t> g_lr_write_mismatches{0};
 std::atomic<uint64_t> g_stack_fwd_mismatches{0};  // port 121
+std::atomic<uint64_t> g_call_fwd_mismatches{0};   // ssasr-nx (loads batch, idea 4)
 
 // One call site: (function address << 32) | ordinal. Up to four targets are told apart; the rest is "other".
 struct Site {
@@ -132,12 +294,35 @@ extern "C" void RexLrWriteMismatch(unsigned long long held, unsigned long long w
 
 // sasrt-nx (2026-11-12, its idea 2; port 121): a vector load tools/stack_forward.py forwards from four stores read
 // something else for real (REX_STACK_FWD_VERIFY: the hooked builds compare each forward with the real load).
-extern "C" void RexStackFwdMismatch(unsigned address) noexcept {
+// Port 425: noinline, so the return address is the generated code's; each new one logged once (NewMismatchSite).
+extern "C" [[gnu::noinline]] void RexStackFwdMismatch(unsigned address) noexcept {
   ::me::native::VerifyDifference();
+  if (const void* site = __builtin_return_address(0); NewMismatchSite(g_stack_fwd_sites, site)) {  // port 425
+    REXLOG_ERROR("[enhancements] DIFFERENCE: stack forwarding: a new site, return address {} (RexStackFwdMismatch at "
+                 "{:#x}; the stack slot at {:08X})",
+                 site, reinterpret_cast<uintptr_t>(&RexStackFwdMismatch), address);
+  }
   if (g_stack_fwd_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
     REXLOG_ERROR("[enhancements] DIFFERENCE: stack forwarding: the vector load of the stack slot at {:08X} does not read "
                  "the four words its stores wrote (tools/stack_forward.py)",
                  address);
+  }
+}
+
+// ssasr-nx (2026-11-27, loads batch, idea 4): a guest reload after a call tools/call_reloads.py forwards read something
+// else for real (the callee's write summary, or the block's records, wrong). Port 425: its sites as the stack forwards'.
+extern "C" [[gnu::noinline]] void RexCallFwdMismatch(unsigned address, unsigned long long kept,
+                                                     unsigned long long loaded) noexcept {
+  ::me::native::VerifyDifference();
+  if (const void* site = __builtin_return_address(0); NewMismatchSite(g_call_fwd_sites, site)) {  // port 425
+    REXLOG_ERROR("[enhancements] DIFFERENCE: call reload forwarding: a new site, return address {} (RexCallFwdMismatch "
+                 "at {:#x}; the reload of {:08X}: {:X}, kept {:X})",
+                 site, reinterpret_cast<uintptr_t>(&RexCallFwdMismatch), address, loaded, kept);
+  }
+  if (g_call_fwd_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
+    REXLOG_ERROR("[enhancements] DIFFERENCE: call reload forwarding: the reload of {:08X} after a call reads {:X}, the "
+                 "value kept from before the call is {:X} (tools/call_reloads.py)",
+                 address, loaded, kept);
   }
 }
 
@@ -173,6 +358,10 @@ extern "C" void RexPromotedMismatch(unsigned target) noexcept {
 }
 
 extern "C" void RexIndirectCensus(unsigned function, unsigned site, unsigned target) noexcept {
+  // culdcept-nx (2026-11-19): a call through a pointer outside the image (a null vtable entry, a callback never set)
+  // names its guest function and site before the dispatcher's "unregistered function" stop, which names only the target.
+  if (target < 0x82000000u || target >= 0x84000000u) [[unlikely]]
+    REXLOG_ERROR("[census] indirect call to {:08X} from sub_{:08X} (site {:08X})", target, function, site);
   const uint64_t key = (uint64_t(function) << 32) | site;
   Stripe& stripe = g_stripes[(key * 0x9E3779B97F4A7C15ull) >> 58];
   std::lock_guard<std::mutex> lock(stripe.mutex);
@@ -234,6 +423,49 @@ void RuntimeCensusReport(int seconds) {
                 "cold paths {:.0f}; proven flush checks executed {:.0f}",
                 diet[0], diet[1], diet[2], diet[3], proven_s);
     REXLOG_INFO("[census] float copy forms per second (fp_copy_pairs): loads {:.0f}, stores {:.0f}", diet[4], diet[5]);
+    // blur-nx (2026-11-13, docs/cpu-near-exact-50-1113.md): each rare case a near-exact switch would change, cumulative
+    // (rex/ppc/diet_ops.h REX_NX_CENSUS: the numbers there are the doc's idea numbers).
+    {
+      unsigned long long nx[64];
+      for (int i = 0; i < 64; ++i) nx[i] = g_rex_nx_census[i];
+      REXLOG_INFO("[census] near-exact (cumulative): #1 signalling NaNs at float copy stores {} | #2 NaNs into "
+                  "float-to-integer conversions {} | #17 signed divisions by zero {}, INT_MIN / -1 {}, unsigned "
+                  "divisions by zero {} | #41 float compares with a NaN {} | #42 vector max/min with a differing lane "
+                  "{} of {} | #3 FPSCR writes {}, changing the mode {}, to a mode other than nearest {} | #4 FPSCR "
+                  "reads {} | #5 integer compares copying XER[SO] = 1 {}",
+                  nx[0], nx[1], nx[2], nx[3], nx[4], nx[5], nx[6], nx[13], nx[7], nx[8], nx[9], nx[10], nx[11]);
+      REXLOG_INFO("[census] near-exact audio (cumulative; Blur's node loop, tools/blur_mix_nx.py): gains unity {}, "
+                  "zero {}, other constant {} (within 1e-7 of 1: {}, within 1e-5: {}; under 2^-16: {}) | ramps {} "
+                  "(under 1e-6: {}, under 2^-16: {}; both ends under 2^-16: {})",
+                  nx[18], nx[22], nx[16], nx[17], nx[23], nx[21], nx[19], nx[20], nx[24], nx[30]);
+      REXLOG_INFO("[census] near-exact #38 (cumulative): card marks of the generated tree {}, the copies' run marks {} "
+                  "(#66: with a run pending; {} of them on a page Renut reads, {} writing the card)",
+                  nx[25], nx[26], nx[33], nx[34]);
+      REXLOG_INFO("[census] near-exact #49 (cumulative): resampling blocks {}, of them 256 samples at a ratio other "
+                  "than 1 (the copy would newly take them) {}",
+                  nx[27], nx[28]);
+      REXLOG_INFO("[census] near-exact #43 (cumulative): exp memo hits {}, misses {} (cpu_nx_exp_memo)", nx[31], nx[32]);
+      // ssasr-nx (2026-11-26, the non-exact batch): what SSASR_NON_EXACT / SSASR_RELAXED_FLOATS would change.
+      REXLOG_INFO("[census] ssasr non-exact (cumulative): denormal singles through float copies {} | single ops with an "
+                  "input that is not a single {} of {}; the relaxed result against the exact one for those: one ulp or "
+                  "less apart {}, more than one ulp {}, NaN or infinite where the exact one is finite {}, finite where "
+                  "the exact one is NaN or infinite {} (the rest the same)",
+                  nx[40], nx[41], nx[42], nx[44], nx[45], nx[46], nx[47]);
+      // ssasr-nx (2026-11-26, batch 4): the stale-read census of the frame elisions (REX_SSASR_STALE_CENSUS).
+      REXLOG_INFO("[census] ssasr stale frame words (cumulative): elided stores written as the poison word {}, guest "
+                  "loads that read it {} (32-bit) / {} (64-bit)",
+                  nx[50], nx[51], nx[52]);
+      if (nx[51] || nx[52])
+        StaleReadersReport();
+#if !defined(__SWITCH__)
+      CasCensusReport();  // blur-nx (2026-11-13, #32)
+      ::banjo::hot::MemoReport();  // ssasr-nx (2026-11-26, batch 4 row 11)
+      REXLOG_INFO("[census] near-exact #57 / #34 (cumulative): single-object waits that succeeded {}, polls (a zero "
+                  "timeout) {}, of them timed out (then a yield) {}",
+                  CensusRead(rex::syscount::kCensusWaitSignalled), CensusRead(rex::syscount::kCensusWaitPoll),
+                  CensusRead(rex::syscount::kCensusWaitPollTimeout));
+#endif
+    }
     // blur-nx (2026-11-12, codegen-ideas-3 CG-13's census): what one flush mode for all code would change. The
     // any-mode cold paths above are scalar results in VMX code that met a denormal; the FPU-mode regions are the plain
     // scalar code between switches, and a region with a denormal operand or an underflow (x86 flags, a lower bound)
@@ -247,8 +479,10 @@ void RuntimeCensusReport(int seconds) {
     // CG-13's census: where those happen (cumulative, image offset:count; tools/census_sites.py --denormal).
     static int denormal_reports = 0;
     if ((++denormal_reports % 3) == 0) {
-      uint64_t addresses[48], counts[48];
-      const size_t n = CensusDenormalSites(addresses, counts, 48);
+      // banjo-nx (2026-11-19, a handoff): 256 sites, not 48. The forms self-check's own sites took about 20 of the 48,
+      // so a rarer site (a physics function a few hundred times a run) could be missing from the list.
+      static uint64_t addresses[256], counts[256];
+      const size_t n = CensusDenormalSites(addresses, counts, 256);
       std::string list;
       for (size_t i = 0; i < n; ++i) list += fmt::format(" +{:X}:{}", addresses[i] - CensusImageBase(), counts[i]);
       if (n) REXLOG_INFO("[census] denormal sites (CG-13, cumulative, image offset:count):{}", list);
@@ -299,6 +533,13 @@ void RuntimeCensusReport(int seconds) {
               "objects looked up {:.0f}; timestamp ticks {:.0f}",
               clock, clock_blocked, enter, recursive, try_enter, cs_wait, set, sem, wait, lookup, lookup_blocked,
               native, stamp);
+  // renut-ultimate (2026-11-30, port 405): what ports 403 and 404 act on (401 and 402: the handle lookups and the
+  // critical-section waits above; the Switch's own case of 404 is its profiler's system line).
+  const double mutant_wait = per_s(kCensusMutantWait), mutant_release = per_s(kCensusMutantRelease);
+  const double pulse = per_s(kCensusEventPulse), sigwait_event = per_s(kCensusSignalWaitEvent);
+  REXLOG_INFO("[census] threading per second: mutant waits {:.0f}, releases {:.0f} (thread_mutant_acquire_fast); "
+              "PulseEvent {:.1f}, SignalObjectAndWait on an event {:.1f} (thread_event_pulse_exact)",
+              mutant_wait, mutant_release, pulse, sigwait_event);
 }
 
 }  // namespace
@@ -306,6 +547,7 @@ void RuntimeCensusReport(int seconds) {
 namespace banjo {
 
 void CodegenChecksInit() {
+  g_rex_cas_census = REXCVAR_GET(banjo_diag_runtime_census) ? 1 : 0;  // renut-ultimate (2026-11-14, port 140)
   g_rex_indirect_census = REXCVAR_GET(banjo_diag_indirect_census).empty() ? 0 : 1;
   if (g_rex_indirect_census) {
     REXLOG_INFO("[census] indirect calls: every tagged call site reports its target; the table goes to {} with each "
@@ -357,6 +599,15 @@ void CodegenChecksReport(int seconds) {
       REXLOG_INFO("[verify] r1 mirror checked after {} calls, {} link-register write-backs proven redundant checked; "
                   "0 differences", r1, lr);
     }
+  }
+  if (const uint64_t cfwd = g_rex_call_fwd_checked) {  // ssasr-nx (loads batch, idea 4)
+    const uint64_t wrong = g_call_fwd_mismatches.load(std::memory_order_relaxed);
+    if (wrong)
+      REXLOG_ERROR("[enhancements] DIFFERENCE: generated-code self-checks (cumulative): call reload forwards {} of {} wrong",
+                   wrong, cfwd);
+    else
+      REXLOG_INFO("[verify] call reload forwards (tools/call_reloads.py) checked against the real load: {}; 0 differences",
+                  cfwd);
   }
   if (const uint64_t fwd = g_rex_stack_fwd_checked) {  // sasrt-nx (2026-11-12, its idea 2; port 121)
     const uint64_t wrong = g_stack_fwd_mismatches.load(std::memory_order_relaxed);
@@ -428,13 +679,35 @@ void CodegenChecksReport(int seconds) {
 // console builds never reference these.
 extern "C" {
 volatile unsigned long long g_rex_stack_fwd_checked = 0;
+volatile unsigned long long g_rex_call_fwd_checked = 0;  // ssasr-nx (loads batch, idea 4)
 }
 
 namespace {
 std::atomic<uint64_t> g_stack_fwd_mismatches{0};
+std::atomic<uint64_t> g_call_fwd_mismatches{0};
 }
 
-extern "C" void RexStackFwdMismatch(unsigned address) noexcept {
+// Port 425: the sites as on the PC (NewMismatchSite; noinline for the return address).
+extern "C" [[gnu::noinline]] void RexCallFwdMismatch(unsigned address, unsigned long long kept,
+                                                     unsigned long long loaded) noexcept {
+  if (const void* site = __builtin_return_address(0); NewMismatchSite(g_call_fwd_sites, site)) {
+    REXLOG_ERROR("[enhancements] DIFFERENCE: call reload forwarding: a new site, return address {} (RexCallFwdMismatch "
+                 "at {:#x}; the reload of {:08X}: {:X}, kept {:X})",
+                 site, reinterpret_cast<uintptr_t>(&RexCallFwdMismatch), address, loaded, kept);
+  }
+  if (g_call_fwd_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
+    REXLOG_ERROR("[enhancements] DIFFERENCE: call reload forwarding: the reload of {:08X} after a call reads {:X}, the "
+                 "value kept from before the call is {:X} (tools/call_reloads.py)",
+                 address, loaded, kept);
+  }
+}
+
+extern "C" [[gnu::noinline]] void RexStackFwdMismatch(unsigned address) noexcept {
+  if (const void* site = __builtin_return_address(0); NewMismatchSite(g_stack_fwd_sites, site)) {  // port 425
+    REXLOG_ERROR("[enhancements] DIFFERENCE: stack forwarding: a new site, return address {} (RexStackFwdMismatch at "
+                 "{:#x}; the stack slot at {:08X})",
+                 site, reinterpret_cast<uintptr_t>(&RexStackFwdMismatch), address);
+  }
   if (g_stack_fwd_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
     REXLOG_ERROR("[enhancements] DIFFERENCE: stack forwarding: the vector load of the stack slot at {:08X} does not read "
                  "the four words its stores wrote (tools/stack_forward.py)",

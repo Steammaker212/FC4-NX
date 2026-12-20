@@ -436,6 +436,7 @@ VoidResult registerEntryPoints(CodegenContext& ctx) {
   }
   // katamari-nx (2026-11-01): the jump-table detection honours them (they were loaded and never read).
   FunctionScanner::setForcedIndirectCalls(config.knownIndirectCallHints);
+  FunctionScanner::setRejectEarlierTarget(config.jumpTableRejectEarlierTarget);  // tekken6-nx
   for (uint32_t addr : config.exceptionHandlerFuncHints) {
     state.exceptionHandlerFuncs.push_back(addr);
   }

@@ -46,6 +46,15 @@ NM = next((p for p in (os.path.join(os.environ.get('DEVKITPRO', ''), 'devkitA64'
                        'C:/devkitPro/devkitA64/bin/aarch64-none-elf-nm.exe') if os.path.isfile(p)), 'aarch64-none-elf-nm')
 
 
+def shown(path):
+    """A profile's path for the list's header: relative to the repo, or whole when on another drive (blur-nx,
+    2026-11-11: the emulator runs' folders are on C:, the repo on D:, and relpath refuses that)."""
+    try:
+        return os.path.relpath(path, ROOT).replace('\\', '/')
+    except ValueError:
+        return os.path.abspath(path).replace('\\', '/')
+
+
 def symbols(elf):
     out = subprocess.run([NM, '-n', '--defined-only', elf], check=True, capture_output=True, text=True,
                          errors='replace').stdout
@@ -119,7 +128,21 @@ def parse(profile, elf, from_report):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('pairs', nargs='+', help='PROFILE ELF [PROFILE ELF ...]')
+    ap.add_argument('pairs', nargs='*', help='PROFILE ELF [PROFILE ELF ...]')
+    # renut-ultimate (2026-12-09, game-code idea 24; docs/game-code-ideas.md): a PGO run's counts as a source too
+    # (tools/pgo_activity.py: each function's arc activity from the .gcda files). A function with at least
+    # --pgo-min-share of the run's activity is a candidate like one with --min-samples samples; a small one only from
+    # --pgo-small-keep-share. Its line says its share ("PGO x.xxx %"), which --merge's prune reads.
+    ap.add_argument('--pgo', action='append', default=[], help='a PGO profile folder (.gcda files)')
+    ap.add_argument('--pgo-min-share', type=float, default=0.0005)
+    ap.add_argument('--pgo-small-keep-share', type=float, default=0.005)
+    # game-code idea 23: a function that calls a listed copy directly is a candidate from this lower share (the copy
+    # then joins its closure: no call, no hand-over around it).
+    ap.add_argument('--pgo-caller-share', type=float, default=0.0001)
+    # game-code idea 27: with --merge, a listed copy with at least this share of a PGO run's activity whose closure
+    # grows under four times the caps (localize_native.py: closure 6000 lines, a member's tree 1200) gets those caps on
+    # its line (closure=24000 member=4800): its members inline instead of staying real calls. 0: off.
+    ap.add_argument('--pgo-closure-share', type=float, default=0.0005)
     ap.add_argument('--from-report', type=int, default=0, help='skip the first N 10-s reports of each profile')
     ap.add_argument('--top', type=int, default=30)
     ap.add_argument('--threads', type=int, default=6, help='threads shown (the busiest)')
@@ -136,8 +159,8 @@ def main():
     ap.add_argument('--small-keep-samples', type=int, default=50,
                     help='... unless they have at least this many console samples')
     a = ap.parse_args()
-    if len(a.pairs) % 2:
-        ap.error('PROFILE ELF pairs')
+    if len(a.pairs) % 2 or not (a.pairs or a.pgo):
+        ap.error('PROFILE ELF pairs (or --pgo)')
     per_func = collections.Counter()
     per_thread = collections.defaultdict(collections.Counter)
     totals = collections.Counter()
@@ -183,9 +206,31 @@ def main():
     post = open(os.path.join(ROOT, 'tools', 'post_codegen.py'), encoding='utf-8').read()
     threaded = set(re.findall(r'sub_[0-9A-F]{8}', post[post.find("tool('switch_goto.py'), '--gen', gen, '--thread'"):][:300]))
     rows, left = [], collections.Counter()
-    for sub, n in per_func.most_common():
-        if n < a.min_samples:
-            break
+    # game-code idea 24: the PGO runs' shares, and the candidates they add (after the sampled ones, in their order).
+    share = {}
+    if a.pgo:
+        import pgo_activity
+        for d in a.pgo:
+            act, matched, other = pgo_activity.activity(d, ln.GEN)
+            total = sum(act.values()) or 1
+            print(f'switch_hot_bulk: {d}: {matched} records of generated functions, {sum(1 for v in act.values() if v)} ran')
+            for sub, v in act.items():
+                share[sub] = max(share.get(sub, 0.0), v / total)
+    candidates = [(sub, n) for sub, n in per_func.most_common() if n >= a.min_samples]
+    sampled = {sub for sub, _ in candidates}
+    candidates += [(sub, 0) for sub, v in sorted(share.items(), key=lambda kv: -kv[1])
+                   if v >= a.pgo_min_share and sub not in sampled]
+    # game-code idea 23: callers of the listed copies from --pgo-caller-share (the list's own and the samples' rows).
+    if share:
+        have_copy = set(listed) | {'sub_' + m.upper() for m in re.findall(
+            r'^\s*([0-9A-Fa-f]{8})\b', open(a.write, encoding='utf-8').read() if a.write and os.path.isfile(a.write)
+            else '', re.M)} | {sub for sub, _ in candidates}
+        seen = {sub for sub, _ in candidates}
+        candidates += [(sub, 0) for sub, v in sorted(share.items(), key=lambda kv: -kv[1])
+                       if a.pgo_caller_share <= v < a.pgo_min_share and sub not in seen and sub in index.funcs
+                       and any(c in have_copy for c in index.funcs[sub]['callees'])]
+    for sub, n in candidates:
+        pgo_big = share.get(sub, 0.0) >= a.pgo_small_keep_share  # (game-code idea 24: as --small-keep-samples)
         f = index.funcs.get(sub)
         why = None
         if f is None:
@@ -194,12 +239,16 @@ def main():
             why = 'already a native'
         elif not f['callees'] and not f['unknown'] and sizes.get(sub, (0, 4 * (a.tiny + 1)))[1] // 4 <= a.tiny:
             why = 'tiny leaf'
-        elif a.min_instructions and sizes.get(sub, (0, 0))[1] // 4 < a.min_instructions and n < a.small_keep_samples:
+        elif (a.min_instructions and sizes.get(sub, (0, 0))[1] // 4 < a.min_instructions and n < a.small_keep_samples
+              and not pgo_big):
             why = f'small (under {a.min_instructions} instructions: its callers inline it)'  # port 78, its idea 30
         elif hooks.replaced(sub):
             why = 'an app or SDK source mentions it'
         elif sub in threaded:
             why = 'threaded dispatch (switch_goto.py)'
+        elif (a.min_instructions and sizes.get(sub, (0, 0))[1] // 4 < a.min_instructions
+              and n < a.small_keep_samples and not pgo_big):
+            why = f'small (idea 30: under {a.min_instructions} instructions, under {a.small_keep_samples:g} samples)'
         else:
             why = ln.fits(index, hooks, sub)
             if why == 'raw guest access' and raw_ok(index, sub):
@@ -210,7 +259,7 @@ def main():
         rows.append((sub, n, sizes.get(sub, (0, 0))[1] // 4, len(f['callees'])))
     lines = ['# banjo-nx: the bulk list of localized copies (tools/localize_native.py --bulk; their hooks go into the',
              '# shard files app/generated/hot/banjo_hot_bulk_<k>.inc). GENERATED by tools/switch_hot_bulk.py from the console',
-             '# profiles ' + ', '.join(os.path.relpath(a.pairs[k], ROOT).replace('\\', '/') for k in range(0, len(a.pairs), 2)),
+             '# profiles ' + ', '.join(shown(a.pairs[k]) for k in range(0, len(a.pairs), 2)),
              f'# (every function still in generated code with at least {a.min_samples:g} samples, all threads; tiny leaves of',
              f'# {a.tiny} instructions or fewer, refused forms and app-mentioned addresses left out). Edit by hand freely: a',
              '# line is "<address> <what>".', '']
@@ -230,7 +279,9 @@ def main():
             pruned = []
             for l in lines:
                 m = re.match(r'\s*([0-9A-Fa-f]{8}) (\d+) console samples, (\d+) instructions', l)
-                if m and int(m.group(3)) < a.min_instructions and int(m.group(2)) < a.small_keep_samples:
+                pg = re.search(r'PGO ([0-9.]+) %', l)  # game-code idea 24: a PGO share keeps it as samples do
+                if (m and int(m.group(3)) < a.min_instructions and int(m.group(2)) < a.small_keep_samples
+                        and not (pg and float(pg.group(1)) / 100 >= a.pgo_small_keep_share)):
                     left['small, taken out of the list'] += 1
                     continue
                 pruned.append(l)
@@ -238,9 +289,39 @@ def main():
         # (sasrt-nx's 2026-11-10 audit, finding 5: what the list still has after the prune, so a pruned function the
         # profiles now find hot enough comes back.)
         have = {m.group(1).upper() for l in lines for m in [re.match(r'\s*([0-9A-Fa-f]{8})\b', l)] if m}
-        rows = [r for r in rows if r[0][4:].upper() not in have]
+        # blur-nx (2026-11-13): '# out: XXXXXXXX reason' lines keep a function out for good (a copy the guard found
+        # different, or one that must not be copied): the profiles would otherwise add it back at the next refresh.
+        out = {m.group(1).upper() for l in lines for m in [re.match(r'#\s*out:\s*([0-9A-Fa-f]{8})\b', l)] if m}
+        left['kept out by a "# out:" line'] += sum(1 for r in rows if r[0][4:].upper() in out)
+        rows = [r for r in rows if r[0][4:].upper() not in have and r[0][4:].upper() not in out]
+    if a.pgo and any(share.get(r[0]) for r in rows):
+        small = (f'; under {a.min_instructions} instructions from {100 * a.pgo_small_keep_share:g} %'
+                 if a.min_instructions else '')
+        lines.append(f'# game-code ideas 24 and 23 (2026-12-09): from the PGO counts of '
+                     f'{", ".join(shown(d) for d in a.pgo)} as well (at least {100 * a.pgo_min_share:g} % of the arc '
+                     f'activity{small}; a caller of a listed copy from {100 * a.pgo_caller_share:g} %).')
+    # game-code idea 27: bigger closures for the busiest copies (their own lines, the options after the address).
+    if a.merge and share and a.pgo_closure_share > 0:
+        grown = 0
+        for k, l in enumerate(lines):
+            m = re.match(r'([0-9A-Fa-f]{8}) (.*)$', l)
+            if not m or re.match(r'(off|key|closure|member|inline)\b', m.group(2)):
+                continue
+            sub = 'sub_' + m.group(1).upper()
+            if share.get(sub, 0.0) < a.pgo_closure_share or sub not in index.funcs:
+                continue
+            try:
+                small, _ = ln.closure_of(index, hooks, sub, 6000, 1200)
+                big, _ = ln.closure_of(index, hooks, sub, 24000, 4800)
+            except Exception:  # (a function the closure walk cannot take: its line stays as it is)
+                continue
+            if len(big) > len(small):
+                lines[k] = f'{m.group(1)} closure=24000 member=4800 {m.group(2)}'
+                grown += 1
+        print(f'switch_hot_bulk: {grown} copies take bigger closures (game-code idea 27)')
     for sub, n, ins, calls in rows:
-        lines.append(f'{sub[4:]} {n} console samples, {ins} instructions, {calls} direct callees')
+        pgo = f', PGO {100 * share[sub]:.3f} % of the arc activity' if share.get(sub) else ''
+        lines.append(f'{sub[4:]} {n} console samples, {ins} instructions, {calls} direct callees{pgo}')
     open(a.write, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
     print(f'{len(rows)} functions {"added to" if a.merge else "written to"} {a.write}; left out: ' +
           ', '.join(f'{k} {v}' for k, v in left.most_common()))

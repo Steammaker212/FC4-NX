@@ -24,6 +24,24 @@ option(BANJO_SWITCH_EARLY_RA "Leave GCC's AArch64 early register allocation pass
 # console profile's samples fall. -g does not change the generated code: an ELF built with this ON has every function
 # at the address of the same sources built with it OFF, so it names the samples of a run of the normal NRO.
 option(BANJO_SWITCH_RENDERER_LINES "Switch: line tables for the hot native renderer files (profiling aid)" OFF)
+# renut-ultimate (2026-12-13, game-code batch 3): the same for the game's code, the generated files and the machine
+# copies, so tools/console_waits.py can name the guest instruction each console sample fell on.
+option(BANJO_SWITCH_GAME_LINES "Switch: line tables for the recompiled game code and its copies (profiling aid)" OFF)
+# banjo-nx (2026-11-20, the render thread against renut-nx 1.0.2): full debug info (-g, with the inlined functions)
+# for Renut's renderer and plume, so a console profile's samples can be named by the source function they fall in
+# even where PGO and LTO inlined it (1.0.2's ELF had it; the ultimate build's had none). -g does not change the code.
+option(BANJO_SWITCH_RENUT_DEBUG_INFO "Switch: -g for Renut's renderer and plume (profiling aid)" OFF)
+# banjo-nx (2026-11-20): the renderer's diagnostic censuses (blur_renut_diag_stage_census, blur_renut_diag_batch_census)
+# compiled in. OFF (the Switch's default): their checks are constant false and every census block compiles away; the
+# keys do nothing. In Showdown Town the checks with the keys off cost N&B's render thread ~0.1 us a draw.
+option(BANJO_SWITCH_DIAG_CENSUS "Switch: compile in the renderer's diagnostic censuses" OFF)
+# pgr4-nx (2026-12-10): the censuses compiled into the renderer library (banjo_renut_gpu) alone. BANJO_SWITCH_DIAG_CENSUS
+# changes the renut target's flags too, which compiles its four hot shards again (~9 GB each with GCC; four at once ran
+# a 64 GB PC out of memory for an hour); every census of the game thread's host code (ssasr_renut_host50_census, the
+# setters', the deltas') is in banjo_renut_gpu. The renut target keeps RENUT_DIAG_CENSUS_OFF.
+option(BANJO_SWITCH_DIAG_CENSUS_RENDERER "Switch: compile the censuses into banjo_renut_gpu only (not the renut target)" OFF)
+# (Set on the renderer's targets below, where they exist: a directory-wide definition recompiled the generated game
+# code, ~1,000 files, for a definition it never reads.)
 if(REXGLUE_PLATFORM_SWITCH AND NOT BANJO_SWITCH_EARLY_RA)
     add_compile_options(-mearly-ra=none)
     add_link_options(-mearly-ra=none)
@@ -35,6 +53,19 @@ endif()
 option(BANJO_SWITCH_OUTLINE_ATOMICS "Switch: GCC's out-of-line atomic helpers (its default; OFF writes them inline)" OFF)
 if(REXGLUE_PLATFORM_SWITCH AND NOT BANJO_SWITCH_OUTLINE_ATOMICS)
     add_compile_options(-mno-outline-atomics)
+endif()
+# renut-ultimate (2026-12-11, the user: BOLT's own instrumentation on the console; FNV-NX v1.1's BOLT preparation,
+# CypherNoodle/FNV-NX 6b932cf): a Switch build laid out for LLVM BOLT (docs/bolt-switch.md). OFF: the build as before.
+# ON: GCC's hot/cold function split off everywhere (BOLT reads a split function as two and cannot lay out its blocks),
+# the link keeps its relocations (--emit-relocs) and libnx's linker script gains room BOLT writes into inside the NRO's
+# own code and data segments (elf2nro maps only those three), and the unstripped ELF is kept as renut.bolt-input.elf.
+# The NRO this builds is the BOLT pass's control: the same code at the same addresses, without BOLT.
+option(RENUT_SWITCH_BOLT "Switch: link for LLVM BOLT (docs/bolt-switch.md)" OFF)
+if(REXGLUE_PLATFORM_SWITCH AND RENUT_SWITCH_BOLT)
+    add_compile_options(-fno-reorder-blocks-and-partition)
+    # With LTO the code is generated at the link (LTRANS): the option there too. GCC's PGO splits hot and cold parts
+    # far more than a build without a profile (none at all in Katamari's plain build), the case FNV-NX met.
+    add_link_options(-fno-reorder-blocks-and-partition)
 endif()
 
 # renut-ultimate (2026-11-07): the SDK's libraries in each Switch build folder (sdk/CMakeLists.txt), so they can be built
@@ -72,17 +103,370 @@ option(BLUR_FMADDS_SINGLE "Scalar fmadds and kin rounded once in single precisio
 if(NOT BLUR_FMADDS_SINGLE)
     add_compile_definitions(REX_FMADDS_DOUBLE_ROUNDING)
 endif()
+# renut-ultimate (2026-11-16, port 144; tw2de_nx's fix, off by default at the user's word): fnmadd / fnmsub and their
+# single forms with the PowerPC's sign of zero and NaN (sdk/include/rex/ppc/fpu_fma.h, tools/fnm_sign.py's
+# REX_FNEG_FUSED). GCC folds the generated -std::fma(...) into FNMADD / FMSUB, which give +0 where the 360 gives -0 and
+# negate a NaN result (Xenia's hardware-recorded tests: 160 cases). ON: the fused result kept by an empty asm, then
+# negated unless NaN (an instruction or two more a site; Katamari: 272 sites). A compile-time switch: retrain the PGO
+# profile.
+option(TW2DE_FNMADD_SIGN "fnmadd / fnmsub with the PowerPC's sign of zero and NaN (exact; off by default)" OFF)
+if(TW2DE_FNMADD_SIGN)
+    add_compile_definitions(REX_FNMADD_SIGN_EXACT)
+endif()
+# renut-ultimate (2026-11-16, port 144; tw2de_nx's, off by default at the user's word): vsl / vsr with a count per byte,
+# as the hardware shifts (rex/ppc/intrinsics.h REX_VSHIFT_PER_BYTE; Xenia's hardware-recorded tests: 453 of 475 vsl
+# cases with counts that differ between bytes). The same as before for the ISA's uniform counts; on AArch64 five NEON
+# instructions each (the default vsl goes through memory). Katamari: 112 vsr sites. Retrain the PGO profile.
+option(TW2DE_VSHIFT_PER_BYTE "vsl / vsr with each byte's own shift count, as the hardware (off by default)" OFF)
+if(TW2DE_VSHIFT_PER_BYTE)
+    add_compile_definitions(REX_VSHIFT_PER_BYTE)
+endif()
 # blur-nx (2026-11-12, codegen-ideas-3 CG-13; the user: "build CG 13 ... it probably should be off by default"): all guest
 # float code with the host's flush mode on (rex/ppc/context.h, rex/ppc/diet_ops.h): no `msr fpcr` switch in the game code
 # after a thread's first, and the any-mode float helpers as the plain operations. NOT bit-exact: the Xenon's scalar FPU
 # keeps denormals (values below FLT_MIN / DBL_MIN), which this flushes to zero as its VMX unit does. The PC census
 # (banjo_diag_runtime_census: "[census] CG-13" lines, tools/census_sites.py --denormal) counts the results it changes.
 # A compile-time switch: every generated file, the copies and the SDK runtime change with it (retrain the PGO profile).
-option(BLUR_FPCR_ONE_MODE "All guest float code in the flush mode (no FPCR switches; not bit-exact for scalar denormals)" OFF)
+# renut-ultimate (2026-11-13, port 133; the user: "turn it on by default in the base ... because it's universal big CPU
+# benefit"): ON by default in the Switch build (each switch is an `msr fpcr` on the console: Katamari's game code does
+# about 1.2 million a second on the PC; blur-nx's console +4.6 % fps). OFF by default in the PC build, which stays
+# exact: the census counts what the Switch build changes only where the mode still switches
+# (tools/cg13_census.ps1). An existing build folder keeps its cached value: -DBLUR_FPCR_ONE_MODE=ON / OFF changes it.
+if(REXGLUE_PLATFORM_SWITCH)
+    set(_blur_fpcr_one_mode_default ON)
+else()
+    set(_blur_fpcr_one_mode_default OFF)
+endif()
+option(BLUR_FPCR_ONE_MODE "All guest float code in the flush mode (no FPCR switches; not bit-exact for scalar denormals)"
+       ${_blur_fpcr_one_mode_default})
 if(BLUR_FPCR_ONE_MODE)
     add_compile_definitions(REX_FPCR_ONE_MODE)
 endif()
+# renut-ultimate (2026-11-14, port 140; blur-nx's docs/cpu-near-exact-50-1113.md): the compile-time near-exact switches
+# (rex/ppc/diet_ops.h, context.h, tools/near_exact.py), each the code before when off. NOT bit-exact in rare cases:
+# #1 REX_NX_SNAN_PASS, #2 REX_NX_FCTI_NO_NAN, #17 REX_NX_DIV_NO_CHECK, #41 REX_NX_FCMP_NO_UN, #42 REX_NX_VMINMAX_FAST,
+# #5 REX_NX_XER_SO_ZERO, #19 REX_NX_NO_TRAPS (a trap only logs). OFF in the base: each game runs the PC census
+# (banjo_diag_runtime_census, the "[census] near-exact" lines) before turning them on. blur-nx's census took #2 (NaN
+# conversions not rare: 80 a second) and #42 (4 % of vector max/min lanes differ) out of the set; BLUR_NX_ONLY names
+# switches to use alone (a ;-list, for a bisect; #2 and #42 only this way), BLUR_NX_SKIP leaves some out. Every
+# generated file, the copies and the SDK change with them: retrain the PGO profile.
+# renut-ultimate (2026-12-09, game-code idea 83; docs/game-code-ideas.md): #1 alone ON by default, as the user's rule has
+# what is closer to the Xbox 360 (2026-11-30): the Xenon's lfs / stfs pair keeps a signalling NaN's bits, which
+# QuietSingleBits (rex/ppc/diet_ops.h) set the quiet bit of. With it the function is the identity: no compare and
+# select at the 14,472 float copies of this tree, and GCC copies the word as it is. The forms self-check expects the
+# switch's form (port 184). RENUT_SNAN_PASS=OFF: quieted, as before (BLUR_NEAR_EXACT still turns it on with the rest).
+option(RENUT_SNAN_PASS "Float copies keep a signalling NaN's bits, as the Xenon does (closer to the 360)" ON)
+if(RENUT_SNAN_PASS)
+    add_compile_definitions(REX_NX_SNAN_PASS)
+endif()
+option(BLUR_NEAR_EXACT "blur-nx's near-exact compile-time switches (not bit-exact in rare cases)" OFF)
+set(BLUR_NX_ONLY "" CACHE STRING "With BLUR_NEAR_EXACT: only these switches (a ;-list, for a bisect; empty: all)")
+set(BLUR_NX_SKIP "" CACHE STRING "With BLUR_NEAR_EXACT: every switch but these (a ;-list)")
+set(_blur_nx_switches REX_NX_SNAN_PASS REX_NX_DIV_NO_CHECK REX_NX_FCMP_NO_UN REX_NX_XER_SO_ZERO REX_NX_NO_TRAPS)
+if(BLUR_NEAR_EXACT AND NOT BLUR_NX_ONLY STREQUAL "")
+    list(APPEND _blur_nx_switches REX_NX_FCTI_NO_NAN REX_NX_VMINMAX_FAST)
+endif()
+if(BLUR_NEAR_EXACT)
+    foreach(_s ${_blur_nx_switches})
+        if((BLUR_NX_ONLY STREQUAL "" OR _s IN_LIST BLUR_NX_ONLY) AND NOT _s IN_LIST BLUR_NX_SKIP)
+            if(NOT (_s STREQUAL "REX_NX_SNAN_PASS" AND RENUT_SNAN_PASS))  # game-code idea 83: already on
+                add_compile_definitions(${_s})
+            endif()
+            message(STATUS "near-exact: ${_s}")
+        endif()
+    endforeach()
+endif()
+# renut-ultimate (2026-11-14, port 140; blur-nx's #66, exact): the generated tree's store cards by the copies' rule
+# (tools/store_cards.py: only the pages whose cards Renut reads, a card written only when not set yet). ON, as in
+# blur-nx's every build; OFF: every store marks its card as before.
+option(BLUR_CARD_VIEWS_ONLY "The generated tree's store cards only for Renut's views, written only when set (exact)" ON)
+if(BLUR_CARD_VIEWS_ONLY)
+    add_compile_definitions(REX_CARD_VIEWS_ONLY)
+endif()
+# renut-ultimate (2026-12-09, game-code batch 1; docs/game-code-ideas.md). Each is exact; OFF gives the form before.
+#   - RENUT_LOOKUP_BASE_RELATIVE (idea 5): the indirect-call dispatch table read at base + constant + 2 * target (the
+#     code generator's _indirect_call.inja): one instruction fewer at every indirect call. OFF: REX_LOOKUP_FUNC_PLAIN.
+option(RENUT_LOOKUP_BASE_RELATIVE "Indirect calls: the dispatch table read base-relative (exact)" ON)
+if(NOT RENUT_LOOKUP_BASE_RELATIVE)
+    add_compile_definitions(REX_LOOKUP_FUNC_PLAIN)
+endif()
+#   - RENUT_GOT_FREE_GLOBALS (idea 18): the globals the game code reads on its hot paths (the card groups, the guest
+#     compare-and-swap's flags, the site caches' dirty flag, the A/B word, the hand natives' states) declared hidden on
+#     the Switch, so their address is adrp + add, not a load from the GOT (cpu/banjo_hot_common.h, the post-codegen
+#     steps' declarations in renut_pch.h). OFF: REX_GLOBALS_VIA_GOT.
+option(RENUT_GOT_FREE_GLOBALS "Game code: hot globals reached without the GOT on the Switch (exact)" ON)
+if(NOT RENUT_GOT_FREE_GLOBALS)
+    add_compile_definitions(REX_GLOBALS_VIA_GOT)
+endif()
+#   - RENUT_DISPATCH_CHECK_ROUNDED (idea 56): an indirect call's range check against the checked size rounded up to 4 KB
+#     (one compare with an encodable immediate; the runtime's table covers it, its tail null). OFF: the exact range
+#     (REX_DISPATCH_CHECK_EXACT).
+#   - RENUT_CARD_RANGE_ONE_COMPARE (idea 55): "no run" is page 0 and a card mark's page test drops the first range's
+#     upper bound (pages are 20 bits): two instructions fewer per mark, the same pages. OFF: REX_CARD_RANGE_PLAIN.
+option(RENUT_CARD_RANGE_ONE_COMPARE "Card marks: the page test with one bound fewer (exact)" ON)
+if(NOT RENUT_CARD_RANGE_ONE_COMPARE)
+    add_compile_definitions(REX_CARD_RANGE_PLAIN)
+endif()
+#   - RENUT_CARD_GROUP_INDEXED (idea 65): a card group's byte stored through the groups' base and index, the card's
+#     zero ordered by a volatile store, not an "m" operand: two adds fewer per mark. OFF: REX_CARD_GROUP_PLAIN_ASM.
+option(RENUT_CARD_GROUP_INDEXED "Card marks: the group store with a register index (exact)" ON)
+if(NOT RENUT_CARD_GROUP_INDEXED)
+    add_compile_definitions(REX_CARD_GROUP_PLAIN_ASM)
+endif()
+#   - RENUT_GEN_CARD_RUNS (idea 16): the generated functions without a copy mark their store cards by runs (a compare
+#     per store, the mark when the page changes and before each return, call and fence: tools/gen_card_runs.py).
+#     OFF: RENUT_GEN_CARD_RUNS_OFF (a mark at every store, as before).
+option(RENUT_GEN_CARD_RUNS "Generated tree: store-card runs (exact)" ON)
+if(NOT RENUT_GEN_CARD_RUNS)
+    add_compile_definitions(RENUT_GEN_CARD_RUNS_OFF)
+endif()
+#   - RENUT_CARD_MARK_OUTLINE (idea 70): the copies' card mark called out of line and cold, a flush with no run pending
+#     one test (REX_CARD_MARK_COLD). Port 709 (2026-12-11): OFF, the whole mark inline at each run change and flush as
+#     before the batch: on the console the cold call ran at nearly every flush (1.2 % of the main thread in the call
+#     alone), and with it inline the threads that run game code took 2-3 % less a frame. (The option was
+#     RENUT_CARD_MARK_COLD, ON; renamed so that build folders configured before take the new default.)
+option(RENUT_CARD_MARK_OUTLINE "Copies: the card mark out of line and cold, an empty flush one test (exact)" OFF)
+if(RENUT_CARD_MARK_OUTLINE)
+    add_compile_definitions(REX_CARD_MARK_COLD)
+endif()
+# Batch 3 (2026-12-13; docs/game-code-ideas.md, ideas 146 on):
+#   - RENUT_CARD_DIRECT (idea 160): each card store tests its own address (one compare) and reads its card; no run kept in
+#     a register, nothing to flush at calls and returns (cpu/banjo_hot_card_runs.h, the pch's REX_GEN_CARD_RUNS forms).
+#     OFF: the runs.
+option(RENUT_CARD_DIRECT "Store cards: each store tests its own address, no card run and no flushes (exact)" ON)
+if(RENUT_CARD_DIRECT)
+    add_compile_definitions(REX_CARD_DIRECT)
+endif()
+# Batch 4 (2026-12-14; docs/game-code-ideas.md, ideas 231 on):
+#   - RENUT_CARD_BIT_TEST (234, 247): a store's card test is its address's sign bit. OFF: the compare with 0x7F000000.
+#   - RENUT_CARD_STRAIGHT (262): no test in front of a store's card. OFF: 234's, or the compare.
+#   - RENUT_QUIET_CARDS (245; Switch): a card that has to be cleared, one assembly routine that keeps every register
+#     (sdk/src/core/quiet_calls_switch.cpp). OFF: seven instructions at each store.
+#   - RENUT_INDIRECT_SHARED (244, 246, 248; Switch): calls through pointers with one call a site, the rest shared, and 2,048
+#     words of targets in front of the dispatch table (tools/indirect_calls.py). OFF: each site has its own ways out.
+#   - RENUT_QUIET_TEXT (233, 249; Switch): the text loops' eight bytes at a time in assembly that uses seven registers
+#     (rex/ppc/byte_loops.h). OFF: C++ functions.
+#   - RENUT_STACK_RANGE (231; Switch): the compiler is told where guest stacks lie (tools/late_forms.py). OFF: not told.
+#   - RENUT_LATE_FORMS_CHECK (PC and Switch): looks, at every function and store, whether what 231 and 234 take for granted holds,
+#     and compares every address, float and word of tools/stack_vectors.py (268, 273) with the stack's; logs where it does not hold,
+#     and every 30 s how many it compared (cpu/banjo_hot_guest.cpp). For test runs.
+option(RENUT_CARD_BIT_TEST "Store cards: the test is the address's sign bit (exact but for the device registers' window)" ON)
+if(RENUT_CARD_BIT_TEST)
+    add_compile_definitions(REX_CARD_BIT_TEST)
+endif()
+option(RENUT_CARD_STRAIGHT "Store cards: no test of the address, the card itself is looked at (exact; game-code idea 262)" ON)
+if(RENUT_CARD_STRAIGHT)
+    add_compile_definitions(REX_CARD_STRAIGHT)
+endif()
+option(RENUT_VRSQRTEFP_MULX "Switch: vrsqrtefp's zero and infinity by FMULX, no selection (the same bits; game-code idea 266)" ON)
+if(NOT RENUT_VRSQRTEFP_MULX)
+    add_compile_definitions(REX_VRSQRTEFP_SELECT)
+endif()
+option(RENUT_QUIET_CARDS "Switch: cards cleared by one assembly routine that keeps every register (exact)" ON)
+if(RENUT_QUIET_CARDS)
+    add_compile_definitions(REX_QUIET_CARDS)
+endif()
+option(RENUT_INDIRECT_SHARED "Switch: calls through pointers share their slow ways, a small table in front of the big one (exact)" ON)
+if(RENUT_INDIRECT_SHARED)
+    add_compile_definitions(REX_INDIRECT_SHARED)
+endif()
+option(RENUT_QUIET_TEXT "Switch: the text loops' shared halves in assembly, seven registers (exact)" ON)
+if(RENUT_QUIET_TEXT)
+    add_compile_definitions(REX_TEXT_ALL_QUIET)
+else()
+    add_compile_definitions(REX_TEXT_PLAIN_CALLS)
+endif()
+#   - RENUT_INTERLOCKED_PAIR (253; Switch): an interlocked add gives its old word and its sum out of the loop (rex/ppc/interlocked.h).
+option(RENUT_INTERLOCKED_PAIR "Switch: interlocked adds give both their values out of the loop (exact)" ON)
+if(NOT RENUT_INTERLOCKED_PAIR)
+    add_compile_definitions(REX_INTERLOCKED_SUM_AGAIN)
+endif()
+#   - RENUT_TINY_CALLS (254): the copies' calls of functions of a few instructions as the function's text (tools/tiny_calls.py).
+option(RENUT_TINY_CALLS "The copies' calls of tiny functions inline (exact)" ON)
+if(NOT RENUT_TINY_CALLS)
+    add_compile_definitions(REX_TINY_CALLS_OFF)
+endif()
+#   - RENUT_HIDDEN_SYMBOLS (258; Switch): every declaration after rex/platform.h hidden, so that a variable of another file is
+#     read without its address from the global offset table first. An LTO build does that by itself.
+option(RENUT_HIDDEN_SYMBOLS "Switch: the program's own symbols hidden (exact)" ON)
+if(NOT RENUT_HIDDEN_SYMBOLS)
+    add_compile_definitions(REX_DEFAULT_VISIBILITY)
+endif()
+#   - RENUT_STACK_VECTORS (268): vector accesses of stack slots by the stack pointer, and a float that is read back from a vector just
+#     stored from the vector (tools/stack_vectors.py).
+option(RENUT_STACK_VECTORS "Vector accesses of stack slots by the stack pointer (exact)" ON)
+if(NOT RENUT_STACK_VECTORS)
+    add_compile_definitions(REX_STACK_VECTORS_OFF)
+endif()
+#   - RENUT_FIXED_CTX (game-code idea 267; Switch): the guest registers' address in x27 for good, not an argument every function keeps and
+#     saves a register for (rex/ppc/fixed_ctx.h, tools/fixed_ctx.py). Needs the copies in place (SASRT_HOT_IN_PLACE, below).
+#     RENUT_FIXED_CTX_CHECK: a test build that compares x27 with the argument in every function of the game.
+option(RENUT_FIXED_CTX "Switch: the guest registers' address in a register of its own (exact)" ON)
+option(RENUT_FIXED_CTX_CHECK "Switch test builds: stop where host code enters the game without setting that register" OFF)
+if(REXGLUE_PLATFORM_SWITCH AND RENUT_FIXED_CTX)
+    add_compile_definitions(RENUT_FIXED_CTX)
+    if(RENUT_FIXED_CTX_CHECK)
+        add_compile_definitions(RENUT_FIXED_CTX_CHECK)
+    endif()
+endif()
+option(RENUT_STACK_RANGE "Switch: the compiler is told where guest stacks lie and that they are aligned (exact)" ON)
+if(NOT RENUT_STACK_RANGE)
+    add_compile_definitions(REX_STACK_RANGE_OFF)
+endif()
+option(RENUT_LATE_FORMS_CHECK "Test builds: log a stack outside its range, a store into the device registers' window, a wrong stack vector or lane" OFF)
+if(RENUT_LATE_FORMS_CHECK)
+    add_compile_definitions(REX_STACK_RANGE_CHECK REX_CARD_WINDOW_LOOK)
+endif()
+#   - RENUT_PREFETCH_AHEAD (ideas 174 to 178): the prefetches tools/prefetch_ahead.py writes from a game's rules
+#     (app/src/cpu/hot/prefetch_ahead.txt, made from its cache-miss census). OFF: compiled out. Hints only: no state changes.
+option(RENUT_PREFETCH_AHEAD "Prefetch what a guest pointer's target is about to miss, by the game's own rules (exact)" ON)
+option(RENUT_MISS_CENSUS_PREFETCH "Census build: the prefetch rules go through the model too (what they leave)" OFF)
+if(RENUT_PREFETCH_AHEAD AND (NOT RENUT_MISS_CENSUS OR RENUT_MISS_CENSUS_PREFETCH))  # the census counts the misses they would hide
+    add_compile_definitions(RENUT_PREFETCH_AHEAD)
+endif()
+#   - RENUT_SILENT_STORES (idea 215): the stores of a game's list (app/src/cpu/hot/silent_stores.txt, from its census) are made
+#     only where they change something, on the Switch (tools/silent_stores.py).
+option(RENUT_SILENT_STORES "Stores that mostly change nothing: compared first (exact; the Switch)" ON)
+if(NOT RENUT_SILENT_STORES)
+    add_compile_definitions(REX_SILENT_STORES_OFF)
+endif()
+#   - RENUT_TRAIL_SHORT_WRITE (port 801, 2026-12-17): the trail entry in four instructions and no branch (tools/prefetch_ahead.py,
+#     rex_pf_trail_): a thread nobody follows writes into the idle ring (sdk/src/core/trail.cpp) instead of testing a null pointer, and
+#     the rings lie on a megabyte so clearing bit 19 wraps. OFF: REX_TRAIL_CBZ, the six instructions with the test, as before.
+option(RENUT_TRAIL_SHORT_WRITE "The trail entry without the null test (port 801); OFF: the test, as before" ON)
+if(NOT RENUT_TRAIL_SHORT_WRITE)
+    add_compile_definitions(REX_TRAIL_CBZ)
+endif()
+#   - RENUT_KATAMARI_SDK_NATIVES (2026-12-17, tools/port_natives.py): the XDK library natives of Project Gotham Racing 4 (C runtime,
+#     XAudio, XAudio2 / XMA, Direct3D's XGraphics) ported for the functions that are the same instructions here
+#     (app/src/cpu/hot/sdk/katamari_sdk_*_natives.h; their hand.txt lines come last). OFF: none of the headers is included, the
+#     wrappers decline and the recompiled originals run. Run time: toml key katamari_sdk_natives_off, a bit a group.
+option(RENUT_KATAMARI_SDK_NATIVES "The SDK library natives ported from PGR4 (tools/port_natives.py); OFF: not included" ON)
+if(RENUT_KATAMARI_SDK_NATIVES)
+    add_compile_definitions(RENUT_KATAMARI_SDK_NATIVES=1)
+endif()
+#   - RENUT_PREFETCH_AB (port 798): a measurement build: the rule groups of app/src/cpu/hot/prefetch_ab.txt switched off and on
+#     by the in-run A/B (targets 630 to 639, banjo_renut_ab_targets). A test of a global before each grouped rule; OFF: none.
+option(RENUT_PREFETCH_AB "Measurement build: the prefetch rule groups follow the in-run A/B (targets 630-639)" OFF)
+if(RENUT_PREFETCH_AB)
+    add_compile_definitions(RENUT_PREFETCH_AB)
+endif()
+#   - RENUT_PREFETCH_FAR (2026-12-16, a measurement of the memory model): the rules' far offsets (into the L2 only, pldl2keep).
+#     OFF: those left out (RENUT_PREFETCH_NO_FAR; the near offsets and the trail as they are). The P7 groups with far offsets
+#     (g1, g3, g4, g5) gained nothing on the console, where the model says the far offsets are 11 % of the main thread.
+option(RENUT_PREFETCH_FAR "The prefetch rules' far offsets (pldl2keep); OFF: left out, a measurement" ON)
+if(NOT RENUT_PREFETCH_FAR)
+    add_compile_definitions(RENUT_PREFETCH_NO_FAR)
+endif()
+#   - RENUT_RUNAHEAD (the redesign table's T14, 2026-12-17; ON at the user's word, 2026-12-18: "I want t14 on by default"; an existing
+#     build folder keeps its cached value: cmake -DRENUT_RUNAHEAD=ON <folder>): a game's `run` prefetch rules post where
+#     their loop is into a ring, and a helper thread on core 3 asks for the entries ahead of it (rex/runahead.h, sdk/src/core/runahead.cpp;
+#     the cvar memory_runahead turns the helper on). OFF: the posts are not there at all.
+option(RENUT_RUNAHEAD "Switch: the run-ahead helper's posts at a game's `run` rules (T14; exact: prefetches only)" ON)
+if(RENUT_RUNAHEAD)
+    add_compile_definitions(RENUT_RUNAHEAD)
+endif()
+#   - RENUT_RUNAHEAD_AB_POSTS (2026-12-18, a measurement build): no post while the in-run A/B has target 660 off, so the A/B weighs the
+#     whole of T14 (the posts and the helper's asks) against nothing in one run (a load and a branch a post in both halves).
+option(RENUT_RUNAHEAD_AB_POSTS "Measurement build: the run-ahead posts follow the in-run A/B's target 660" OFF)
+if(RENUT_RUNAHEAD AND RENUT_RUNAHEAD_AB_POSTS)
+    add_compile_definitions(RENUT_RUNAHEAD_AB_POSTS)
+endif()
+#   - RENUT_HAND_B16_NEON / RENUT_HAND_B16_AB (the redesign table's T4, 2026-12-18): Katamari's hand natives move 16 bytes at a time
+#     through a NEON q register instead of an inline memcpy (app/src/cpu/hot/banjo_hand_natives.h, detail::WithB16). _AB, a
+#     measurement build: the NEON form except in the off half of the in-run A/B's target 662. Both OFF: the memcpy form, as before.
+option(RENUT_HAND_B16_NEON "Katamari's hand natives: 16-byte moves through NEON q registers (T4)" OFF)
+option(RENUT_HAND_B16_AB "Measurement build: the T4 form follows the in-run A/B's target 662" OFF)
+if(RENUT_HAND_B16_NEON)
+    add_compile_definitions(RENUT_HAND_B16_NEON)
+endif()
+if(RENUT_HAND_B16_AB)
+    add_compile_definitions(RENUT_HAND_B16_AB)
+endif()
+option(RENUT_PREFETCH_AHEAD_L2 "RENUT_PREFETCH_AHEAD's lines into the L2 cache only" OFF)
+if(RENUT_PREFETCH_AHEAD_L2)
+    add_compile_definitions(RENUT_PREFETCH_AHEAD_L2)
+endif()
+#   - RENUT_FPCR_SET_AT_START (idea 168): with BLUR_FPCR_ONE_MODE, no test of the flush mode in front of vector code: every
+#     guest thread sets it at its start (rex/ppc/context.h). Nothing without the one mode. OFF: the test.
+option(RENUT_FPCR_SET_AT_START "One flush mode: set at a thread's start only, not tested at vector code (exact)" ON)
+if(RENUT_FPCR_SET_AT_START)
+    add_compile_definitions(REX_FPCR_SET_AT_START)
+endif()
+#   - RENUT_CLOCK_INLINE (idea 169): the guest's time base read inline (rex/chrono/guest_clock.h). OFF: RENUT_CLOCK_CALL.
+option(RENUT_CLOCK_INLINE "The guest's time-base reads inline on the Switch (the same count)" ON)
+if(NOT RENUT_CLOCK_INLINE)
+    add_compile_definitions(RENUT_CLOCK_CALL)
+endif()
+#   - RENUT_HAND_MATRIX_ROWS (idea 147) / RENUT_HAND_SNAN_VECTOR (idea 148): the hand natives' matrix products without the
+#     transposition and pairwise adds (rex/ppc/vec_matrix.h), their signalling-NaN tests on whole vectors. OFF:
+#     RENUT_HAND_MATRIX_DOTS / RENUT_HAND_SNAN_WORDS (the dot products, the word tests).
+option(RENUT_HAND_MATRIX_ROWS "Hand natives: matrix products row by row, no transposition or pairwise adds (exact)" ON)
+if(NOT RENUT_HAND_MATRIX_ROWS)
+    add_compile_definitions(RENUT_HAND_MATRIX_DOTS)
+endif()
+option(RENUT_HAND_SNAN_VECTOR "Hand natives: signalling-NaN tests on whole vectors (exact)" ON)
+if(NOT RENUT_HAND_SNAN_VECTOR)
+    add_compile_definitions(RENUT_HAND_SNAN_WORDS)
+endif()
+#   - RENUT_HAND_LIVE_ONLY (idea 188): in the form that runs, the hand natives leave the registers something reads after them
+#     (app/generated/hand_live_out.h, tools/hand_live_out.py) and not their dead stack frame. OFF: RENUT_HAND_ALL_REGISTERS.
+option(RENUT_HAND_LIVE_ONLY "Hand natives: leave the live registers only, no dead stack frame (proven)" ON)
+if(NOT RENUT_HAND_LIVE_ONLY)
+    add_compile_definitions(RENUT_HAND_ALL_REGISTERS)
+endif()
+#   - RENUT_GUEST_CAS_FIXED (idea 78) / RENUT_GUEST_FENCES_FIXED (idea 79): the guest compare-and-swap's relaxed form
+#     and the guest fences' split forms (the keys' defaults) without their run-time tests. OFF:
+#     REX_GUEST_CAS_RUNTIME_SWITCH / REX_GUEST_FENCES_RUNTIME_SWITCH (the keys blur_guest_cas_relaxed and
+#     blur_guest_fences_split act again).
+option(RENUT_GUEST_CAS_FIXED "Guest compare-and-swap: the relaxed form fixed (no run-time test)" ON)
+if(NOT RENUT_GUEST_CAS_FIXED)
+    add_compile_definitions(REX_GUEST_CAS_RUNTIME_SWITCH)
+endif()
+option(RENUT_GUEST_FENCES_FIXED "Guest fences: the split forms fixed (no run-time test)" ON)
+if(NOT RENUT_GUEST_FENCES_FIXED)
+    add_compile_definitions(REX_GUEST_FENCES_RUNTIME_SWITCH)
+endif()
+#   - RENUT_DOUBLE_STORES_VECTOR (idea 86): a stfd's double stored from the vector unit (rev64, str d; tools/double_stores.py).
+#     OFF: REX_DOUBLE_STORES_INTEGER (fmov to an integer register, rev, str, as before).
+#   - RENUT_FLOAT_BE_REG_FORM (idea 87): rex::ppc::FloatToBigEndian swaps the register the value is in (no zeroing
+#     move first). OFF: REX_FLOAT_BE_LANE_FORM (the lane form).
+option(RENUT_FLOAT_BE_REG_FORM "Single stores swapped in their own register (exact: the same bytes)" ON)
+if(NOT RENUT_FLOAT_BE_REG_FORM)
+    add_compile_definitions(REX_FLOAT_BE_LANE_FORM)
+endif()
+#   - RENUT_SINGLE_STORES_VECTOR (idea 88): a plain conversion's single stored from the vector unit
+#     (tools/single_stores.py). OFF: REX_SINGLE_STORES_INTEGER (fmov to an integer register, rev, str).
+option(RENUT_SINGLE_STORES_VECTOR "Single stores from the vector unit (exact: the same bytes)" ON)
+if(NOT RENUT_SINGLE_STORES_VECTOR)
+    add_compile_definitions(REX_SINGLE_STORES_INTEGER)
+endif()
+option(RENUT_DOUBLE_STORES_VECTOR "Double stores from the vector unit (exact: the same bytes)" ON)
+if(NOT RENUT_DOUBLE_STORES_VECTOR)
+    add_compile_definitions(REX_DOUBLE_STORES_INTEGER)
+endif()
+option(RENUT_DISPATCH_CHECK_ROUNDED "Indirect calls: the range check as one encodable compare (exact)" ON)
+if(NOT RENUT_DISPATCH_CHECK_ROUNDED)
+    add_compile_definitions(REX_DISPATCH_CHECK_EXACT)
+endif()
+#   - RENUT_CARD_RUN_COMPARE (idea 10): a card run's test at each store as one compare with the page shift folded in and
+#     the page change out of line (cpu/banjo_hot_card_runs.h). OFF: REX_CARD_RUN_PLAIN_COMPARE.
+option(RENUT_CARD_RUN_COMPARE "Store cards: a run's test at each store as one shifted compare (exact)" ON)
+if(NOT RENUT_CARD_RUN_COMPARE)
+    add_compile_definitions(REX_CARD_RUN_PLAIN_COMPARE)
+endif()
 include(generated/rexglue.cmake)
+# Port 158 (from fnxf_xiii, its note of 2026-10-26): the function registration (generated/renut_register.cpp, one
+# function of about 44,000 SetFunction calls, run once at start) without optimisation in the Switch build. GCC's
+# optimisation of it was the build's critical path: 1,171 s of a 1,195 s full Switch build (Katamari, 2026-11-18;
+# fnxf_xiii: 81 minutes at -O2). Appended to the generated sources' options, so it comes after their -O level and
+# wins. Without the precompiled header: GCC does not use a PCH made with optimisation in an -O0 file ("__OPTIMIZE__ not
+# defined"); renut_init.h includes renut_pch.h itself. LTO keeps each function's own level. OFF: as before.
+option(BANJO_REGISTER_O0 "Switch: the function registration file at -O0, without the PCH (build time)" ON)
+if(BANJO_REGISTER_O0 AND REXGLUE_PLATFORM_SWITCH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/generated/renut_register.cpp")
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/renut_register.cpp" APPEND PROPERTY COMPILE_OPTIONS -O0)
+    set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/renut_register.cpp" PROPERTY SKIP_PRECOMPILE_HEADERS ON)
+endif()
 
 # banjo-nx (from sa2-nx): the optimised codegen. The build re-runs the generator by itself whenever an input in
 # codegen.d changes (renut_config.toml with the codegen keys, the xex, the generator binary). That rewrites
@@ -117,11 +501,60 @@ endif()
 # katamari-nx (2026-10-30): banjo-nx's app without the files written for N&B's addresses (its cheats and mid-asm
 # hooks, title update and DLC, the D3D hook layer of banjo-nx's PM4 renderer, its XAudio and hand-written natives, the
 # shader harvest): src/katamari_keys.cpp defines the keys of those files that the kept ones still read.
+# renut-ultimate (2026-11-20, port 193): the game's name in the build stamp (src/build_stamp.cpp) and the NRO's title. A
+# port sets its own here.
+set(RENUT_GAME_NAME "Far Cry 4")
+
+# pokersmash-nx (2026-11-25): the number of bulk-copy shards, set here only. tools/localize_native.py reads this line
+# (one app/generated/hot/banjo_hot_bulk_<k>.inc per shard) and each shard k is compiled by src/cpu/banjo_hot_shard_<k>.cpp
+# (two lines: shard 0's, with its number). 12 here; Poker Smash's 7,110 copies took 60 (12 shards of 22 MB of C++ each,
+# one compile holding about 8 GB; 4.4 MB each at 60). A port that raises it adds the new shard files.
+set(BANJO_HOT_SHARD_COUNT 12)
+math(EXPR _banjo_hot_last_shard "${BANJO_HOT_SHARD_COUNT} - 1")
+set(BANJO_HOT_SHARD_FILES)
+foreach(_shard RANGE 0 ${_banjo_hot_last_shard})
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/cpu/banjo_hot_shard_${_shard}.cpp")
+        message(FATAL_ERROR "BANJO_HOT_SHARD_COUNT is ${BANJO_HOT_SHARD_COUNT}, but src/cpu/banjo_hot_shard_${_shard}.cpp "
+                            "is missing: add it (src/cpu/banjo_hot_shard_0.cpp with its number)")
+    endif()
+    list(APPEND BANJO_HOT_SHARD_FILES src/cpu/banjo_hot_shard_${_shard}.cpp)
+endforeach()
+# renut-ultimate (2026-12-16, the codegen predictor's flag sweep; the user's OK for flags on the hot units that keep results
+# exact): options after the build's own for the hot units alone (banjo_hot_guest.cpp and its shards), e.g. -O2. The predictor
+# put -O2 at main -1.4 %, draw -1.7 % against -O3 (in copies of tens of thousands of instructions -O3's extra loop work costs
+# instructions and registers). Empty (the default): as before.
+set(RENUT_HOT_OPT "" CACHE STRING "Extra options for the hot units after the build's own (e.g. -O2); empty: none")
+# The hand-written natives keep -O3 whatever RENUT_HOT_OPT says (a #pragma GCC optimize region around their header): on the console
+# -O2 made Beautiful Katamari's n_82277E70::Registers 40 % dearer (9.4 -> 13.3 % of the main thread), while the generated copies
+# got a little cheaper. OFF: the natives take the units' options.
+option(RENUT_HOT_NATIVES_O3 "The hand-written natives at -O3 whatever the hot units' options" OFF)
+if(RENUT_HOT_NATIVES_O3)
+    add_compile_definitions(RENUT_HOT_NATIVES_O3)
+endif()
+# Port 800: app/src/cpu/hot/banjo_hot_opt.inc, a game's own roots at other options (an optimize attribute a root, GCC only; Beautiful
+# Katamari's: its job threads' 267 roots at -O2 -fno-tree-pre, on the console all threads -2.5 % of CPU). OFF: no list.
+option(RENUT_HOT_OPT_ROOTS "The hot roots of app/src/cpu/hot/banjo_hot_opt.inc at the options it gives them" ON)
+if(NOT RENUT_HOT_OPT_ROOTS)
+    add_compile_definitions(RENUT_HOT_OPT_ROOTS_OFF)
+endif()
+if(NOT RENUT_HOT_OPT STREQUAL "")
+    separate_arguments(_renut_hot_opt UNIX_COMMAND "${RENUT_HOT_OPT}")
+    set_source_files_properties(src/cpu/banjo_hot_guest.cpp ${BANJO_HOT_SHARD_FILES} PROPERTIES COMPILE_OPTIONS "${_renut_hot_opt}")
+    message(STATUS "hot units: ${RENUT_HOT_OPT}")
+endif()
+
 set(RENUT_SOURCES
     src/main.cpp
+    src/build_stamp.cpp  # port 193: the build stamp, the first line of every log (cmake/build_stamp.cmake)
+    src/renut_branch_thunks.cpp  # port 688: the `b target` thunks tools/branch_thunks.py lists (nothing without its .inc)
     src/katamari_keys.cpp
+    src/game_menu.cpp  # blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R on the Switch, F8 on the PC)
+    src/gamer_picture.cpp  # pokersmash-nx (2026-11-25): the gamer picture from a Switch user's icon (keys off here)
+    src/shader_prep_screen.cpp  # S4ep2-XBLA-nx: the "Preparing shaders" screen (s4ep2_prepare_shaders_list)
+    src/blur_small_alloc.cpp  # blur-nx (2026-11-17, #220; port 151): small C++ allocations per thread (Switch; 32 MB)
     # katamari-nx (2026-10-31): DLC packages in the "dlc" folder next to the NRO installed at start (reNut upstream's).
     src/renut_engine/dlc_install.cpp
+    src/renut_engine/guest_fibers.cpp  # port 526 (lp3-nx): the XDK's SwitchToFiber as host fibers (guest_fibers_host, off)
 	src/renut_engine/FPS.cpp
     # CPU/GPU profiler ported from UnleashedRecomp-NX (see src/profiler/profiler.h).
     src/profiler/profiler.cpp
@@ -155,18 +588,7 @@ set(RENUT_SOURCES
     # katamari-nx: the native copies of hot game functions (banjo_hot_guest.cpp and its shards), from this game's PC
     # profile (docs/katamari-notes.md, "Hot functions"): src/cpu/hot/localized.txt and hand.txt.
     src/cpu/banjo_hot_guest.cpp
-    src/cpu/banjo_hot_shard_0.cpp
-    src/cpu/banjo_hot_shard_1.cpp
-    src/cpu/banjo_hot_shard_2.cpp
-    src/cpu/banjo_hot_shard_3.cpp
-    src/cpu/banjo_hot_shard_4.cpp
-    src/cpu/banjo_hot_shard_5.cpp
-    src/cpu/banjo_hot_shard_6.cpp
-    src/cpu/banjo_hot_shard_7.cpp
-    src/cpu/banjo_hot_shard_8.cpp
-    src/cpu/banjo_hot_shard_9.cpp
-    src/cpu/banjo_hot_shard_10.cpp
-    src/cpu/banjo_hot_shard_11.cpp
+    ${BANJO_HOT_SHARD_FILES}  # BANJO_HOT_SHARD_COUNT, above
     src/profiler/banjo_pc_profiler.cpp
     # PNG captures of the presented game image (nfsmw_captura_cada_s), from nfsmw-nx: for testing.
     src/native/nfsmw_nativo_captura.cpp
@@ -180,7 +602,9 @@ if(REXGLUE_PLATFORM_SWITCH)
         src/profiler/cpu_profiler_switch.cpp
         src/profiler/stall_watch_switch.cpp
         # PGO profile collection (BANJO_PGO=generate; empty otherwise). From sa2-nx.
-        src/banjo_pgo.cpp)
+        src/banjo_pgo.cpp
+        # A BOLT-instrumented NRO's counter dumps (tools/switch/bolt; does nothing in any other build).
+        src/renut_bolt.cpp)
 else()
     list(APPEND RENUT_SOURCES src/renut_engine/mnk_controls.cpp
         # Switch profiler counters the native renderer calls (no-ops on PC).
@@ -196,11 +620,42 @@ else()
     add_executable(renut ${RENUT_SOURCES})
 endif()
 
+# Port 193 (TFU-nx's): the build stamp header, rewritten on every build when its text changes (a custom target with no
+# output runs every time; the script leaves the header alone when the commit is the same).
+if(REXGLUE_PLATFORM_SWITCH)
+    set(RENUT_BUILD_KIND "switch")
+else()
+    set(RENUT_BUILD_KIND "pc")
+endif()
+set(RENUT_BUILD_STAMP_DIR "${CMAKE_CURRENT_BINARY_DIR}/build_stamp")
+# Port 936 (mua2-nx): the stamp names the last commit that changed code (docs and the NRO's icon and version left out), so a docs-only
+# commit relinks nothing. OFF: the stamp is HEAD and any uncommitted edit, as before.
+option(RENUT_BUILD_STAMP_CODE_ONLY "Build stamp = the last commit that changed code (docs, *.md, icons and nro_version.cmake left out)" ON)
+if(RENUT_BUILD_STAMP_CODE_ONLY)
+    set(RENUT_BUILD_STAMP_CODE_ONLY_VALUE 1)
+else()
+    set(RENUT_BUILD_STAMP_CODE_ONLY_VALUE 0)
+endif()
+add_custom_target(renut_build_stamp
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${RENUT_BUILD_STAMP_DIR}"
+    COMMAND "${CMAKE_COMMAND}" "-DOUT=${RENUT_BUILD_STAMP_DIR}/build_stamp.h" "-DROOT=${CMAKE_CURRENT_SOURCE_DIR}/.."
+            "-DKIND=${RENUT_BUILD_KIND}" "-DNAME=${RENUT_GAME_NAME}" "-DCODE_ONLY=${RENUT_BUILD_STAMP_CODE_ONLY_VALUE}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_stamp.cmake"
+    BYPRODUCTS "${RENUT_BUILD_STAMP_DIR}/build_stamp.h"
+    VERBATIM)
+add_dependencies(renut renut_build_stamp)
+target_include_directories(renut PRIVATE "${RENUT_BUILD_STAMP_DIR}")
+set_source_files_properties(src/build_stamp.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
 # GPU_PLUGINS stages the emulated-GPU backend (rexgpu-xenos.dll) next to the exe.
 # It is only used when the gpu_plugin cvar is "xenos"; empty means no GPU at all
 # (the game runs but the screen stays black).
 rexglue_setup_target(renut GPU_PLUGINS xenos)
 
+# ssasr-nx (2026-11-27): the generated code's pch includes src/title_midasm_hooks.h when a port has one
+# (sdk/resources/templates/codegen/pch_h.inja: its title's mid-asm hook functions).
+if(TARGET renut_recomp)
+    target_include_directories(renut_recomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+endif()
 # banjo-nx (2026-10-17): Ryujinx starts NROs without argv[0]; the SDK then takes the NRO's usual place on the SD
 # (sdk/src/core/filesystem_posix.cpp). A console's hbloader always passes the path, so nothing changes there.
 if(REXGLUE_PLATFORM_SWITCH AND TARGET rexcore)
@@ -217,12 +672,59 @@ else()
     target_sources(renut PRIVATE src/fc4_display_sync_off.cpp)
 endif()
 
+# pgr4-nx (2026-12-11, the user: "please add this" (blacklight_reswitch's LSFG frame generation), "this will be another
+# option in the user menu through button combination"): lsfg-deko3d (PalindromicBreadLoaf, GPL-3.0-or-later; its runtime
+# subset, as blacklight_reswitch and celosia-nx carry it) and blacklight_reswitch's frame generator at Renut's present
+# (src/renut_engine/gpu/backend/lsfg_present.cpp). The shader cache is made from the player's own Lossless.dll on their
+# PC and lives only on their SD (<the port's folder>/lsfg/Cache, the web installer's): never in this tree.
+if(BANJO_RENUT_RENDERER AND PLUME_DEKO3D)
+    set(_lsfg_dir "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/lsfg-deko3d")
+    add_library(lsfg_deko3d STATIC
+        "${_lsfg_dir}/src/binding.cpp" "${_lsfg_dir}/src/cache_format.cpp" "${_lsfg_dir}/src/cache_load.cpp"
+        "${_lsfg_dir}/src/cache_store.cpp" "${_lsfg_dir}/src/dksh.cpp" "${_lsfg_dir}/src/error.cpp"
+        "${_lsfg_dir}/src/image_graph.cpp" "${_lsfg_dir}/src/layout.cpp" "${_lsfg_dir}/src/pe_resources.cpp"
+        "${_lsfg_dir}/src/schedule.cpp" "${_lsfg_dir}/src/sha256.cpp" "${_lsfg_dir}/src/shader_set.cpp"
+        "${_lsfg_dir}/src/spirv_module.cpp")
+    target_include_directories(lsfg_deko3d PUBLIC "${_lsfg_dir}/include")
+    target_compile_features(lsfg_deko3d PUBLIC cxx_std_20)
+    target_link_libraries(banjo_renut_gpu PRIVATE lsfg_deko3d)
+    target_sources(banjo_renut_gpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/renut_engine/gpu/backend/lsfg_present.cpp")
+    target_compile_definitions(banjo_renut_gpu PRIVATE RENUT_LSFG=1)
+    # Link only: the game executable compiles nothing of it, so its compile commands (and the recompiled code's hour
+    # of objects) stay as they were.
+    target_link_libraries(renut PRIVATE "$<LINK_ONLY:lsfg_deko3d>")
+endif()
+
+# dmc_devil-nx (DMC-12; its docs/dmc_devil-notes.md: "app/CMakeLists.txt omitted renut_NTJobCode from -ffp-contract=off
+# -fno-strict-aliasing -fno-math-errno, triggering strict-aliasing UB (700+ GCC 16 warnings) and FMA contraction in
+# sub_880103E0 (MorphTargetBlending) and sub_88011240 (CPUSkinningJob)"): a game's other modules (a library per
+# [[modules]] entry of the manifest, generated/dll_targets.cmake; the codegen's template lists them in the global
+# property REXGLUE_DLL_MODULE_TARGETS, and a port may name more in RENUT_MODULE_TARGETS) are game code too, and get the
+# rules renut_recomp gets below: -ffp-contract=off -fno-strict-aliasing, -fno-math-errno (BANJO_GENERATED_MATH_FLAGS),
+# -fomit-frame-pointer (BANJO_SWITCH_OMIT_FRAME_POINTER) and the round definitions. Not -fno-trapping-math: the
+# exceptions to it (tools/fp_env_files.py) list only the main tree's FPSCR writers, so a module keeps -ftrapping-math.
+# OFF: only renut and renut_recomp, as before. A game without other modules (Katamari): nothing changes either way.
+option(DMC_MODULE_TARGET_FLAGS "A game's other modules' targets get the generated-code flags too (dmc_devil-nx)" ON)
+set(RENUT_MODULE_TARGETS "" CACHE STRING "Targets of a game's other modules beyond the codegen's list (; separated)")
+set(_renut_module_targets)
+if(DMC_MODULE_TARGET_FLAGS)
+    get_property(_renut_module_targets GLOBAL PROPERTY REXGLUE_DLL_MODULE_TARGETS)
+    list(APPEND _renut_module_targets ${RENUT_MODULE_TARGETS})
+    if(_renut_module_targets)
+        list(REMOVE_DUPLICATES _renut_module_targets)
+        list(REMOVE_ITEM _renut_module_targets renut renut_recomp)
+    endif()
+    if(_renut_module_targets)
+        message(STATUS "renut: the game's other modules get the generated-code flags: ${_renut_module_targets}")
+    endif()
+endif()
+
 # The SDK compiles its own targets with these (sdk/CMakeLists.txt) but they did not reach the app's: without them GCC
 # (Switch) fuses separate guest multiplies and adds into FMAs across statements (-ffp-contract=fast is its default),
 # so the recompiled game's floating point drifted from the Xbox 360 and from the PC build (x86-64-v2 has no FMA), and
 # type-punned guest register/memory accesses relied on strict aliasing. The native game-function replacements are
 # checked against the recompiled code built this way.
-foreach(_banjo_target renut renut_recomp)
+foreach(_banjo_target renut renut_recomp ${_renut_module_targets})
     if(TARGET ${_banjo_target})
         target_compile_options(${_banjo_target} PRIVATE -ffp-contract=off -fno-strict-aliasing)
     endif()
@@ -242,7 +744,15 @@ option(BANJO_GENERATED_MATH_FLAGS "-fno-math-errno on the generated game code" O
 option(BANJO_GENERATED_NO_TRAPPING_MATH "-fno-trapping-math on the generated game code (not exact, see the comment)" OFF)
 if(BANJO_GENERATED_MATH_FLAGS AND TARGET renut_recomp AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(renut_recomp PRIVATE -fno-math-errno)
-    if(BANJO_GENERATED_NO_TRAPPING_MATH)
+    foreach(_renut_module ${_renut_module_targets})  # dmc_devil-nx (DMC_MODULE_TARGET_FLAGS)
+        if(TARGET ${_renut_module})
+            target_compile_options(${_renut_module} PRIVATE -fno-math-errno)
+        endif()
+    endforeach()
+    # banjo-nx (2026-11-19, the rebase; blur-nx's BLUR_NO_TRAPPING_MATH form, 2026-11-16, CG-26): only with
+    # BLUR_FPCR_ONE_MODE (no flush-mode switches left in game code), and the files that write the guest FPSCR keep
+    # -ftrapping-math (tools/fp_env_files.py's list, below the round definitions).
+    if(BANJO_GENERATED_NO_TRAPPING_MATH AND BLUR_FPCR_ONE_MODE)
         target_compile_options(renut_recomp PRIVATE -fno-trapping-math)
     endif()
 endif()
@@ -252,6 +762,9 @@ if(TARGET renut_recomp AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/generated/renut_register.cpp" TARGET_DIRECTORY renut_recomp
         APPEND PROPERTY COMPILE_OPTIONS -O1 -g0 -fno-var-tracking)
 endif()
+if(BANJO_GENERATED_NO_TRAPPING_MATH AND NOT BLUR_FPCR_ONE_MODE)
+    message(WARNING "banjo: BANJO_GENERATED_NO_TRAPPING_MATH needs BLUR_FPCR_ONE_MODE (the flush-mode switches); left off")
+endif()
 
 # The localized native copies (src/cpu/banjo_hot_guest.cpp includes generated/hot) are game code compiled in the app:
 # the same rules as renut_recomp for that one file (sa2-nx's findings). -fno-math-errno: GCC does not inline between
@@ -260,21 +773,24 @@ endif()
 # the any-mode helper counts stay complete.
 # 2026-10-22: the bulk shards are the same kind of code (BANJO_HOT_SOURCES: every file that compiles copies).
 set(BANJO_HOT_SOURCES src/cpu/banjo_hot_guest.cpp
-    src/cpu/banjo_hot_shard_0.cpp
-    src/cpu/banjo_hot_shard_1.cpp
-    src/cpu/banjo_hot_shard_2.cpp
-    src/cpu/banjo_hot_shard_3.cpp
-    src/cpu/banjo_hot_shard_4.cpp
-    src/cpu/banjo_hot_shard_5.cpp
-    src/cpu/banjo_hot_shard_6.cpp
-    src/cpu/banjo_hot_shard_7.cpp
-    src/cpu/banjo_hot_shard_8.cpp
-    src/cpu/banjo_hot_shard_9.cpp
-    src/cpu/banjo_hot_shard_10.cpp
-    src/cpu/banjo_hot_shard_11.cpp
+    ${BANJO_HOT_SHARD_FILES}
 )
+# S4ep2-XBLA-nx (github.com/FurryLilManChild/S4ep2-XBLA-nx, GPL-3.0, 0.5.0; its ce9ec65d "Make the hot-copy sources wait
+# for the code generator on a fresh build"): these include generated/renut_pch.h and generated/hot, so on a fresh tree
+# they wait for the code generator and the post-codegen steps appended to its command (its first PC build compiled them
+# before it had run: "'renut_pch.h' file not found"). A build-order dependency only: the objects are the same. OFF: as
+# before. The Switch cross build has no generator target.
+option(S4EP2_HOT_SOURCES_WAIT_CODEGEN "The hot-copy sources wait for the code generator's stamp (a fresh tree's build order)" ON)
+if(S4EP2_HOT_SOURCES_WAIT_CODEGEN AND TARGET renut_codegen)
+    set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY OBJECT_DEPENDS
+                 "${CMAKE_CURRENT_SOURCE_DIR}/generated/codegen.build.stamp")
+endif()
 if(BANJO_GENERATED_MATH_FLAGS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-math-errno)
+    # banjo-nx (2026-11-19; blur-nx's form): the copies as the game code (the guard compares them with it).
+    if(BANJO_GENERATED_NO_TRAPPING_MATH AND BLUR_FPCR_ONE_MODE)
+        set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fno-trapping-math)
+    endif()
 endif()
 if(NOT REXGLUE_PLATFORM_SWITCH)
     set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS REX_DIET_CENSUS_ON)
@@ -299,9 +815,29 @@ option(SASRT_HOT_MERGED_STORES "Localized copies: merged unaligned vector stores
 # renut-ultimate (2026-11-11, port 84, the user's call): OFF by default. vivapinata-nx's guard found 8 differences from it
 # (the link register's save elided in one of a copy's forms and not the other: forms in different translation units,
 # only one with the define). ON in a game that has checked its copies with it (a guard run, 0 differences).
-option(SASRT_HOT_LR_ELIDE "The bulk copies (shards 0-11): the link register's dead moves left out (REX_LR_MOVES_ELIDE)" OFF)
+option(SASRT_HOT_LR_ELIDE "The bulk copies (every shard): the link register's dead moves left out (REX_LR_MOVES_ELIDE)" OFF)
 option(SASRT_HOT_PREFETCH "Localized copies: a prefetch after a loop's next-pointer load (REX_PREFETCH_GUEST)" ON)
-option(SASRT_HOT_CARD_RUNS "The bulk copies (shards 0-11): store cards marked per run of stores to a page" ON)
+option(SASRT_HOT_CARD_RUNS "The bulk copies (every shard): store cards marked per run of stores to a page" ON)
+# Port 914 (evil_within-nx dbd9f88a): the renderer's fast-pipeline table (a draw's pipeline found again by its hot key
+# from one frame to the next; renut_engine/gpu/render/draw.cpp kFastPipelines, in the banjo_renut_gpu target). 4096 = the
+# base's size (an entry is about 320 bytes: 4096 -> 1.3 MB of the heap, 16384 -> 5 MB). A scene with more than 4096
+# different pipelines a frame evicts them (the evil_within-nx peer uses 16384). A power of two, 512..65536; anything
+# else is refused (the default stays).
+set(RENUT_FAST_PIPELINES "4096" CACHE STRING "Renderer: entries of the fast-pipeline table (a power of two, 512..65536)")
+set(_fp_ok OFF)
+if(RENUT_FAST_PIPELINES MATCHES "^[0-9]+$" AND RENUT_FAST_PIPELINES GREATER_EQUAL 512 AND RENUT_FAST_PIPELINES LESS_EQUAL 65536)
+    math(EXPR _fp_bits "${RENUT_FAST_PIPELINES} & (${RENUT_FAST_PIPELINES} - 1)")
+    if(_fp_bits EQUAL 0)
+        set(_fp_ok ON)
+    endif()
+endif()
+if(_fp_ok)
+    if(NOT RENUT_FAST_PIPELINES EQUAL 4096 AND TARGET banjo_renut_gpu)
+        target_compile_definitions(banjo_renut_gpu PRIVATE RENUT_FAST_PIPELINES=${RENUT_FAST_PIPELINES})
+    endif()
+else()
+    message(WARNING "RENUT_FAST_PIPELINES=${RENUT_FAST_PIPELINES} is not a power of two from 512 to 65536: 4096 is used")
+endif()
 if(NOT SASRT_HOT_MERGED_STORES)
     target_compile_definitions(renut PRIVATE SASRT_HOT_MERGED_STORES_OFF)
 endif()
@@ -309,15 +845,53 @@ if(NOT SASRT_HOT_PREFETCH)
     target_compile_definitions(renut PRIVATE SASRT_HOT_PREFETCH_OFF)
 endif()
 if(SASRT_HOT_LR_ELIDE)
-    foreach(_shard RANGE 0 11)
+    foreach(_shard RANGE 0 ${_banjo_hot_last_shard})
         set_property(SOURCE src/cpu/banjo_hot_shard_${_shard}.cpp APPEND PROPERTY COMPILE_DEFINITIONS REX_LR_MOVES_ELIDE)
     endforeach()
 endif()
 if(SASRT_HOT_CARD_RUNS)
-    foreach(_shard RANGE 0 11)
+    foreach(_shard RANGE 0 ${_banjo_hot_last_shard})
         set_property(SOURCE src/cpu/banjo_hot_shard_${_shard}.cpp APPEND PROPERTY COMPILE_DEFINITIONS SASRT_HOT_CARD_RUNS)
     endforeach()
 endif()
+# renut-ultimate (2026-12-09, game-code idea 4): the hand-picked copies (cpu/banjo_hot_guest.cpp, hot/localized.txt)
+# mark their store cards per run too, as the bulk shards do (cpu/banjo_hot_card_runs.h). They were written with the
+# runs (REX_CARD_RUN_DECL, a flush before calls, fences and returns) but marked at every store. OFF: as before.
+option(RENUT_HAND_CARD_RUNS "The hand-picked copies: store cards marked per run of stores to a page" ON)
+if(SASRT_HOT_CARD_RUNS AND RENUT_HAND_CARD_RUNS)
+    set_property(SOURCE src/cpu/banjo_hot_guest.cpp APPEND PROPERTY COMPILE_DEFINITIONS RENUT_HAND_CARD_RUNS)
+endif()
+# renut-ultimate (2026-12-09, game-code ideas 20 and 60; cpu/banjo_hot_guest.h): in place, a copy's root function always
+# inline into the generated function's symbol (no stub branch to an IPA-SRA clone), and every copy in .text.hot (the
+# copies together, not among the cold generated code). OFF: as before.
+option(RENUT_HOT_ROOT_INLINE "In-place copies: the root inline into the generated symbol (no stub branch)" ON)
+if(NOT RENUT_HOT_ROOT_INLINE)
+    target_compile_definitions(renut PRIVATE RENUT_HOT_ROOT_STUB)
+endif()
+option(RENUT_HOT_COPIES_TEXT_HOT "In-place copies: placed together in .text.hot" ON)
+if(NOT RENUT_HOT_COPIES_TEXT_HOT)
+    target_compile_definitions(renut PRIVATE RENUT_HOT_COPIES_PLAIN_SECTION)
+endif()
+# Port 438 (2026-11-30; Theft4-NX's merged unaligned vector loads, its U31 c2a5bf5 and U32 3a08f6a): an lvlx / lvrx /
+# vor triple of the copies' running form as one 16-byte load when its two addresses are 16 apart at run time, both
+# halves rebuilt exactly (tools/localize_native.py, merge_vector_loads). Decided when the copies are written: the
+# generator reads this line (app/generated is shared by every build folder, so like BANJO_HOT_SHARD_COUNT it is a set()
+# here, not a folder's cached option), and THEFT4_LOCALIZE_MERGED_LOADS=1 or 0 in post-codegen's environment overrides
+# it. OFF writes the copies exactly as before, so nothing compiles again and nothing here adds a definition. ON since
+# the base's own check on Katamari (2026-11-30: 339 triples in 82 copies; a PC run with RENUT_HOT_MERGED_LOADS_VERIFY
+# and the key, 29,360,128 merged loads compared with the two loads they replace, 0 differ; exact, so on by default by
+# the user's rule). ON changes the copies' code, so retrain the PGO profile as for the switches above. With copies
+# written with them, THEFT4_HOT_MERGED_LOADS_OFF (compile time) compiles the original statements instead.
+set(THEFT4_HOT_MERGED_LOADS ON)
+# Its test: every merged load also makes the original two loads and compares (the key banjo_hot_merged_loads_verify in
+# the run). Only on the files that compile copies (BANJO_HOT_SOURCES), so switching it compiles those again and nothing
+# else; OFF (the default and every release): no check and no call in a merged load.
+option(RENUT_HOT_MERGED_LOADS_VERIFY "Localized copies: a check of every merged vector load (banjo_hot_merged_loads_verify)" OFF)
+if(RENUT_HOT_MERGED_LOADS_VERIFY)
+    set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS RENUT_HOT_MERGED_LOADS_VERIFY)
+endif()
+message(STATUS "renut: merged vector loads ${THEFT4_HOT_MERGED_LOADS} (THEFT4_HOT_MERGED_LOADS, read by "
+               "tools/localize_native.py when it writes the copies), their check ${RENUT_HOT_MERGED_LOADS_VERIFY}")
 # sasrt-nx (2026-11-10, port 78; its idea 27): the guard's two logged forms of every localized copy (the copy's
 # logged form and the original statements' o_* form: about two thirds of the copies' code; sasrt-nx's NRO +9.3 MB,
 # +12 %) are made only with SASRT_HOT_GUARD_FORMS. Without them (BANJO_HOT_GUARD_FORMS=0, cpu/banjo_hot_guest.h) every hook calls its
@@ -339,6 +913,12 @@ endif()
 option(SASRT_HOT_GUARD_FORMS "Localized copies: the guard's logged forms (banjo_cpu_verify, banjo_hot_guard_*); default ON on the PC, OFF on the Switch" ${_sasrt_hot_guard_forms_default})
 if(NOT SASRT_HOT_GUARD_FORMS)
     set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS BANJO_HOT_GUARD_FORMS=0)
+endif()
+#   - RENUT_INTERLOCKED (game-code idea 207): the interlocked loops (lwarx; addi; stwcx.; bne-) as one pair of exclusives on
+#     the Switch (tools/interlocked.py, rex/ppc/interlocked.h). Never with the guard forms, whose bodies log each access.
+option(RENUT_INTERLOCKED "The interlocked loops as one pair of exclusives on the Switch (exact)" ON)
+if(NOT RENUT_INTERLOCKED OR SASRT_HOT_GUARD_FORMS)
+    add_compile_definitions(REX_INTERLOCKED_OFF)
 endif()
 message(STATUS "renut: localized copies' guard forms ${SASRT_HOT_GUARD_FORMS} (SASRT_HOT_GUARD_FORMS)")
 # sasrt-nx (2026-11-11, port 81; machine copies in place): sasrt-nx's docs/handoff/inplace_copies.md.
@@ -362,6 +942,83 @@ if(REXGLUE_PLATFORM_SWITCH AND NOT SASRT_HOT_GUARD_FORMS)
 else()
     set(_sasrt_hot_in_place_default OFF)
 endif()
+# ssasr-nx (2026-11-26, the non-exact batch and batch 4; renut-ultimate: every one OFF): its non-exact switches
+# and census builds (docs/off-by-default.md section 13; each needs its census on the port's own race first).
+option(SSASR_RELAXED_FLOATS "Float results may differ in their last bits (the picture can change; OFF by default)" OFF)
+option(SSASR_NON_EXACT "Non-exact changes that leave float results alone in practice (OFF by default)" OFF)
+if(SSASR_RELAXED_FLOATS)
+    add_compile_definitions(REX_SSASR_SINGLE_LOOSE REX_VMX_ESTIMATE_ONE_STEP)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        if(TARGET renut_recomp)
+            target_compile_options(renut_recomp PRIVATE -ffp-contract=fast -freciprocal-math)
+        endif()
+        set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+                     -ffp-contract=fast -freciprocal-math)
+    endif()
+    message(STATUS "ssasr: SSASR_RELAXED_FLOATS ON (float results may differ in their last bits)")
+endif()
+# ssasr-nx (2026-11-26, batch 4; the user: "implement all those censuses"): two census switches for verify builds, OFF.
+#   - SSASR_STALE_CENSUS: the frame elisions' stores write a poison word and every guest load counts the reads of it
+#     (tools/ssasr_stale_census.py; "[census] ssasr stale frame words"). A PC census build (REX_DIET_CENSUS_ON).
+#   - SSASR_GUARD_RELAXED_FLAGS: SSASR_RELAXED_FLOATS's compiler flags on the copies only, so the guard (the copies
+#     against the exact generated originals) shows every difference the flags make. A guard build (PC, or the Switch's
+#     guard build for the fused multiply-adds: x86-64-v2 has none).
+option(SSASR_STALE_CENSUS "Census build: the frame elisions write a poison word, loads count reads of it" OFF)
+option(SSASR_GUARD_RELAXED_FLAGS "Guard build: the relaxed float flags on the copies only" OFF)
+# batch 4 row 11: the copies' redundancy census (cpu/banjo_hot_common.h MemoSite; "[census] ssasr memo"). PC only.
+option(SSASR_MEMO_CENSUS "Census build: count the copies' calls whose arguments repeat" OFF)
+if(SSASR_MEMO_CENSUS)
+    set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS REX_SSASR_MEMO_CENSUS)
+    message(STATUS "ssasr: SSASR_MEMO_CENSUS ON (a census build)")
+endif()
+if(SSASR_STALE_CENSUS)
+    if(TARGET renut_recomp)
+        target_compile_definitions(renut_recomp PRIVATE REX_SSASR_STALE_CENSUS)
+    endif()
+    set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS REX_SSASR_STALE_CENSUS)
+    message(STATUS "ssasr: SSASR_STALE_CENSUS ON (a census build)")
+endif()
+# renut-ultimate (2026-12-13, game-code batch 3): the cache-miss census (src/cpu/miss_census.h): every guest access of the
+# generated code through a model of the Switch's caches, counted per source line (logs/miss_census.txt). PC only; run it
+# with the copies off.
+option(RENUT_MISS_CENSUS "Census build (PC): model the Switch's data caches under every guest access" OFF)
+if(RENUT_MISS_CENSUS)
+    if(TARGET renut_recomp)
+        target_compile_definitions(renut_recomp PRIVATE RENUT_MISS_CENSUS)
+    endif()
+    target_sources(renut PRIVATE src/cpu/miss_census.cpp)
+    set(RENUT_MISS_L2_WAYS 6 CACHE STRING "Census build: how many of the L2's 16 ways the game's data has to itself")
+    set_source_files_properties(src/cpu/miss_census.cpp PROPERTIES COMPILE_DEFINITIONS
+        "RENUT_MISS_CENSUS;RENUT_MISS_L2_WAYS=${RENUT_MISS_L2_WAYS}")
+    message(STATUS "renut: RENUT_MISS_CENSUS ON (a census build)")
+endif()
+if(SSASR_GUARD_RELAXED_FLAGS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_OPTIONS
+                 -ffp-contract=fast -freciprocal-math)
+    message(STATUS "ssasr: SSASR_GUARD_RELAXED_FLAGS ON (the relaxed flags on the copies only)")
+endif()
+if(SSASR_NON_EXACT)
+    # REX_SSASR_NAN_SIGN_FREE: a NaN may take either sign (the inverse array's native stores without its NaN test, and
+    # the generated original no longer runs for those arrays).
+    # REX_SSASR_FWD_LOOSE: in the copies, a stack word's load back takes the stored value across stores that do not go
+    # through r1 (tools/ssasr_copy_rewrites.py; the guard compares).
+    # (REX_SSASR_PURE_FLUSH, a denormal single through a float copy pair read as zero, is NOT in the set: the PC census
+    # of 2026-11-26 counted 5,651 in the first minutes, and those pairs move any 4 bytes, integers included: a small
+    # integer is a denormal single, which the flush would turn into 0.)
+    # REX_SSASR_LOOSE_BARRIERS (batch 4, row 24): no loop barrier in loops that write guest memory
+    # (tools/ssasr_loose_barriers.py; tools/find_self_loops.py checks the ELF for polls turned into spins).
+    add_compile_definitions(REX_SSASR_NAN_SIGN_FREE REX_SSASR_FWD_LOOSE REX_SSASR_LOOSE_BARRIERS)
+    message(STATUS "ssasr: SSASR_NON_EXACT ON")
+endif()
+# ssasr-nx (2026-11-26, batch 4 #41; the user: "Do all 50 in current batch please"): no in-run A/B in this build
+# (renut_engine/gpu/ssasr_no_ab.h): the A/B word a constant 0, so every test of it folds away. Exact (the same as a run
+# with banjo_renut_ab off); banjo_renut_ab does nothing in such a build. OFF by default (the A/B stays a tool).
+option(SSASR_NO_AB "No in-run A/B: its tests compiled out (a performance build)" OFF)
+if(SSASR_NO_AB)
+    add_compile_definitions(SSASR_NO_AB)
+    message(STATUS "ssasr: SSASR_NO_AB ON (no in-run A/B)")
+endif()
+
 option(SASRT_HOT_IN_PLACE "Localized copies in place of the generated functions (no hooks, no guard, no per-copy keys); default ON on the Switch without guard forms" ${_sasrt_hot_in_place_default})
 if(SASRT_HOT_IN_PLACE)
     set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_DEFINITIONS BANJO_HOT_IN_PLACE=1)
@@ -372,6 +1029,9 @@ if(SASRT_HOT_IN_PLACE)
     endif()
 endif()
 message(STATUS "renut: localized copies in place ${SASRT_HOT_IN_PLACE} (SASRT_HOT_IN_PLACE)")
+if(REXGLUE_PLATFORM_SWITCH AND RENUT_FIXED_CTX AND NOT SASRT_HOT_IN_PLACE)  # the guard runs a copy on other registers
+    message(FATAL_ERROR "renut: copies behind hooks (SASRT_HOT_IN_PLACE OFF) need -DRENUT_FIXED_CTX=OFF (game-code idea 267)")
+endif()
 
 # sa2-nx's CPU rounds of 2026-10-12 (docs/enhancements.md, "sa2-nx's CPU rounds"): one switch back per post-codegen
 # step (tools/post_codegen.py). OFF compiles the statements as they were before the step, on every platform, so a PC
@@ -571,16 +1231,51 @@ if(REXGLUE_PLATFORM_SWITCH)
     endif()
     if(BANJO_SWITCH_OMIT_FRAME_POINTER AND TARGET renut_recomp)
         target_compile_options(renut_recomp PRIVATE -fomit-frame-pointer)
+        foreach(_renut_module ${_renut_module_targets})  # dmc_devil-nx (DMC_MODULE_TARGET_FLAGS)
+            if(TARGET ${_renut_module})
+                target_compile_options(${_renut_module} PRIVATE -fomit-frame-pointer)
+            endif()
+        endforeach()
         # The localized copies are game code too (sa2-nx: the same rule for that file).
         set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -fomit-frame-pointer)
     endif()
 endif()
-foreach(_banjo_target renut_recomp renut)
+foreach(_banjo_target renut_recomp ${_renut_module_targets})  # game-code idea 267: the generated code (rex/ppc/fixed_ctx.h)
+    if(TARGET ${_banjo_target})
+        target_compile_definitions(${_banjo_target} PRIVATE REX_GUEST_TU=1)
+    endif()
+endforeach()
+foreach(_banjo_target renut_recomp renut ${_renut_module_targets})
     if(TARGET ${_banjo_target} AND _banjo_round_definitions)
         target_compile_definitions(${_banjo_target} PRIVATE ${_banjo_round_definitions})
     endif()
 endforeach()
 message(STATUS "banjo: sa2-nx's CPU rounds: definitions '${_banjo_round_definitions}'")
+
+# banjo-nx (2026-11-19, the rebase; blur-nx's form, 2026-11-16): with BANJO_GENERATED_NO_TRAPPING_MATH, the files that
+# write the guest FPSCR (mtfsf and kin: the rounding mode) back to -ftrapping-math, tools/fp_env_files.py's list (a
+# source's option comes after its target's on the command line, so it wins): GCC would otherwise move a float
+# operation across the mode write. Without the list (no post-codegen run yet) the switch stays off.
+if(BANJO_GENERATED_NO_TRAPPING_MATH AND BLUR_FPCR_ONE_MODE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(_banjo_fp_env_list "${CMAKE_CURRENT_SOURCE_DIR}/generated/fp_env_files.txt")
+    if(EXISTS "${_banjo_fp_env_list}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_banjo_fp_env_list}")
+        file(STRINGS "${_banjo_fp_env_list}" _banjo_fp_env_files)
+        foreach(_banjo_f ${_banjo_fp_env_files})
+            set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/${_banjo_f}" APPEND PROPERTY COMPILE_OPTIONS
+                         -ftrapping-math)
+        endforeach()
+        list(LENGTH _banjo_fp_env_files _banjo_fp_env_count)
+        message(STATUS "banjo: -fno-trapping-math, but ${_banjo_fp_env_count} FPSCR-writing files keep -ftrapping-math")
+    else()
+        message(WARNING "banjo: ${_banjo_fp_env_list} is missing (tools/post_codegen.py writes it): the game code "
+                "keeps -ftrapping-math")
+        if(TARGET renut_recomp)
+            target_compile_options(renut_recomp PRIVATE -ftrapping-math)
+        endif()
+        set_property(SOURCE ${BANJO_HOT_SOURCES} APPEND PROPERTY COMPILE_OPTIONS -ftrapping-math)
+    endif()
+endif()
 
 # banjo-nx (2026-10-21, the user's request): link-time and profile-guided optimisation of the Switch build, from
 # sa2-nx (its app/CMakeLists.txt and docs/enhancements.md, "Link-time optimisation of a recompiled program"). Both OFF
@@ -639,10 +1334,11 @@ if(REXGLUE_PLATFORM_SWITCH)
     endif()
     # renut-ultimate (2026-11-12, port 89; sasrt-nx's batch B, B1, Blur's finding): the SDK's OBJECT libraries are compiled
     # with their own options, so they had neither LTO nor PGO. sasrt-nx's console race (in place, handheld clocks):
-    # process CPU -0.7 %, render thread -1.9 %, its audio worker -4.9 %. Four of their files stay out of LTO
+    # process CPU -0.7 %, render thread -1.9 %, its audio worker -4.9 %. Five of their files stay out of LTO
     # (_banjo_sdk_no_lto, below): threading_switch.cpp and switch_perf.cpp define --wrap's __wrap_ functions, which the
     # link must see as ordinary definitions; exception_handler_switch.cpp and fiber_switch.cpp have top-level asm that
-    # names C symbols (g_rex_exc_*, rex_fiber_trampoline), invisible to LTO, which would drop them.
+    # names C symbols (g_rex_exc_*, rex_fiber_trampoline), invisible to LTO, which would drop them; and so has
+    # quiet_calls_switch.cpp (rex_quiet_base, port 764: the first LTO link after it failed on that).
     option(BANJO_SWITCH_SDK_OBJECT_OPT "The SDK's OBJECT libraries in the Switch LTO and PGO too (port 89)" ON)
     set(_banjo_sdk_no_lto)
     if(BANJO_SWITCH_SDK_OPT AND REXGLUE_OUTPUT_IN_BUILD AND BANJO_SWITCH_SDK_OBJECT_OPT)
@@ -651,12 +1347,17 @@ if(REXGLUE_PLATFORM_SWITCH)
             "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/threading_switch.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/ui/switch_perf.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/exception_handler_switch.cpp"
-            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/fiber_switch.cpp")
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/fiber_switch.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/fixed_ctx_switch.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../sdk/src/core/quiet_calls_switch.cpp")
     endif()
     if(BANJO_SWITCH_LTO)
         set(_banjo_lto_compile -flto -fno-fat-lto-objects)
         set(_banjo_lto_link -flto=${BANJO_SWITCH_LTO_JOBS} -flto-partition=balanced -ffp-contract=off
                             -fno-strict-aliasing)
+        if(RENUT_FIXED_CTX)  # game-code idea 267: the link has to know the register before its first function (GCC 16)
+            list(APPEND _banjo_lto_link -ffixed-x27)
+        endif()
         if(BANJO_SWITCH_IPA_PTA)
             list(APPEND _banjo_lto_compile -fipa-pta)
             list(APPEND _banjo_lto_link -fipa-pta)
@@ -699,6 +1400,32 @@ if(REXGLUE_PLATFORM_SWITCH)
             else()
                 message(FATAL_ERROR "BANJO_PGO=use: no profile in ${_banjo_pgo_profile}")
             endif()
+        endif()
+        # Port 753 (pgr4-nx and the base, 2026-12-12): GCC finds a function in the profile by its source file's path too,
+        # so sources at another path than the instrumented build's lose most of their profile without a word
+        # (tools/pgo_profile_check.py counts it). tools/pgo_merge.py leaves the path's hash beside the profile.
+        option(RENUT_PGO_OTHER_PATH "BANJO_PGO=use: build although the profile was trained at another path" OFF)
+        get_filename_component(_banjo_pgo_root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+        string(SUBSTRING "${_banjo_pgo_root}" 0 1 _banjo_pgo_drive)
+        string(SUBSTRING "${_banjo_pgo_root}" 1 -1 _banjo_pgo_rest)
+        string(TOUPPER "${_banjo_pgo_drive}" _banjo_pgo_drive)
+        string(SHA256 _banjo_pgo_here "${_banjo_pgo_drive}${_banjo_pgo_rest}")
+        if(EXISTS "${_banjo_pgo_profile}/source_root.sha256")
+            file(STRINGS "${_banjo_pgo_profile}/source_root.sha256" _banjo_pgo_there LIMIT_COUNT 1)
+            if(NOT _banjo_pgo_there STREQUAL _banjo_pgo_here)
+                set(_banjo_pgo_why "BANJO_PGO=use: the profile in ${_banjo_pgo_profile} was trained by a build of sources "
+                        "at another path than ${_banjo_pgo_root}: GCC would drop most of it without a word. Build at that "
+                        "path (tools/with_drive.py gives another PC its drive letter), or train again here "
+                        "(docs/building.md, section 4). -DRENUT_PGO_OTHER_PATH=ON builds all the same")
+                if(RENUT_PGO_OTHER_PATH)
+                    message(WARNING ${_banjo_pgo_why})
+                else()
+                    message(FATAL_ERROR ${_banjo_pgo_why})
+                endif()
+            endif()
+        else()
+            message(STATUS "banjo: the profile does not say at which path it was trained (from before port 753): "
+                    "python tools/pgo_profile_check.py <this build folder> counts the functions it does not fit")
         endif()
         # -fprofile-correction: the counts were taken without atomic updates (-fprofile-update=single) while several
         # threads ran the same code, so a few increments were lost and some blocks' counts do not add up; GCC
@@ -785,6 +1512,22 @@ target_sources(renut PRIVATE
 # Precompiled SPIR-V of the SDK presenter (vulkan_spirv/guest_output_*): the native renderer draws the game
 # image into the presenter output with it.
 target_include_directories(renut PRIVATE "${REXSDK_DIR}/src/ui/shaders")
+# blur-nx (2026-11-18, the game menu's font option): Dear ImGui's misc/fonts as byte arrays (game_menu_fonts.h). Their
+# licences: THIRD_PARTY_NOTICES.md.
+set(_blur_menu_fonts_dir "${REXSDK_DIR}/thirdparty/imgui/misc/fonts")
+set(_blur_menu_fonts_text "// Made by app/CMakeLists.txt from ${_blur_menu_fonts_dir} (do not edit).\n#pragma once\n")
+foreach(_pair "kMenuFontProggyTiny:ProggyTiny.ttf" "kMenuFontRoboto:Roboto-Medium.ttf" "kMenuFontKarla:Karla-Regular.ttf"
+              "kMenuFontCousine:Cousine-Regular.ttf")
+    string(REPLACE ":" ";" _parts "${_pair}")
+    list(GET _parts 0 _var)
+    list(GET _parts 1 _file)
+    file(READ "${_blur_menu_fonts_dir}/${_file}" _hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _hex "${_hex}")
+    string(APPEND _blur_menu_fonts_text "alignas(4) static const unsigned char ${_var}[] = {${_hex}};\n")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_blur_menu_fonts_dir}/${_file}")
+endforeach()
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/game_menu_fonts/game_menu_fonts.h" "${_blur_menu_fonts_text}")
+target_include_directories(renut PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/game_menu_fonts")
 
 foreach(_dep imgui xxhash renderdoc)
     if(TARGET ${_dep})
@@ -792,6 +1535,55 @@ foreach(_dep imgui xxhash renderdoc)
             $<TARGET_PROPERTY:${_dep},INTERFACE_INCLUDE_DIRECTORIES>)
     endif()
 endforeach()
+
+# renut-ultimate (2026-11-23; vivapinata-nx's / banjo-nx's / culdcept-nx's block, credit them): src/cpu/katamari_wmv_ffmpeg.cpp
+# calls FFmpeg's WMV3 decoder itself (sdk/thirdparty/FFmpeg/config.h switches it on: config_masseffect_wmv3.h).
+if(TARGET libavcodec)
+    target_link_libraries(renut PRIVATE libavcodec libavutil)
+endif()
+
+# Base port 259 (rr6-nx / sasrt-nx, 2026-11-21; culdcept-nx's nxvideo): the H.265 movies' decoder on the Switch's NVDEC,
+# tools/switch/nxvideo: devkitPro's switch-ffmpeg 7.1 (built with averne's nvtegra backend) linked with the shim into one
+# object whose only global symbols are nxv_*, so FFmpeg 7.1's names never meet the SDK's FFmpeg (the XMA audio). Made
+# into the static library renut_nxvideo, so only a port whose movie player calls nxv_* takes it into the NRO (the base
+# has none: each game's player is its own, as rr6-nx's SFD and sasrt-nx's USM). Built when devkitPro's FFmpeg has
+# nvtegra; RENUT_NXVIDEO=1 is then defined for the app.
+if(REXGLUE_PLATFORM_SWITCH)
+    option(RENUT_NXVIDEO "The H.265 movies' NVDEC decoder (tools/switch/nxvideo)" ON)
+    set(_nxv_pl "${DEVKITPRO}/portlibs/switch")
+    if(RENUT_NXVIDEO AND EXISTS "${_nxv_pl}/include/libavutil/hwcontext_nvtegra.h")
+        set(_nxv_src "${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/nxvideo")
+        set(_nxv_out "${CMAKE_CURRENT_BINARY_DIR}/nxvideo")
+        file(MAKE_DIRECTORY "${_nxv_out}")
+        set(_nxv_keep)
+        # Port 919: a libnx given as LIBNX_ROOT (the toolchain checks the same two files) is searched first.
+        set(_nxv_libnx_inc)
+        if(NOT "${LIBNX_ROOT}" STREQUAL "" AND NOT "${LIBNX_ROOT}" STREQUAL "${DEVKITPRO}/libnx"
+           AND EXISTS "${LIBNX_ROOT}/switch.specs" AND EXISTS "${LIBNX_ROOT}/lib/libnx.a")
+            set(_nxv_libnx_inc "-I${LIBNX_ROOT}/include")
+        endif()
+        foreach(_s nxv_open nxv_decode nxv_flush nxv_close nxv_is_hw nxv_version nxv_stats nxv_options)
+            list(APPEND _nxv_keep "--keep-global-symbol=${_s}")
+        endforeach()
+        add_custom_command(OUTPUT "${_nxv_out}/nxvideo.o"
+            COMMAND "${CMAKE_C_COMPILER}" -O2 -ffunction-sections -fdata-sections -march=armv8-a+crc+crypto
+                    -mtune=cortex-a57 -mtp=soft -ftls-model=local-exec -fPIE -D__SWITCH__ -DNX -D_GNU_SOURCE
+                    "-I${_nxv_pl}/include" ${_nxv_libnx_inc} "-I${DEVKITPRO}/libnx/include" -c "${_nxv_src}/nxvideo.c" -o "${_nxv_out}/shim.o"
+            COMMAND "${CMAKE_LINKER}" -r -o "${_nxv_out}/full.o" "${_nxv_out}/shim.o"
+                    --start-group "${_nxv_pl}/lib/libavcodec.a" "${_nxv_pl}/lib/libavutil.a" --end-group
+            COMMAND "${CMAKE_OBJCOPY}" ${_nxv_keep} "${_nxv_out}/full.o" "${_nxv_out}/nxvideo.o"
+            DEPENDS "${_nxv_src}/nxvideo.c" "${_nxv_src}/nxvideo.h"
+            COMMENT "nxvideo: FFmpeg 7.1 with nvtegra in one object, only nxv_* global"
+            VERBATIM)
+        set_source_files_properties("${_nxv_out}/nxvideo.o" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        add_library(renut_nxvideo STATIC "${_nxv_out}/nxvideo.o")
+        set_target_properties(renut_nxvideo PROPERTIES LINKER_LANGUAGE C)
+        target_include_directories(renut_nxvideo INTERFACE "${_nxv_src}")
+        target_link_libraries(renut PRIVATE renut_nxvideo)
+        target_compile_definitions(renut PRIVATE RENUT_NXVIDEO=1)
+        message(STATUS "nxvideo: H.265 / NVDEC movies (devkitPro's switch-ffmpeg with nvtegra)")
+    endif()
+endif()
 
 # Nintendo Switch: renut.nro next to the ELF. On the SD card it goes in
 # sdmc:/switch/banjo-nx/ with the extracted disc in game_root/ beside it.
@@ -804,11 +1596,182 @@ if(REXGLUE_PLATFORM_SWITCH)
     # know), so the throw is the last thing seen there.
     target_sources(renut PRIVATE src/switch_throw_trace.cpp)
     target_link_options(renut PRIVATE "LINKER:--wrap=__cxa_throw" "LINKER:--wrap=_Unwind_RaiseException")
+    # pgr4-nx (2026-12-10, the user's go-ahead): the render thread's hot functions at fixed places in the A57's L1
+    # instruction cache (tools/switch/renut_switch.ld: libnx's switch.ld with them pinned after crt0), so that code
+    # added or removed elsewhere no longer moves them (builds of the same renderer read 26.5 and 29.4 ms a frame on the
+    # line bench by their placement alone). The toolchain file writes the build's switch.specs at each configure; its
+    # linker script is swapped here. Port 704: OFF by default for now (the user, 2026-12-10: "don't bother with the
+    # pin for now"); renut_switch.ld holds pgr4-nx's layout-12 plan with PGR4's sizes: before turning it on for a
+    # game, re-size it from that game's own ELF (tools/switch/pin_plan.py --target-elf ... --phases ... --write).
+    option(RENUT_PIN_HOT_CODE "Switch: the render thread's hot functions pinned (tools/switch/renut_switch.ld)" OFF)
+    if(RENUT_PIN_HOT_CODE)
+        set(_renut_pin_ld "${CMAKE_CURRENT_SOURCE_DIR}/../tools/switch/renut_switch.ld")
+        get_filename_component(_renut_pin_ld "${_renut_pin_ld}" ABSOLUTE)
+        file(READ "${CMAKE_BINARY_DIR}/switch.specs" _renut_specs)
+        string(REGEX REPLACE "-T [^ ]*switch\\.ld" "-T ${_renut_pin_ld}" _renut_specs_pinned "${_renut_specs}")
+        if(_renut_specs_pinned STREQUAL _renut_specs AND NOT _renut_specs MATCHES "renut_switch\\.ld")
+            message(FATAL_ERROR "RENUT_PIN_HOT_CODE: no switch.ld in ${CMAKE_BINARY_DIR}/switch.specs to replace")
+        endif()
+        file(WRITE "${CMAKE_BINARY_DIR}/switch.specs" "${_renut_specs_pinned}")
+        set_property(TARGET renut APPEND PROPERTY LINK_DEPENDS "${_renut_pin_ld}")
+    endif()
+    # RENUT_SWITCH_BOLT (above): libnx's switch.ld with three changes, written to the build folder at each configure.
+    #  - crt0 in a section of its own at address 0 (BOLT 21 looks up no section that starts at 0: FNV-NX's finding);
+    #  - .bolt.reserve after the code, in the code segment: BOLT writes the functions it moves there
+    #    (__bolt_reserved_start / __bolt_reserved_end, BOLT's own convention), RENUT_SWITCH_BOLT_RESERVE_MB;
+    #  - .bolt.reserve.rw after .data, in the data segment: the instrumented build's counters
+    #    (__bolt_reserved_rw_start / _end, this base's patch of BOLT, tools/switch/bolt/), RENUT_SWITCH_BOLT_RW_RESERVE_MB.
+    # Both are file-backed zeros (BYTE(0)): BOLT writes its sections at their file offsets.
+    # The user (2026-12-12): "fix the reserve to what bolt actually uses". The defaults are room for an instrumented
+    # build; the NRO that ships is linked again with the sizes bolt_nro.py reports for its BOLT output (its code 1 MB
+    # over BOLT's use, the data reserve 0: only the counters go there), docs/bolt-switch.md "Sizing the reserves". A data
+    # reserve of 0 leaves the section out.
+    set(RENUT_SWITCH_BOLT_RESERVE_MB 128 CACHE STRING "RENUT_SWITCH_BOLT: room for BOLT's code in the code segment (MB)")
+    set(RENUT_SWITCH_BOLT_RW_RESERVE_MB 48 CACHE STRING
+        "RENUT_SWITCH_BOLT: room for BOLT's counters in the data segment (MB; 0 = none, for a build BOLT only optimises)")
+    if(RENUT_SWITCH_BOLT)
+        if(RENUT_PIN_HOT_CODE)
+            message(FATAL_ERROR "RENUT_SWITCH_BOLT and RENUT_PIN_HOT_CODE: BOLT lays the code out itself; pick one")
+        endif()
+        if(NOT RENUT_SWITCH_BOLT_RESERVE_MB MATCHES "^[0-9]+$" OR RENUT_SWITCH_BOLT_RESERVE_MB LESS 1
+           OR NOT RENUT_SWITCH_BOLT_RW_RESERVE_MB MATCHES "^[0-9]+$")
+            message(FATAL_ERROR "RENUT_SWITCH_BOLT: the code reserve must be a whole number of MB of 1 or more and the "
+                    "data reserve a whole number (0 for none); got ${RENUT_SWITCH_BOLT_RESERVE_MB} and "
+                    "${RENUT_SWITCH_BOLT_RW_RESERVE_MB}")
+        endif()
+        set(_renut_bolt_ld_in "${DEVKITPRO}/libnx/switch.ld")
+        file(READ "${_renut_bolt_ld_in}" _renut_bolt_ld)
+        set(_renut_bolt_start "\\.text[ \t\r\n]*:[ \t\r\n]*\\{[ \t\r\n]*KEEP \\(\\*\\(\\.crt0\\)\\)")
+        set(_renut_bolt_rodata "/* =========== RODATA section =========== */")
+        set(_renut_bolt_tdata ".tdata :")
+        string(FIND "${_renut_bolt_ld}" "${_renut_bolt_rodata}" _renut_bolt_at_rodata)
+        string(FIND "${_renut_bolt_ld}" "${_renut_bolt_tdata}" _renut_bolt_at_tdata)
+        if(NOT _renut_bolt_ld MATCHES "${_renut_bolt_start}" OR _renut_bolt_at_rodata EQUAL -1
+           OR _renut_bolt_at_tdata EQUAL -1)
+            message(FATAL_ERROR "RENUT_SWITCH_BOLT: ${_renut_bolt_ld_in} is not laid out as expected")
+        endif()
+        math(EXPR _renut_bolt_rx "${RENUT_SWITCH_BOLT_RESERVE_MB} * 1048576 - 1")
+        string(REGEX REPLACE "${_renut_bolt_start}" ".nx-start : { KEEP (*(.crt0)) } :code\n\t.text :\n\t{"
+               _renut_bolt_ld "${_renut_bolt_ld}")
+        string(REPLACE "${_renut_bolt_rodata}" ".bolt.reserve ALIGN(0x1000) :
+	{
+		__bolt_reserved_start = .;
+		BYTE(0)
+		. += ${_renut_bolt_rx};
+		__bolt_reserved_end = .;
+	} :code
+
+	${_renut_bolt_rodata}" _renut_bolt_ld "${_renut_bolt_ld}")
+        if(RENUT_SWITCH_BOLT_RW_RESERVE_MB GREATER 0)
+            math(EXPR _renut_bolt_rw "${RENUT_SWITCH_BOLT_RW_RESERVE_MB} * 1048576 - 1")
+            string(REPLACE "${_renut_bolt_tdata}" ".bolt.reserve.rw ALIGN(0x1000) :
+	{
+		__bolt_reserved_rw_start = .;
+		BYTE(0)
+		. += ${_renut_bolt_rw};
+		__bolt_reserved_rw_end = .;
+	} :data
+	${_renut_bolt_tdata}" _renut_bolt_ld "${_renut_bolt_ld}")
+        endif()
+        set(_renut_bolt_ld_out "${CMAKE_BINARY_DIR}/switch-bolt.ld")
+        file(WRITE "${_renut_bolt_ld_out}" "${_renut_bolt_ld}")
+        file(READ "${CMAKE_BINARY_DIR}/switch.specs" _renut_specs)
+        string(REGEX REPLACE "-T [^ ]*switch(-bolt)?\\.ld" "-T ${_renut_bolt_ld_out}" _renut_specs_bolt "${_renut_specs}")
+        if(NOT _renut_specs_bolt MATCHES "switch-bolt\\.ld")
+            message(FATAL_ERROR "RENUT_SWITCH_BOLT: no switch.ld in ${CMAKE_BINARY_DIR}/switch.specs to replace")
+        endif()
+        file(WRITE "${CMAKE_BINARY_DIR}/switch.specs" "${_renut_specs_bolt}")
+        set_property(TARGET renut APPEND PROPERTY LINK_DEPENDS "${_renut_bolt_ld_out}")
+        target_link_options(renut PRIVATE "LINKER:--emit-relocs")
+        # With LTO the final link is sized after BOLT has run, so the link runs twice: GCC's incremental LTO (GCC 15+)
+        # keeps each LTRANS partition's code and only the whole-program step and the final link run again. The
+        # code is the same either way; off gives a plain LTO link each time.
+        option(RENUT_SWITCH_BOLT_LTO_CACHE "RENUT_SWITCH_BOLT with LTO: -flto-incremental (a quick relink at other reserve sizes)" ON)
+        if(BANJO_SWITCH_LTO AND RENUT_SWITCH_BOLT_LTO_CACHE)
+            file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/lto-cache")
+            target_link_options(renut PRIVATE "-flto-incremental=${CMAKE_BINARY_DIR}/lto-cache")
+        endif()
+        add_custom_command(TARGET renut POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:renut>" "$<TARGET_FILE_DIR:renut>/renut.bolt-input.elf"
+            COMMENT "RENUT_SWITCH_BOLT: renut.bolt-input.elf (unstripped, with relocations)"
+            VERBATIM)
+        message(STATUS "renut: BOLT layout (code reserve ${RENUT_SWITCH_BOLT_RESERVE_MB} MB, "
+                       "data reserve ${RENUT_SWITCH_BOLT_RW_RESERVE_MB} MB)")
+    endif()
+    # RENUT_HOT_DATA (game-code batch 4, idea 259): the runtime's busy variables (app/config/hot_data.txt, made from a console
+    # profile by tools/hot_data.py) side by side at the front of .data, by who uses them: the same variables and code, other
+    # addresses. After the two steps above, on whatever script they chose. Names a build does not have are ignored.
+    option(RENUT_HOT_DATA "Switch: the busy variables of app/config/hot_data.txt on cache lines of their own (exact)" ON)
+    if(RENUT_HOT_DATA AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/config/hot_data.txt")
+        find_package(Python3 COMPONENTS Interpreter QUIET)
+        file(READ "${CMAKE_BINARY_DIR}/switch.specs" _renut_specs)
+        string(REGEX MATCH "-T ([^ ]*\\.ld)" _renut_hot_match "${_renut_specs}")
+        set(_renut_hot_in "${CMAKE_MATCH_1}")
+        set(_renut_hot_out "${CMAKE_BINARY_DIR}/switch-hot.ld")
+        if(Python3_EXECUTABLE AND _renut_hot_in AND NOT _renut_hot_in STREQUAL _renut_hot_out)
+            string(REPLACE "%:getenv(DEVKITPRO /libnx/switch.ld)" "${DEVKITPRO}/libnx/switch.ld" _renut_hot_in "${_renut_hot_in}")
+            execute_process(
+                COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/hot_data_ld.py" --ld "${_renut_hot_in}"
+                        --list "${CMAKE_CURRENT_SOURCE_DIR}/config/hot_data.txt" --out "${_renut_hot_out}"
+                RESULT_VARIABLE _renut_hot_result OUTPUT_VARIABLE _renut_hot_text ERROR_VARIABLE _renut_hot_text
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+            if(NOT _renut_hot_result EQUAL 0)
+                message(FATAL_ERROR "RENUT_HOT_DATA: ${_renut_hot_text}")
+            endif()
+            # Port 825 (tekken6-nx, 2026-12-14): a build folder with a space in its path ("S:/Proyectos/Tekken 6/...") split the
+            # specs' -T argument and ld read "S:/Proyectos/Tekken" as a script. The link runs in the build folder, so such a
+            # path is given by its name alone. RENUT_HOT_LD_BY_NAME=OFF: always the full path, as before. A path without a
+            # space is never changed.
+            option(RENUT_HOT_LD_BY_NAME "Switch: switch-hot.ld by name in switch.specs when the build folder's path has a space" ON)
+            set(_renut_hot_ref "${_renut_hot_out}")
+            if(RENUT_HOT_LD_BY_NAME AND _renut_hot_out MATCHES " ")
+                set(_renut_hot_ref "switch-hot.ld")
+            endif()
+            # (2026-12-19, SASRT's sync: the MATCHES above overwrites CMAKE_MATCH_0 with " ", and the REPLACE then put
+            # "-T switch-hot.ld" at every space of the specs: the link failed on a path with a space, port 825's own case.
+            # The REGEX MATCH's own result, the whole "-T <path>.ld", is what goes.)
+            string(REPLACE "${_renut_hot_match}" "-T ${_renut_hot_ref}" _renut_specs "${_renut_specs}")
+            file(WRITE "${CMAKE_BINARY_DIR}/switch.specs" "${_renut_specs}")
+            set_property(TARGET renut APPEND PROPERTY LINK_DEPENDS "${_renut_hot_out}")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/config/hot_data.txt")
+            message(STATUS "${_renut_hot_text} (RENUT_HOT_DATA)")
+        else()
+            message(STATUS "RENUT_HOT_DATA: no Python or no linker script in switch.specs, the variables stay where they are")
+        endif()
+    endif()
     # katamari-nx (2026-11-02, the user: only these settings in the toml, the rest hardcoded; sa2-nx's design): the fixed
     # settings compiled in (src/renut_app.h BuiltInConfig), and the player's katamari.toml, written next to the NRO when
     # it is missing (DefaultConfigFile). KATAMARI_BUILTIN_CONFIG=OFF: test builds that read a full renut.toml.
     option(KATAMARI_BUILTIN_CONFIG "Switch: the fixed settings compiled in, the player's options in katamari.toml" ON)
     if(KATAMARI_BUILTIN_CONFIG)
+        # ssasr-nx (2026-11-28; port 394): both files parsed here as the runtime will (strict TOML: Python's tomllib). The
+        # runtime loads the fixed settings before its log is up, so a file it refuses (a key set twice, say) is refused
+        # without a word and the build runs on the code's defaults: ssasr-nx's defaults toml set one key twice for three
+        # days and no build in that time had its 219 fixed settings. RENUT_TOML_CHECK=OFF skips it; no Python 3.11+
+        # (no tomllib) skips it with a message.
+        option(RENUT_TOML_CHECK "Parse the fixed and player tomls at configure time; stop on an invalid one" ON)
+        if(RENUT_TOML_CHECK)
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+            if(NOT Python3_EXECUTABLE)
+                message(STATUS "RENUT_TOML_CHECK: no Python 3 found, the tomls are not checked")
+            else()
+                foreach(_renut_toml katamari_switch_defaults.toml katamari_switch.toml)
+                    execute_process(
+                        COMMAND "${Python3_EXECUTABLE}" -c "import sys, tomllib; tomllib.load(open(sys.argv[1], 'rb'))"
+                                "${CMAKE_CURRENT_SOURCE_DIR}/${_renut_toml}"
+                        RESULT_VARIABLE _renut_toml_result ERROR_VARIABLE _renut_toml_error)
+                    if(_renut_toml_result EQUAL 0)
+                        continue()
+                    elseif(_renut_toml_error MATCHES "No module named 'tomllib'")
+                        message(STATUS "RENUT_TOML_CHECK: Python ${Python3_VERSION} has no tomllib (3.11+), not checked")
+                        break()
+                    else()
+                        message(FATAL_ERROR "app/${_renut_toml} is not valid TOML (the runtime would ignore all of it):\n"
+                                            "${_renut_toml_error}")
+                    endif()
+                endforeach()
+            endif()
+        endif()
         file(READ "${CMAKE_CURRENT_SOURCE_DIR}/katamari_switch_defaults.toml" KATAMARI_BUILTIN_TEXT)
         file(READ "${CMAKE_CURRENT_SOURCE_DIR}/katamari_switch.toml" KATAMARI_PLAYER_TEXT)
         configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/katamari_builtin_config.h.in"
@@ -826,10 +1789,10 @@ if(REXGLUE_PLATFORM_SWITCH)
     if(EXISTS "${RENUT_ICON}")
         set(RENUT_ICON_ARG ICON "${RENUT_ICON}")
     endif()
-    # fc4-nx (2026-11-12, hw28): the instrumented build says so on the homebrew menu.
-    set(RENUT_NRO_NAME "Far Cry 4")
+    # fc4-nx (2026-11-12, hw28): the instrumented build says so on the homebrew menu (RENUT_GAME_NAME, port 193).
+    set(RENUT_NRO_NAME "${RENUT_GAME_NAME}")
     if(BANJO_PGO STREQUAL "generate")
-        set(RENUT_NRO_NAME "Far Cry 4 (profiling)")
+        set(RENUT_NRO_NAME "${RENUT_GAME_NAME} (profiling)")
     endif()
     rexglue_switch_add_nro(renut
         NAME "${RENUT_NRO_NAME}"
@@ -843,6 +1806,27 @@ endif()
 if(WIN32)
     target_compile_options(renut PRIVATE -gline-tables-only -gcodeview)
     target_link_options(renut PRIVATE "LINKER:/DEBUG:FULL")
+endif()
+
+if(REXGLUE_PLATFORM_SWITCH AND NOT BANJO_SWITCH_DIAG_CENSUS)  # banjo-nx (2026-11-20), see the option above
+    if(NOT BANJO_SWITCH_DIAG_CENSUS_RENDERER)  # pgr4-nx (2026-12-10), see that option
+        target_compile_definitions(banjo_renut_gpu PRIVATE RENUT_DIAG_CENSUS_OFF)
+    endif()
+    target_compile_definitions(renut PRIVATE RENUT_DIAG_CENSUS_OFF)
+endif()
+
+if(REXGLUE_PLATFORM_SWITCH AND BANJO_SWITCH_RENUT_DEBUG_INFO)
+    target_compile_options(banjo_renut_gpu PRIVATE -g)
+    target_compile_options(plume PRIVATE -g)
+    target_link_options(renut PRIVATE -g)  # LTO: the link writes the late debug info of the units compiled with -g
+endif()
+
+if(REXGLUE_PLATFORM_SWITCH AND BANJO_SWITCH_GAME_LINES)
+    if(TARGET renut_recomp)
+        target_compile_options(renut_recomp PRIVATE -g1)
+    endif()
+    target_compile_options(renut PRIVATE -g1)      # the copies (src/cpu/hot) are sources of the program itself
+    target_link_options(renut PRIVATE -g1)         # LTO: the link writes the line tables
 endif()
 
 if(REXGLUE_PLATFORM_SWITCH AND BANJO_SWITCH_RENDERER_LINES)

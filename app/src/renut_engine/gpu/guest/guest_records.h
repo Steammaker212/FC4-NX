@@ -55,7 +55,11 @@ int OursFast(u32 guest_va);
 
 // A block of the guest physical window for renderer-owned guest memory (the
 // Begin*Vertices scratch). Never freed. 0 on failure.
-u32 AllocPhysicalBlock(u32 size);
+u32 AllocPhysicalBlock(u32 size, bool quiet = false);  // quiet: no error logged on failure (port 161)
+// Port 679 (prototype-nx; renut_early_physical_mb): reserves `size` bytes before the game starts, from which
+// AllocPhysicalBlock serves the renderer's blocks once the heap has no room. PrepareBeforeGame does nothing with the key at 0.
+bool ReserveEarlyBlocks(u32 size);
+void PrepareBeforeGame();
 
 } // namespace records
 

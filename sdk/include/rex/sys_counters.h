@@ -70,8 +70,26 @@ enum : unsigned {
   // result). The any-mode helpers' cold paths (rex/ppc/diet_ops.h) are counted as before (g_rex_diet_census[3]).
   kCensusFpuRegions = 79,     // FPU-mode regions ended by a switch of the flush mode on
   kCensusFpuDenormal = 80,    // ... of those, with a denormal operand or an underflow inside
-  kCensusCount = 81,
+  // blur-nx (2026-11-13, #57 / #34 of Blur's docs/cpu-near-exact-50-1113.md): single-object waits with a zero timeout
+  // (polls), and of those the ones that timed out (each then yields: MaybeYield).
+  kCensusWaitPoll = 81,
+  kCensusWaitPollTimeout = 82,
+  kCensusWaitSignalled = 83,  // single-object waits of any timeout that succeeded
+  // renut-ultimate (2026-11-30, port 405): what ports 403 and 404 act on, for the porting and rebasing prompts' census
+  // run ("[census] threading" line). Ports 401 and 402's are kObjLookup and kCritSecWait above.
+  kCensusMutantWait = 84,       // single-object waits on a mutant (thread_mutant_acquire_fast's calls)
+  kCensusMutantRelease = 85,    // mutant releases
+  kCensusEventPulse = 86,       // PulseEvent calls (KePulseEvent, NtPulseEvent)
+  kCensusSignalWaitEvent = 87,  // SignalObjectAndWait calls that wait on an event (thread_event_pulse_exact's arm)
+  kCensusCount = 88,
 };
+
+// renut-ultimate (2026-11-30, port 405): Switch profiler ids (RexSwitchPerfAdd, the "system" line's window counts;
+// REX_SYS_SWITCH_COUNT, nothing off the Switch, where the census ids above count the same calls). Rare calls only.
+inline constexpr unsigned kSwitchLateGrant = 60;        // an event's address-wait release taken by a thread that began
+                                                         // waiting after it (thread_event_pulse_exact off: its case)
+inline constexpr unsigned kSwitchEventPulse = 61;       // PulseEvent calls
+inline constexpr unsigned kSwitchSignalWaitEvent = 62;  // SignalObjectAndWait calls that wait on an event
 
 #if !defined(__SWITCH__)
 // Out of line: the table lives in the runtime library (a DLL on Windows, whose data is not exported).
@@ -101,10 +119,21 @@ size_t ExportCensus(const char** names, uint64_t* counts, size_t capacity);
 
 #if defined(__SWITCH__)
 extern "C" void RexSwitchPerfAdd(unsigned id, uint64_t value);
-#define REX_SYS_COUNT(id, n) RexSwitchPerfAdd((id), static_cast<uint64_t>(n))
+// Game-code batch 4, idea 260 (2026-12-14): whether anybody reads the counters, looked at here and not behind a call
+// (switch_perf.cpp; false in a build that writes no report).
+namespace rex::syscount {
+extern std::atomic<bool> g_switch_counting;
+}
+#define REX_SYS_COUNT(id, n)                                                     \
+  do {                                                                           \
+    if (::rex::syscount::g_switch_counting.load(std::memory_order_relaxed))      \
+      RexSwitchPerfAdd((id), static_cast<uint64_t>(n));                          \
+  } while (0)
+#define REX_SYS_SWITCH_COUNT(id, n) REX_SYS_COUNT((id), (n))  // port 405
 #define REX_SYS_CENSUS(id, n) ((void)0)
 #define REX_SYS_CENSUS_SITE(id) ((void)0)
 #else
+#define REX_SYS_SWITCH_COUNT(id, n) ((void)0)  // port 405
 #define REX_SYS_CENSUS_SITE(id) ::rex::syscount::CensusSite((id))
 #define REX_SYS_COUNT(id, n) ::rex::syscount::Census((id), static_cast<uint64_t>(n))
 #define REX_SYS_CENSUS(id, n) ::rex::syscount::Census((id), static_cast<uint64_t>(n))

@@ -275,6 +275,10 @@ def addresses_in_image(path, wanted):
         sys.exit('ERROR (post-codegen patch): flush_mode_flow: the image dump is not a PE image')
     sections, opt_size = struct.unpack_from('<H', image, pe + 6)[0], struct.unpack_from('<H', image, pe + 20)[0]
     base = struct.unpack_from('<I', image, pe + 24 + 28)[0]
+    # pgr3-nx (2026-11-30): XDK 2.0.2099's linker left the PE header's ImageBase at 0x00400000 (Project Gotham Racing 3,
+    # title update 5 too); the XEX loads every executable at 0x82000000. Only the RVAs are the PE header's to give.
+    if not 0x80000000 <= base < 0xA0000000:
+        base = 0x82000000
     found = {(base + struct.unpack_from('<I', image, pe + 24 + 16)[0]) & 0xFFFFFFFF} & wanted
     table = pe + 24 + opt_size
     for i in range(sections):

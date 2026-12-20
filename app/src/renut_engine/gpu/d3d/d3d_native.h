@@ -24,6 +24,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>  // ssasr-nx (the thread batch F1): LogSetterWrite
 #include <limits>
 
 #include <rex/types.h>
@@ -98,8 +99,32 @@ constexpr FetchTagTable MakeFetchTagTable() {
 }
 inline constexpr FetchTagTable kFetchTagChunks = MakeFetchTagTable();
 static_assert(kTouchFetchBegin + 32 * 24 == kTouchFetchEnd);
-inline uint64_t TagChunks(uint64_t states, uint64_t fetch, uint64_t misc) {
-  uint64_t chunks = (states | misc | (fetch >> 32)) ? kStateTagChunks : 0;
+// ssasr-nx (2026-11-27, batch 5's N18 after the thread batch, 941eac99; ssasr_tags_narrow, off): a state tag (m_Pending
+// word 2, bit n) stands for all 17 render-state chunks above. In ssasr-nx 91-98 % of the tagged draws carried tags 2.10
+// and 2.17 alone, and the game's own code (Direct3D's inline setters compiled into it) sets them only beside stores to a
+// few fields: those tags can stand for the chunks of those fields alone (22 chunks a draw compared and copied there,
+// 13.6 narrowed). Which tags, and which fields, are the game's (its code and its XDK's device layout), so the base has
+// no map of its own: a port names it in ssasr_tags_narrow_map (banjo_renut_tuning.cpp, ParseTagsNarrowMap) after its
+// census (ssasr_renut_host50_census's "N18 census"; every store that sets the tag, found in the game's code). A set may
+// name chunks outside kStateTagChunks (an extra chunk is one more compare). The D3D library's own processors that set tags from
+// run-time masks (ssasr-nx: sub_8212DAA8, sub_82134E60) get a mid-asm hook at their entry in the port's
+// title_midasm_hooks that calls MarkStateTagsWide(r3) below. A change the narrowed tags miss is the mark check's
+// (banjo_renut_tags_check, the staged deltas' sparse compare): NoteUnmarked turns this off for the run.
+// Off, or no map: every state tag stands for all 17, as before.
+inline bool g_tags_narrow = false;
+inline uint64_t g_narrow_tags = 0;         // the state tags (word 2's bits) that have a narrowed set
+inline uint64_t g_narrow_chunks[64] = {};  // per tag: its chunks
+// renut-ultimate (2026-12-18, A/B 728): 'narrow_off' says g_tags_narrow was found off (it is never turned on again
+// once off), so it is not read: the same answer.
+inline uint64_t TagChunks(uint64_t states, uint64_t fetch, uint64_t misc, bool narrow_off = false) {
+  uint64_t chunks;
+  if (!narrow_off && g_tags_narrow && (states & ~g_narrow_tags) == 0 && (misc | (fetch >> 32)) == 0) {
+    chunks = 0;
+    for (uint64_t bits = states; bits; bits &= bits - 1)
+      chunks |= g_narrow_chunks[std::countr_zero(bits)];
+  } else {
+    chunks = (states | misc | (fetch >> 32)) ? kStateTagChunks : 0;
+  }
   for (uint32_t bits = uint32_t(fetch); bits; bits &= bits - 1)
     chunks |= kFetchTagChunks.chunks[31 - std::countr_zero(bits)];
   return chunks;
@@ -136,8 +161,8 @@ inline std::atomic<uint64_t> g_touch_map[1u << kTouchMapBits] = {};
 constexpr u32 TouchMapIndex(u32 va) {
   return (va * 0x9E3779B1u) >> (32 - kTouchMapBits);
 }
-u32 TouchSlotSlow(u32 va);  // d3d_native_state.cpp
-inline u32 TouchSlotOf(u32 va) {
+[[gnu::noinline, gnu::cold]] u32 TouchSlotSlow(u32 va);  // d3d_native_state.cpp
+[[gnu::always_inline]] inline u32 TouchSlotOf(u32 va) {
   const uint64_t e = g_touch_map[TouchMapIndex(va)].load(std::memory_order_relaxed);
   if (u32(e >> 32) == va && e)
     return u32(e);
@@ -156,8 +181,125 @@ inline bool TakeTouches(u32 va, uint64_t *chunks) {
   return true;
 }
 
+// ssasr-nx (2026-11-27, batch 5; out/batch5_plan.md), set by the delta chain (backend/queued.cpp) for the drawing
+// device's touch slot (a sink) while its marked deltas run:
+//  H2/H3: the setters of that slot keep their dirty tags (m_Pending words 2-4) out of the device, as a recording
+//    device's do (g_tags_apart): every byte they write is marked already, and a tag made the capture compare all the
+//    chunks it may stand for (the 17 render-state chunks for any state tag). The tags in the device are then the
+//    game's own inline writes' alone. Nothing else reads the drawing device's tags (ClearPending and the capture
+//    clear them at every draw).
+//  H31: a new mark asks for the chain's shadow line of the same offset, so the capture's compare finds both lines
+//    in the cache (its hottest samples were waits on those loads).
+inline u32 g_chain_tags_apart_slot = ~0u;
+inline u32 g_chain_prefetch_slot = ~0u;
+inline const u8 *g_chain_shadow = nullptr;
+
+// ssasr-nx (2026-11-27, the thread batch F1, ssasr_setter_log): the drawing device's setter writes since its last draw,
+// for the submit worker (backend/queued.cpp): a chunk only the setters wrote (SetW / SetH / SetB / SetQ, each logged
+// with the bytes it left in the device) is rebuilt from the worker's shadow and these entries instead of read from the
+// device at the draw. Any other mark of a chunk (a plain Touch after a write of its own, TouchRange, TouchAll,
+// TouchTags) puts it in g_log_raw: copied from the device as before. g_log_slot: the drawing device's slot while it is
+// on (queued.cpp PlaceDeltaShadow), else ~0u: nothing logged, one compare a write.
+struct SetterLogEntry {
+  u16 offset = 0;
+  u8 size = 0;
+  u8 pad = 0;
+  u32 pad2 = 0;
+  u64 bytes = 0;  // the bytes written, in guest order (the device's)
+};
+constexpr u32 kSetterLogEntries = 256;
+struct SetterLog {
+  u32 count = 0;
+  bool overflow = false;  // more than kSetterLogEntries since the draw: every touched chunk is copied raw
+  SetterLogEntry entry[kSetterLogEntries];
+};
+inline u32 g_log_slot = ~0u;
+inline uint64_t g_log_raw = 0;
+
+// pgr4-nx (2026-12-11, the main game thread's host code; renut_setter_hot_line, A/B 610): every setter write read
+// g_touch_compare (compare-on-set), and each one that changed the device g_chain_prefetch_slot, g_chain_shadow and
+// g_log_slot, each Dirty g_tags_apart and g_chain_tags_apart_slot, and each render and sampler state hook
+// ssasr_host50's latch and item (#11, #10): five lines besides the device's, most of them out of the A57's two-way L1
+// by the next setter (the game's code between). e153's main thread had ~1.5 % on those loads themselves; DrawHot (A/B
+// 606) took 1.8 % from the draw's own such reads. Now one line: copies of those globals (SyncSetterHot after every
+// write of them: the same values at every read) and the hooks' two items (RefreshSetterHot, at the Swap). A reader
+// takes the line's copy or the global (SetterField: the address chosen, then one load), as A/B 610's half says.
+struct alignas(64) SetterHot {
+  bool on = false;              // renut_setter_hot_line, less A/B 610's off half (RefreshSetterHot)
+  bool fixed_states = false;    // ssasr_renut_host50 #11 (SetRenderStateHook)
+  bool fixed_samplers = false;  // ssasr_renut_host50 #10 (SetSamplerStateHook)
+  bool touch_compare = true;    // the copies (SyncSetterHot)
+  bool tags_apart = true;
+  u32 chain_tags_apart_slot = ~0u;
+  u32 chain_prefetch_slot = ~0u;
+  u32 log_slot = ~0u;
+  const u8 *chain_shadow = nullptr;
+  // pgr4-nx (2026-12-11, A/B 612; DeviceAt): the drawing device (the delta chain's, PlaceDeltaShadow) with its touch
+  // slot and bytes, so a hook's Device needs neither the touch map's line nor the guest base's. 0: none (cleared when a
+  // device is made at its address, TrackDeviceTouches). dev_on: renut_setter_device_cached, less A/B 612's off half.
+  bool dev_on = false;
+  // renut-ultimate (2026-12-18, Katamari's draw thread): set once a frame (queued.cpp's RefreshDrawHot); the struct
+  // stays one line (64 bytes).
+  uint8_t round3 = 0;           // renut-ultimate (2026-12-18): the third round's setter switches (kRound3*), once a frame
+  u32 dev_va = 0, dev_slot = 0;
+  uint8_t round4 = 0;           // renut-ultimate (2026-12-18): the fourth round's kept setter switch (kRound4ListLines)
+  u8 *dev_bytes = nullptr;
+};
+static_assert(sizeof(SetterHot) == 64, "the setter line stays one line");
+inline SetterHot g_setter_hot;
+// renut-ultimate (2026-12-18, renut_host_round3): SetterHot::round3's bits, each its in-run A/B.
+constexpr uint8_t kRound3Blend = 1, kRound3SsFilter = 2, kRound3Viewport = 4, kRound3Scissor = 8, kRound3SurfaceInfo = 16,
+                  kRound3Predication = 32, kRound3StreamWords = 64;  // A/B 735, 736, 740, 741, 742, 743, 744
+// renut-ultimate (2026-12-18, renut_host_round4): SetterHot::round4's bits, each its in-run A/B.
+constexpr uint8_t kRound4ListLines = 16;  // A/B 758
+// A setter's grouped write (Device::SetWordsCompared) may stand for its SetW calls: compare-on-set on, and the device
+// not the setter log's (SetWordsCompared logs nothing); as SetTexture's batch (A/B 607) asks.
+[[gnu::always_inline]] inline bool GroupedWritesOk(const struct Device &d, uint8_t bit);
+inline void SyncSetterHot() {
+  SetterHot &h = g_setter_hot;
+  h.touch_compare = g_touch_compare;
+  h.tags_apart = g_tags_apart;
+  h.chain_tags_apart_slot = g_chain_tags_apart_slot;
+  h.chain_prefetch_slot = g_chain_prefetch_slot;
+  h.log_slot = g_log_slot;
+  h.chain_shadow = g_chain_shadow;
+}
+void RefreshSetterHot();  // d3d_native_state.cpp: at the Swap
+// The line's copy (A/B 610's on half) or the global: the address chosen, then one load (the empty asm keeps the
+// compiler from loading both and choosing a value).
+template <class T>
+[[gnu::always_inline]] inline T SetterField(const T &hot, const T &global) {
+  const T *p = g_setter_hot.on ? &hot : &global;
+  asm("" : "+r"(p));
+  return *p;
+}
+// ssasr-nx (941eac99, N18; ssasr_tags_narrow): for a port's mid-asm hook at the entry of a D3D library function that
+// sets state tags from run-time masks (r3 the device): the device's 17 render-state chunks marked, so a narrowed tag
+// never has to stand for that function's writes. Nothing while narrowing is off.
+inline void MarkStateTagsWide(u32 device_va) {
+  if (!g_tags_narrow) return;
+  const u32 slot = TouchSlotOf(device_va);
+  g_touch[slot].chunks |= kStateTagChunks;
+  if (slot == g_log_slot) g_log_raw |= kStateTagChunks;  // (the setter log's device: copied raw)
+}
+inline SetterLog g_setter_log;
+[[gnu::always_inline]] inline void LogSetterWrite(u32 offset, u32 size, const void *guest_bytes) {
+  SetterLog &l = g_setter_log;
+  if (l.count < kSetterLogEntries) [[likely]] {
+    SetterLogEntry &e = l.entry[l.count++];
+    e.offset = u16(offset);
+    e.size = u8(size);
+    u64 b = 0;
+    std::memcpy(&b, guest_bytes, size);
+    e.bytes = b;
+  } else {
+    l.overflow = true;
+  }
+}
+
 // A guest D3D device's bytes, big-endian guest memory. banjo-nx (2026-10-26): 'slot' fills what was padding, so the
 // struct stays 16 bytes (two registers in an AArch64 call; a 24-byte one would go through memory).
+// ssasr-nx (2026-11-26, batch 4 #42): the members always inline (every setter is made of them).
 struct Device {
   u32 va = 0;
   u32 slot = 0;  // banjo-nx (2026-10-26, banjo_renut_tags): its g_touch slot
@@ -167,59 +309,122 @@ struct Device {
 
   // banjo-nx (2026-10-26, banjo_renut_tags): marks the chunks written. For a constant offset the bit is a constant (and
   // nothing for an offset outside the chunks). No test: a device without a slot marks its thread's sink.
-  void Touch(u32 offset) const { g_touch[slot].chunks |= TouchBit(offset); }
-  void TouchRange(u32 offset, u32 size) const { g_touch[slot].chunks |= TouchBits(offset, size); }
-  void TouchAll() const { g_touch[slot].chunks = ~uint64_t(0); }
+  [[gnu::always_inline]] void Touch(u32 offset) const {
+    g_touch[slot].chunks |= TouchBit(offset);
+    if (slot == SetterField(g_setter_hot.chain_prefetch_slot, g_chain_prefetch_slot))  // ssasr-nx (2026-11-27, batch 5 H31)
+      __builtin_prefetch(SetterField(g_setter_hot.chain_shadow, g_chain_shadow) + (offset & ~63u));
+    if (slot == SetterField(g_setter_hot.log_slot, g_log_slot)) [[unlikely]]  // ssasr-nx (the thread batch F1): a write not logged: copied raw
+      g_log_raw |= TouchBit(offset);
+  }
+  // ssasr-nx (2026-11-27, the thread batch F1): a setter's write, logged (the Set* below).
+  [[gnu::always_inline]] void TouchLogged(u32 offset, u32 size) const {
+    const uint64_t bits = TouchBit(offset) | TouchBit(offset + size - 1);
+    g_touch[slot].chunks |= bits;
+    if (slot == SetterField(g_setter_hot.chain_prefetch_slot, g_chain_prefetch_slot))  // ssasr-nx (2026-11-27, batch 5 H31)
+      __builtin_prefetch(SetterField(g_setter_hot.chain_shadow, g_chain_shadow) + (offset & ~63u));
+    if (slot == SetterField(g_setter_hot.log_slot, g_log_slot) && bits) [[unlikely]]  // (outside the chunks, e.g. m_Pending: nothing the capture reads)
+      LogSetterWrite(offset, size, bytes + offset);
+  }
+  [[gnu::always_inline]] void TouchRange(u32 offset, u32 size) const {
+    g_touch[slot].chunks |= TouchBits(offset, size);
+    if (slot == SetterField(g_setter_hot.log_slot, g_log_slot)) [[unlikely]]  // (F1)
+      g_log_raw |= TouchBits(offset, size);
+  }
+  [[gnu::always_inline]] void TouchAll() const {
+    g_touch[slot].chunks = ~uint64_t(0);
+    if (slot == SetterField(g_setter_hot.log_slot, g_log_slot)) [[unlikely]]  // (F1)
+      g_log_raw = ~uint64_t(0);
+  }
   // banjo-nx (2026-10-26): before m_Pending words 2-4 are cleared other than by an op (TagChunks).
-  void TouchTags() const { g_touch[slot].chunks |= TagChunks(Q(2 * 8), Q(3 * 8), Q(4 * 8)); }
+  [[gnu::always_inline]] void TouchTags() const {
+    const uint64_t bits = TagChunks(Q(2 * 8), Q(3 * 8), Q(4 * 8));
+    g_touch[slot].chunks |= bits;
+    if (slot == SetterField(g_setter_hot.log_slot, g_log_slot)) [[unlikely]]  // (F1)
+      g_log_raw |= bits;
+  }
 
-  u32 W(u32 offset) const { return *reinterpret_cast<const be_u32 *>(bytes + offset); }
-  void SetW(u32 offset, u32 value) {
+  [[gnu::always_inline]] u32 W(u32 offset) const { return *reinterpret_cast<const be_u32 *>(bytes + offset); }
+  [[gnu::always_inline]] void SetW(u32 offset, u32 value) {
     be_u32 &word = *reinterpret_cast<be_u32 *>(bytes + offset);
-    if (u32(word) == value && g_touch_compare)  // banjo-nx (2026-10-26): compare-on-set
+    if (u32(word) == value && SetterField(g_setter_hot.touch_compare, g_touch_compare))  // banjo-nx (2026-10-26): compare-on-set
       return;
     word = value;
-    Touch(offset);
+    TouchLogged(offset, 4);  // ssasr-nx (the thread batch F1): Touch, and the write logged
   }
-  u16 H(u32 offset) const { return *reinterpret_cast<const be_u16 *>(bytes + offset); }
-  void SetH(u32 offset, u16 value) {
+  // pgr4-nx (2026-12-11, A/B 607): N contiguous words set as a group: each compared, only the changed ones written,
+  // and the lines they are in marked once (the chain shadow's asked for as TouchLogged does). The caller has checked
+  // compare-on-set (g_touch_compare) and that the device is not the setter log's (g_log_slot): no log entries here.
+  // The lines from the first changed word to the last: for words within two lines, exactly those holding a change.
+  template <u32 N>
+  [[gnu::always_inline]] void SetWordsCompared(u32 offset, const u32 (&value)[N]) {
+    static_assert(N >= 1 && N <= 16);  // (at most 64 bytes: two lines at most)
+    be_u32 *const word = reinterpret_cast<be_u32 *>(bytes + offset);
+    u32 changed = 0;
+    for (u32 k = 0; k < N; ++k) {
+      if (u32(word[k]) != value[k]) {
+        word[k] = value[k];
+        changed |= 1u << k;
+      }
+    }
+    if (!changed)
+      return;
+    const u32 first = offset + 4 * u32(std::countr_zero(changed));
+    const u32 last = offset + 4 * u32(31 - std::countl_zero(changed)) + 3;
+    g_touch[slot].chunks |= TouchBit(first) | TouchBit(last);
+    if (slot == SetterField(g_setter_hot.chain_prefetch_slot, g_chain_prefetch_slot)) {  // (H31, as TouchLogged)
+      __builtin_prefetch(SetterField(g_setter_hot.chain_shadow, g_chain_shadow) + (first & ~63u));
+      __builtin_prefetch(SetterField(g_setter_hot.chain_shadow, g_chain_shadow) + (last & ~63u));
+    }
+  }
+  [[gnu::always_inline]] u16 H(u32 offset) const { return *reinterpret_cast<const be_u16 *>(bytes + offset); }
+  [[gnu::always_inline]] void SetH(u32 offset, u16 value) {
     be_u16 &half = *reinterpret_cast<be_u16 *>(bytes + offset);
-    if (u16(half) == value && g_touch_compare)
+    if (u16(half) == value && SetterField(g_setter_hot.touch_compare, g_touch_compare))
       return;
     half = value;
-    Touch(offset);
+    TouchLogged(offset, 2);
   }
-  u8 B(u32 offset) const { return bytes[offset]; }
-  void SetB(u32 offset, u8 value) {
-    if (bytes[offset] == value && g_touch_compare)
+  [[gnu::always_inline]] u8 B(u32 offset) const { return bytes[offset]; }
+  [[gnu::always_inline]] void SetB(u32 offset, u8 value) {
+    if (bytes[offset] == value && SetterField(g_setter_hot.touch_compare, g_touch_compare))
       return;
     bytes[offset] = value;
-    Touch(offset);
+    TouchLogged(offset, 1);
   }
-  float F(u32 offset) const { return std::bit_cast<float>(W(offset)); }
-  void SetF(u32 offset, float value) { SetW(offset, std::bit_cast<u32>(value)); }
-  u64 Q(u32 offset) const { return *reinterpret_cast<const be_u64 *>(bytes + offset); }
-  void SetQ(u32 offset, u64 value) {
+  [[gnu::always_inline]] float F(u32 offset) const { return std::bit_cast<float>(W(offset)); }
+  [[gnu::always_inline]] void SetF(u32 offset, float value) { SetW(offset, std::bit_cast<u32>(value)); }
+  [[gnu::always_inline]] u64 Q(u32 offset) const { return *reinterpret_cast<const be_u64 *>(bytes + offset); }
+  [[gnu::always_inline]] void SetQ(u32 offset, u64 value) {
     be_u64 &quad = *reinterpret_cast<be_u64 *>(bytes + offset);
-    if (u64(quad) == value && g_touch_compare)
+    if (u64(quad) == value && SetterField(g_setter_hot.touch_compare, g_touch_compare))
       return;
     quad = value;
-    Touch(offset);
-    Touch(offset + 7);  // a 4-aligned offset may end in the next chunk
+    TouchLogged(offset, 8);  // (both chunks: a 4-aligned offset may end in the next chunk)
   }
 
   // m_Pending[word] (D3DTAGCOLLECTION).
-  u64 Pending(u32 word) const { return Q(word * 8); }
-  void SetPending(u32 word, u64 value) { SetQ(word * 8, value); }
-  void Dirty(u32 word, u64 bits) {
-    if (word >= 2 && g_tags_apart && slot - 1 < kTouchSlots - 1)  // banjo-nx (2026-10-26): banjo_renut_tags_apart
+  [[gnu::always_inline]] u64 Pending(u32 word) const { return Q(word * 8); }
+  [[gnu::always_inline]] void SetPending(u32 word, u64 value) { SetQ(word * 8, value); }
+  [[gnu::always_inline]] void Dirty(u32 word, u64 bits) {
+    // banjo-nx (2026-10-26): banjo_renut_tags_apart; ssasr-nx (2026-11-27, batch 5 H2/H3): the drawing device's too
+    if (word >= 2 && SetterField(g_setter_hot.tags_apart, g_tags_apart) &&
+        (slot - 1 < kTouchSlots - 1 || slot == SetterField(g_setter_hot.chain_tags_apart_slot, g_chain_tags_apart_slot)))
       return;
     SetPending(word, Pending(word) | bits);
   }
 };
 static_assert(sizeof(Device) == 16);
+[[gnu::always_inline]] inline bool GroupedWritesOk(const Device &d, uint8_t bit) {
+  return (g_setter_hot.round3 & bit) && SetterField(g_setter_hot.touch_compare, g_touch_compare) &&
+         d.slot != SetterField(g_setter_hot.log_slot, g_log_slot);
+}
 
-inline Device DeviceAt(u32 va) {
+// ssasr-nx (2026-11-26, batch 4 #7): always inline (a call of its own at every setter in the console's profile, 0.15 ms
+// a frame); TouchSlotSlow, the first lookup of a device, stays out of line.
+[[gnu::always_inline]] inline Device DeviceAt(u32 va) {
+  const SetterHot &h = g_setter_hot;  // pgr4-nx (2026-12-11, A/B 612): the drawing device from the setter line
+  if (h.dev_on && va == h.dev_va && va) [[likely]]
+    return Device{va, h.dev_slot, h.dev_bytes};
   return Device{va, TouchSlotOf(va), GuestPtr<u8>(va)};
 }
 
@@ -291,6 +496,11 @@ constexpr u32 BlendControl2 = 0x295C;
 constexpr u32 BlendControl3 = 0x2960;
 constexpr u32 FenceCompletion = 11024;    // -> the completed-fence word  // fc4-nx: SA2/FC4 layout (katamari-nx 0x2A90)
 constexpr u32 FenceTag = 11036;           // the current fence  // fc4-nx: SA2/FC4 layout (katamari-nx 0x2A9C)
+// Port 435 (2026-11-30; Theft4-NX's R2): SetFence's immediate fences: the completion is written only while
+// FenceNoWrite is 0, its second word is FenceRingBits' low 2 bits | m_pRing. fc4-nx: Far Cry 4's (katamari-nx 0x5404, 0x3A30).
+constexpr u32 FenceNoWrite = 0x541C;
+constexpr u32 FenceRingBits = 0x3A48;
+static_assert(FenceNoWrite % 4 == 0 && FenceRingBits % 4 == 0, "SetFence reads them as words");
 constexpr u32 CommandBufferTagMask = 11040;  // Common bits a recorded buffer tracks  // fc4-nx: SA2/FC4 layout (katamari-nx 0x2AA0)
 constexpr u32 TilePredication = 11060;    // SetPredication / SetCommandBufferPredication args  // fc4-nx: SA2/FC4 layout (katamari-nx 0x2AB4)
 constexpr u32 RunPredication = 11064;  // fc4-nx: SA2/FC4 layout (katamari-nx 0x2AB8)
@@ -321,6 +531,20 @@ constexpr u32 AutoFrontBuffer = 15232;  // katamari-nx: 0x39EC->0x39D4  // fc4-n
 constexpr u32 AutoBackBuffer = 15236;  // katamari-nx: 0x39F0->0x39D8  // fc4-nx: SA2/FC4 layout (katamari-nx 0x39D8)
 }  // namespace off
 
+// dmc_devil-nx (527367bb; its remap missed literal copies of moved fields, BUGLOG DMC-17): the fields d3d.h names too
+// are one place. These check equality, not values: a port that remaps one copy and not the other stops at the build.
+static_assert(off::Ring == offsetof(d3d::Device, m_pRing));
+static_assert(off::FenceTag == d3d::kDeviceOffsetFenceTag);
+static_assert(off::Flags1 == d3d::kDeviceOffsetSwapFlags);
+static_assert(off::IndexBuffer == d3d::kDeviceOffsetIndexBuffer);
+static_assert(off::RenderTargets == d3d::kDeviceOffsetRenderTargets);
+static_assert(off::DepthStencil == d3d::kDeviceOffsetDepthStencil);
+static_assert(off::StreamSources == d3d::kDeviceOffsetStreamSources);
+static_assert(off::StreamStrides == d3d::kDeviceOffsetStreamStrides);
+static_assert(off::Textures == d3d::kDeviceOffsetTextures);
+static_assert(off::Predication == d3d::kDeviceOffsetPredication);
+static_assert(off::CommandBuffer == d3d::kDeviceOffsetCommandBuffer);
+
 // Flags (0x2ABC) bits: 0x01 the draws that follow run in each tile's pass,
 // 0x08/0x04 command buffer recording modes, 0x10/0x20 tiling, 0x80 no GPU
 // hardware. Flags1 (0x2ABD): 0x02 fences complete as they are written, 0x20
@@ -346,12 +570,20 @@ void SetFence(u32 device_va);
 // D3DDevice_CreateSurface(Width, Height, D3DFORMAT, D3DMULTISAMPLE_TYPE,
 //     const D3DSURFACE_PARAMETERS*): the new surface, or 0.
 u32 CreateSurface(u32 width, u32 height, u32 format, u32 multisample, u32 parameters_va);
+// Port 951: D3DDevice_CreateTexture(Width, Height, Depth, Levels, Usage, D3DFORMAT, D3DPOOL, D3DRESOURCETYPE): the new texture, or 0
+// (the automatic front buffer; hooks/resource.cpp).
+u32 CreateTexture(u32 width, u32 height, u32 depth, u32 levels, u32 usage, u32 format, u32 pool, u32 type);
 // D3DResource_AddRef (a texture level's first reference is one on its texture).
 u32 AddRefResource(u32 resource);
 
 // Device state (d3d_native_state.cpp).
 void SetRenderState(Device device, u32 state, u32 value);
 void SetSamplerState(Device device, u32 sampler, u32 state, u32 value);
+// ssasr-nx (2026-11-26, batch 4 #10, #11): the hooked states' setters with the state fixed (d3d_native_state.cpp).
+template <u32 State>
+void SetRenderStateFixed(Device device, u32 value);
+template <u32 State>
+void SetSamplerStateFixed(Device device, u32 sampler, u32 value);
 // The getters of N&B's state tables (field 0): the value as D3D reports it.
 u32 GetRenderState(Device device, u32 state);
 u32 GetSamplerState(Device device, u32 sampler, u32 state);
@@ -385,6 +617,10 @@ bool TilingBoundSurfaces(Device device);
 // What D3D does with a resource the device stops using: it is busy until the
 // current fence (a recorded buffer's resource list is the GPU's; left out).
 void TagResourceFence(Device device, u32 resource, bool read_fence);
+// pgr4-nx (2026-12-10, A/B 598): the setters' header sequence turns over (this frame's becomes the last frame's), at
+// the Swap, on the thread that draws (d3d_native_state.cpp, renut_header_prefetch_ahead).
+void HeaderSeqFrame();
+void RefSeqFrame();  // d3d/hooks/resource.cpp (renut-ultimate, 2026-12-18, A/B 701 / 703)
 // D3D's InvalidateConstants (0x82634B90) and its waiting variant (0x82640010,
 // D3DDevice_BlockUntilIdle).
 void InvalidateConstants(Device device);
@@ -413,5 +649,21 @@ void EndExport(Device device, u32 index, u32 resource, u32 flags);
 // physical address as GetData forms it from a pointer of the query.
 u32 QueryBlockPhysical(u32 pointer);
 bool AnswerOcclusionQuery(u32 query);
+// Port 395 (Gears-NX, renut_occlusion_real): a port's D3DQuery_Issue hook (d3d/hooks/state.cpp RENUT_D3DQUERY_ISSUE_HOOK).
+void NoteOcclusionIssue(u32 query, u32 flags);
+// pgr3-nx (2026-12-01): the newest of a query's pairs the GPU has written, in guest samples (d3d/hooks/state.cpp).
+enum OcclusionAnswer : int {
+  kOcclusionOff = -3,      // real queries off: answer as before
+  kOcclusionStale = -2,    // issued, nothing in for a second: answer as without real queries
+  kOcclusionNever = -1,    // never issued: S_OK with no counts, as the console's D3D
+  kOcclusionPending = 0,   // issued, not in yet: S_FALSE
+  kOcclusionIn = 1,        // 'samples' holds the GPU's count
+};
+int OcclusionLatest(u32 query, u32 &samples);
+bool RealOcclusionOn();
+// Port 550 (renut_edram_stencil): render thread, State().mutex held: the renderer's own draws between these two are kept
+// out of a game query open around them (d3d/hooks/state.cpp).
+void OcclusionExcludeBeginLocked();
+void OcclusionExcludeEndLocked();
 
 }  // namespace renut::gpu::native

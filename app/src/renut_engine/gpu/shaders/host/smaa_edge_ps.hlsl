@@ -12,6 +12,9 @@
 // its samples, not its writes (edges 1.46 ms either way), and the copy pass cost 0.27 ms: back to this form (36y).
 // Not taken: the lumas shared within each 2x2 quad through fine derivatives (3 samples instead of 5): in Ryujinx the
 // result differed from SMAA's own (emulator run 141).
+// (Port 519, sasrt-nx 2026-12-03: most likely the vertical step: uam's dFdy reads 0 on deko3d, the console and Ryujinx
+// alike. smaa_edge_quad_ps.hlsl takes only the horizontal step from ddx_fine, four samples, exact on the console:
+// sasrt_gpu_smaa_quad_edges, on. This five-sample pass is its fallback and sasrt_gpu_smaa_quad_edges = false.)
 // param0 = the threshold; samplerIndex = the point clamp sampler (SMAA's point samples: texel centres).
 #define SMAA_THRESHOLD g_Push.param0
 #define SMAA_POINT_FROM_PUSH 1

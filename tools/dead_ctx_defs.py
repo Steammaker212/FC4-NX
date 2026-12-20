@@ -152,8 +152,48 @@ def fix_imports(nodes, chunks):
             continue
         names = re.findall(r'\b(\w+)\(ctx, base\)', text)
         if names and all(n.startswith('__imp__') and not n.startswith('__imp__sub_') and
-                         not CONTEXT_EXPORT.search(n) for n in names):
-            nodes[i].use = ABI_IN
+                         not context_export(n) for n in names):
+            nodes[i].use = import_in(names)
+
+
+# renut-ultimate (2026-12-10, game-code idea 134; docs/game-code-ideas.md): an import's call reads what
+# tools/reg_liveness.py's import_use says (tools/import_reads.py: its parameters, plus the non-volatile registers unless
+# its host code runs no guest code, idea 132), not ABI_IN's every argument register; and the context test is
+# reg_liveness.context_import (idea 131's list: KeRaiseIrqlToDpcLevel had matched "Raise" and "Dpc" here), so the two
+# tools cannot drift. An import import_reads.py does not know keeps ABI_IN. A definition in front of an import that
+# reads only r3 is then dead when nothing else reads it. BANJO_DEAD_DEFS_IMPORT_READS=0: ABI_IN and the pattern, as
+# before.
+IMPORT_READS = os.environ.get('BANJO_DEAD_DEFS_IMPORT_READS', '1') != '0'
+_rl = None
+
+
+def _reg_liveness():
+    global _rl
+    if _rl is None:
+        import reg_liveness  # (lazily: reg_liveness imports this file inside its main)
+        _rl = reg_liveness
+    return _rl
+
+
+def context_export(name):
+    if not IMPORT_READS:
+        return bool(CONTEXT_EXPORT.search(name))
+    return _reg_liveness().context_import(name) or bool(CONTEXT_EXPORT.search(name)) and not (
+        name[len('__imp__'):] in _reg_liveness().ARGS_ONLY_IMPORTS)
+
+
+def import_in(names):
+    """What a call of these imports reads (the 64 general / float bits of this analysis)."""
+    if not IMPORT_READS:
+        return ABI_IN
+    rl = _reg_liveness()
+    m = 0
+    for n in names:
+        u = rl.import_use(n)
+        if u == rl.HOOK_USE:
+            return ABI_IN
+        m |= u
+    return m & lds.ALL
 
 
 def analysis(gen, image, abi_indirect=False):

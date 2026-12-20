@@ -36,6 +36,11 @@ template <int Imm>
   }
   return simde__m128_from_neon_f32(p);
 }
+// The broadcast sum itself (rex_dp_ps_'s two pairwise adds): tools/dot_merge.py keeps the products and this apart.
+[[gnu::always_inline]] inline simde__m128 DpSum(simde__m128 p) {
+  const float32x4_t t = vpaddq_f32(simde__m128_to_neon_f32(p), simde__m128_to_neon_f32(p));
+  return simde__m128_from_neon_f32(vpaddq_f32(t, t));
+}
 [[gnu::always_inline]] inline simde__m128 DpPair(simde__m128 p1, simde__m128 p2) {
   const float32x4_t t = vpaddq_f32(simde__m128_to_neon_f32(p1), simde__m128_to_neon_f32(p2));
   return simde__m128_from_neon_f32(vpaddq_f32(t, t));
@@ -64,6 +69,10 @@ template <int Imm>
 [[gnu::always_inline]] inline simde__m128 PairwiseAdd(simde__m128 x, simde__m128 y) {
   return simde_mm_add_ps(simde_mm_shuffle_ps(x, y, SIMDE_MM_SHUFFLE(2, 0, 2, 0)),
                          simde_mm_shuffle_ps(x, y, SIMDE_MM_SHUFFLE(3, 1, 3, 1)));
+}
+[[gnu::always_inline]] inline simde__m128 DpSum(simde__m128 p) {
+  const simde__m128 t = PairwiseAdd(p, p);
+  return PairwiseAdd(t, t);
 }
 [[gnu::always_inline]] inline simde__m128 DpPair(simde__m128 p1, simde__m128 p2) {
   const simde__m128 t = PairwiseAdd(p1, p2);

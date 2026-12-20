@@ -13,7 +13,15 @@
 #include <cstdint>
 #include <string>
 
+namespace rex::graphics {
+// Port 172: sdk/src/graphics/graphics_system.cpp (banjo_vblank_from_display).
+extern uint64_t (*g_display_refresh_wait)(uint64_t seen, uint64_t timeout_ns);
+}
+
 namespace banjo::display_sync {
+
+// Port 172: the display's refreshes counted so far, once one past 'seen' has come or 'timeout_ns' has passed.
+uint64_t WaitRefresh(uint64_t seen, uint64_t timeout_ns);
 
 // Starts the thread on the first call (the Switch, banjo_display_sync); a no-op elsewhere and after the first call.
 void Start();
@@ -25,6 +33,17 @@ uint64_t NextRelease(uint64_t now, uint64_t previous, uint64_t frame_ns, bool *a
 
 // The limiter released the game's next frame (its Swap is rex::latency::SwapCount() + 1) at 'at'.
 void NoteRelease(uint64_t at, bool anchored);
+
+// street12-nx (2026-11-30, the 30 fps release; street12_present_two_refreshes): with a cap of two refreshes or more,
+// on the render thread before the image of the guest's 'swap'-th Swap is presented: waits until half a refresh
+// before the frame's last refresh (its release plus the cap less half a refresh), so each image is shown at the
+// same refresh after its frame began (two at 30 fps), never one sooner. No-op otherwise.
+void HoldPresentForCadence(uint64_t swap);
+// Port 957 (street12_present_after_submit with street12_present_two_refreshes): the hold is made where the image is queued (the
+// presenting thread, after the submit; Video::Present gets the swap) and not by the caller before Video::Present.
+bool HoldPresentAtQueue();
+// The holds so far, their time and the images already late at the present (for the report).
+std::string CadenceReport();
 
 // The renderer presented the image of the guest's 'swap'-th Swap (after Video::Present).
 void NotePresented(uint64_t swap);

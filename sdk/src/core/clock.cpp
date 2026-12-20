@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/chrono/guest_clock.h>
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
@@ -263,14 +264,7 @@ std::mutex tick_mutex_;
 // The base of the lock-free count (clock_lock_free). RecomputeGuestTickScalar publishes a new one whole and never
 // frees the old one, which a reader may still hold (two in all: set_guest_tick_frequency and
 // set_guest_time_scalar at start).
-struct TickBase {
-  uint64_t host;
-  uint64_t guest;
-  uint64_t num;
-  uint64_t den;
-  uint64_t max_delta;  // the largest host delta whose product with num fits in 64 bits
-  uint64_t recip = 0;  // rr6-nx (2026-11-08): floor(2^64 / den) for den >= 2 (DivideByDen); 0: divide
-};
+// (TickBase: rex/chrono/guest_clock.h, the inline read's too)
 const TickBase initial_tick_base_{last_host_tick_count_, 0, 1, 1, std::numeric_limits<uint64_t>::max()};
 std::atomic<const TickBase*> tick_base_{&initial_tick_base_};
 // clock_lock_free as RecomputeGuestTickScalar last read it (Runtime::Setup, after the toml): a cvar read is a call.
@@ -281,6 +275,7 @@ std::atomic<bool> lock_free_{true};
 // read's switch: clock_lock_free on, clock_no_scaling and clock_count_calls off, as last read there.
 struct alignas(64) AlignedTickBase {
   TickBase base;
+  GuestClockLine line;  // the inline read's form of it (game-code ideas 238, 239)
 };
 AlignedTickBase tick_base_slots_[8];
 size_t tick_base_slots_used_ = 0;  // under tick_mutex_
@@ -293,6 +288,27 @@ alignas(64) std::atomic<uint64_t> clock_mark_{0};
 uint64_t mark_step_ticks_ = 0;
 uint64_t nap_ticks_ = 0;
 std::atomic<bool> nap_clamp_{false};
+
+// Game-code idea 169: what the inline read (rex/chrono/guest_clock.h) goes by. span: up to the mark plus one step, so an inline
+// read keeps the mark's promise (every read has a host count at most one step above it) without touching the mark; no
+// limit but the arithmetic's without the clamp; 0 while the fast read is off. Under tick_mutex_, as every new base is.
+const GuestClockLine no_clock_line_{};
+std::atomic<const GuestClockLine*> g_guest_clock_line{&no_clock_line_};
+inline uint64_t SpanAt(const GuestClockLine& line, uint64_t mark) {
+  return std::min(line.most, mark + mark_step_ticks_ - line.host);
+}
+inline void PublishInlineRead(AlignedTickBase* slot, uint64_t mark) {
+  GuestClockLine& line = slot->line;
+  line.Set(slot->base);
+  line.span.store(!fast_read_.load(std::memory_order_relaxed)      ? 0
+                  : nap_clamp_.load(std::memory_order_relaxed) ? SpanAt(line, mark)
+                                                               : line.most,
+                  std::memory_order_relaxed);
+  // The base before it answers nothing more: a reader that still goes by it takes the runtime's way.
+  if (const GuestClockLine* old = g_guest_clock_line.load(std::memory_order_relaxed); old != &no_clock_line_)
+    const_cast<GuestClockLine*>(old)->span.store(0, std::memory_order_relaxed);
+  g_guest_clock_line.store(&line, std::memory_order_release);
+}
 
 // The host count, inline where the platform's is one register read.
 [[gnu::always_inline]] inline uint64_t HostTicksNow() {
@@ -353,13 +369,14 @@ inline uint64_t GuestTicksAt(const TickBase& base, uint64_t host_tick_count) {
   TickBase next = *old_base;
   next.guest = GuestTicksAt(*old_base, resume);
   next.host = now;
-  TickBase* slot = tick_base_slots_used_ < std::size(tick_base_slots_)
-                       ? &tick_base_slots_[tick_base_slots_used_++].base
-                       : new TickBase;  // a reader may still hold the old one: never freed (one per nap)
-  *slot = next;
-  tick_base_.store(slot, std::memory_order_release);
+  AlignedTickBase* slot = tick_base_slots_used_ < std::size(tick_base_slots_)
+                              ? &tick_base_slots_[tick_base_slots_used_++]
+                              : new AlignedTickBase;  // a reader may still hold the old one: never freed (one per nap)
+  slot->base = next;
+  tick_base_.store(&slot->base, std::memory_order_release);
   last_host_tick_count_ = now;
   clock_mark_.store(now, std::memory_order_release);
+  PublishInlineRead(slot, now);
   static uint32_t naps = 0;
   ++naps;
   REXLOG_INFO("[clock] {} ms with no clock read cut out of the guest's time (the process suspended: asleep "
@@ -378,6 +395,11 @@ inline uint64_t GuestTicksAt(const TickBase& base, uint64_t host_tick_count) {
     // Only forward: a thread holding an older count must not move it back.
     while (now > mark && !clock_mark_.compare_exchange_weak(mark, now, std::memory_order_relaxed)) {
     }
+    // The inline read's span follows the mark (a lower one stored late only sends reads here; one stored into a base that has
+    // just been replaced is read by nobody who looks for the base again).
+    GuestClockLine& line = const_cast<GuestClockLine&>(*g_guest_clock_line.load(std::memory_order_acquire));
+    if (now >= line.host && line.span.load(std::memory_order_relaxed) != 0)
+      line.span.store(SpanAt(line, now), std::memory_order_relaxed);
   }
 }
 
@@ -404,11 +426,11 @@ void RecomputeGuestTickScalar() {
   const TickBase* old_base = tick_base_.load(std::memory_order_relaxed);
   const TickBase next{host_now, GuestTicksAt(*old_base, host_now), frac.first, frac.second,
                       std::numeric_limits<uint64_t>::max() / frac.first, ReciprocalOf(frac.second)};
-  TickBase* slot = tick_base_slots_used_ < std::size(tick_base_slots_)
-                       ? &tick_base_slots_[tick_base_slots_used_++].base
-                       : new TickBase;
-  *slot = next;
-  tick_base_.store(slot, std::memory_order_release);
+  AlignedTickBase* slot = tick_base_slots_used_ < std::size(tick_base_slots_)
+                              ? &tick_base_slots_[tick_base_slots_used_++]
+                              : new AlignedTickBase;
+  slot->base = next;
+  tick_base_.store(&slot->base, std::memory_order_release);
 #if REX_CLOCK_RAW_AVAILABLE
   const bool raw = REXCVAR_GET(clock_source_raw);  // the fast read takes the platform's count
 #else
@@ -424,6 +446,7 @@ void RecomputeGuestTickScalar() {
   clock_mark_.store(host_now, std::memory_order_release);
   const bool clamp = REXCVAR_GET(clock_nap_clamp) && !REXCVAR_GET(clock_no_scaling);
   nap_clamp_.store(clamp, std::memory_order_release);
+  PublishInlineRead(slot, host_now);
 }
 
 // Update the guest timer for all threads.
@@ -596,8 +619,10 @@ uint32_t Clock::ScaleGuestDurationMillis(uint32_t guest_ms) {
   } else if (!guest_ms) {
     return 0;
   }
+  // Guest time runs guest_time_scalar_ times as fast as host time, so a guest
+  // duration takes 1/scalar of it on the host.
   uint64_t scaled_ms =
-      static_cast<uint64_t>((static_cast<uint64_t>(guest_ms) * guest_time_scalar_));
+      static_cast<uint64_t>((static_cast<uint64_t>(guest_ms) / guest_time_scalar_));
   return static_cast<uint32_t>(std::min(scaled_ms, max));
 }
 
@@ -612,12 +637,12 @@ int64_t Clock::ScaleGuestDurationFileTime(int64_t guest_file_time) {
     // Absolute time.
     uint64_t guest_time = Clock::QueryGuestSystemTime();
     int64_t relative_time = guest_file_time - static_cast<int64_t>(guest_time);
-    int64_t scaled_time = static_cast<int64_t>(relative_time * guest_time_scalar_);
+    int64_t scaled_time = static_cast<int64_t>(relative_time / guest_time_scalar_);
     return static_cast<int64_t>(guest_time) + scaled_time;
   } else {
     // Relative time.
     uint64_t scaled_file_time =
-        static_cast<uint64_t>((static_cast<uint64_t>(guest_file_time) * guest_time_scalar_));
+        static_cast<uint64_t>(static_cast<int64_t>(guest_file_time / guest_time_scalar_));
     // TODO(benvanik): check for overflow?
     return scaled_file_time;
   }
@@ -628,9 +653,9 @@ void Clock::ScaleGuestDurationTimeval(int32_t* tv_sec, int32_t* tv_usec) {
     return;
   }
 
-  uint64_t scaled_sec = static_cast<uint64_t>(static_cast<uint64_t>(*tv_sec) * guest_time_scalar_);
+  uint64_t scaled_sec = static_cast<uint64_t>(static_cast<uint64_t>(*tv_sec) / guest_time_scalar_);
   uint64_t scaled_usec =
-      static_cast<uint64_t>(static_cast<uint64_t>(*tv_usec) * guest_time_scalar_);
+      static_cast<uint64_t>(static_cast<uint64_t>(*tv_usec) / guest_time_scalar_);
   if (scaled_usec > std::numeric_limits<uint32_t>::max()) {
     uint64_t overflow_sec = scaled_usec / 1000000;
     scaled_usec -= overflow_sec * 1000000;

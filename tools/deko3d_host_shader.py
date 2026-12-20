@@ -10,6 +10,7 @@ GLSL size, DKSH size), the GLSL, the DKSH. The build tools come from tools/deko3
 """
 import argparse
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -20,11 +21,60 @@ import deko3d_glsl  # noqa: E402
 
 STAGES = {'vs': ('vert', 0), 'gs': ('geom', 3), 'ps': ('frag', 4), 'cs': ('comp', 5)}
 
+# pgr4-nx (2026-12-11, --bound): the push words a utility shader's textures come from (shaders/host/utility.hlsli's
+# UtilityPush), and the binding each takes.
+PUSH_TEXTURE_BINDINGS = {'g_Push.textureIndex': 0, 'floatBitsToUint(g_Push.param0)': 1,
+                         'floatBitsToUint(g_Push.param1)': 2}
+
+
+def bind_push_textures(glsl, src):
+    """--bound: a utility shader's 2D textures, bindless by the push's words (sampler2D(dkh(T, S))), as BOUND ones:
+    T from texture_index is binding 0 (dk_b0), from param0 binding 1, from param1 binding 2; S must be sampler_index.
+    uam emits the short texture forms (TEXS, TLDS, TLD4S: coordinates in any registers) where each bindless one
+    wanted moves into a register quad first (SMAA's passes and FXAA: 15-18 % of their instructions); the draw binds
+    the push's slots with its sampler (record::BindFragmentTextures, a slot's sampler in bits 20 up). Anything else
+    bindless left fails the build: the draw binds only those three."""
+    alias = {}
+    for m in re.finditer(r'\buint (_\d+) = (g_Push\.textureIndex|g_Push\.samplerIndex|'
+                         r'floatBitsToUint\(g_Push\.param[01]\));', glsl):
+        alias[m.group(1)] = m.group(2)
+    used = set()
+
+    def rep(m):
+        t = alias.get(m.group(1).strip(), m.group(1).strip())
+        s = alias.get(m.group(2).strip(), m.group(2).strip())
+        if t not in PUSH_TEXTURE_BINDINGS or s != 'g_Push.samplerIndex':
+            sys.exit(f'deko3d_host_shader: {src}: --bound: a texture not from the push ({m.group(0)})')
+        used.add(PUSH_TEXTURE_BINDINGS[t])
+        return f'dk_b{PUSH_TEXTURE_BINDINGS[t]}'
+
+    out = re.sub(r'sampler2D\(dkh\(([^,()]+), ([^,()]+)\)\)', rep, glsl)
+    rest = '\n'.join(l for l in out.split('\n') if not l.startswith('#define dkh('))
+    if not used or 'dkh(' in rest or 'uvec2(uint(' in rest:
+        sys.exit(f'deko3d_host_shader: {src}: --bound: bindless textures left')
+    lines = out.split('\n')
+    at = next(i for i, l in enumerate(lines) if l.startswith('layout(location') or l.startswith('void main'))
+    lines[at:at] = [f'layout(binding = {k}) uniform sampler2D dk_b{k};' for k in sorted(used)]
+    return '\n'.join(lines)
+
+
+def clip_inputs(text):
+    """Port 747 (Project G.E.C.K., 2026-11-30): an older SPIRV-Cross (a distribution's package) writes a geometry shader's
+    clip-distance input as gl_ClipDistance[vertex][distance], which no GLSL compiler takes; the base's writes
+    gl_in[vertex].gl_ClipDistance[distance], which this leaves as it is."""
+    return re.sub(r'(?<![\w.])gl_ClipDistance\[([^\[\]]+)\]\[([^\[\]]+)\]', r'gl_in[\1].gl_ClipDistance[\2]', text)
+
 
 def main():
     ap = argparse.ArgumentParser()
-    for k in ('dxc', 'spirv-cross', 'uam', 'profile', 'stem', 'src', 'out'):
+    # Port 837 (pes13-nx): --dxc takes a command (`wine dxc.exe` off Windows), not only a path.
+    ap.add_argument('--dxc', nargs='+', required=True)
+    for k in ('spirv-cross', 'uam', 'profile', 'stem', 'src', 'out'):
         ap.add_argument('--' + k, required=True)
+    # pgr4-nx (2026-12-11): a hand-written deko3d GLSL (shaders/host/<stem>.deko3d.glsl) in place of the HLSL's DXC,
+    # SPIRV-Cross and deko3d_glsl.py steps: written for uam (its banjo-dk line, bound textures, dk_h2op).
+    ap.add_argument('--glsl')
+    ap.add_argument('--bound', action='store_true')  # pgr4-nx (2026-12-11): bind_push_textures
     a = ap.parse_args()
     kind = a.profile[:2]
     if kind not in STAGES:
@@ -34,19 +84,29 @@ def main():
         spv = os.path.join(tmp, a.stem + '.spv')
         vk = os.path.join(tmp, a.stem + '.vk.glsl')
         dksh = os.path.join(tmp, a.stem + '.dksh')
-        r = subprocess.run([a.dxc, '-T', a.profile, '-E', 'main', '-HV', '2021', '-all-resources-bound',
-                            '-Wno-ignored-attributes', '-spirv', '-fvk-use-dx-layout', '-DBANJO_DEKO3D', a.src, '-Fo', spv],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit(f'deko3d_host_shader: DXC failed for {a.src}:\n{r.stdout}{r.stderr}')
-        r = subprocess.run([a.spirv_cross, spv, '--version', '460', '--vulkan-semantics', '--relax-nan-checks',
-                            '--output', vk], capture_output=True, text=True)
-        if r.returncode != 0:
-            sys.exit(f'deko3d_host_shader: SPIRV-Cross failed for {a.src}:\n{r.stdout}{r.stderr}')
-        try:
-            glsl, _ = deko3d_glsl.convert(open(vk, encoding='utf-8').read(), stage_name, deko3d_glsl.DEFAULT_UBO_MAP)
-        except deko3d_glsl.Unsupported as e:
-            sys.exit(f'deko3d_host_shader: {a.src}: {e}')
+        if a.glsl:
+            glsl = open(a.glsl, encoding='utf-8').read()
+            if '// banjo-dk ' not in glsl:
+                sys.exit(f'deko3d_host_shader: {a.glsl} has no banjo-dk line')
+        else:
+            r = subprocess.run([*a.dxc, '-T', a.profile, '-E', 'main', '-HV', '2021', '-all-resources-bound',
+                                '-Wno-ignored-attributes', '-spirv', '-fvk-use-dx-layout', '-DBANJO_DEKO3D', a.src,
+                                '-Fo', spv], capture_output=True, text=True)
+            if r.returncode != 0:
+                sys.exit(f'deko3d_host_shader: DXC failed for {a.src}:\n{r.stdout}{r.stderr}')
+            r = subprocess.run([a.spirv_cross, spv, '--version', '460', '--vulkan-semantics', '--relax-nan-checks',
+                                '--output', vk], capture_output=True, text=True)
+            if r.returncode != 0:
+                sys.exit(f'deko3d_host_shader: SPIRV-Cross failed for {a.src}:\n{r.stdout}{r.stderr}')
+            vk_text = open(vk, encoding='utf-8').read()
+            if stage_name == 'geom':
+                vk_text = clip_inputs(vk_text)
+            try:
+                glsl, _ = deko3d_glsl.convert(vk_text, stage_name, deko3d_glsl.DEFAULT_UBO_MAP)
+            except deko3d_glsl.Unsupported as e:
+                sys.exit(f'deko3d_host_shader: {a.src}: {e}')
+            if a.bound:
+                glsl = bind_push_textures(glsl, a.src)
         glsl_path = os.path.join(tmp, a.stem + '.glsl')
         with open(glsl_path, 'w', encoding='utf-8', newline='\n') as f:
             f.write(glsl)

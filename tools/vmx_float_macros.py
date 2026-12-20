@@ -47,20 +47,45 @@ MACROS = MARKER + '''
 #define REX_VMX_FLOAT_HELPERS 1  // the fast forms below exist (sasrt_test_vmx_fuzz tests them)
 [[gnu::always_inline]] static inline simde__m128 rex_vrsqrtefp_fast_(simde__m128 x) {
   const float32x4_t v = simde__m128_to_neon_f32(x);
+#if !defined(REX_VMX_ESTIMATE_ONE_STEP) && !defined(REX_VRSQRTEFP_SELECT)
+  // Game-code idea 266 (2026-12-14): FMULX, which is FMUL but for 0 * inf = +-2, in the two steps, and no selection after them:
+  // the same numbers as the form below for every input, in 7 instructions instead of 12 and no constant from memory. +-0: the
+  // estimate is +-inf; the first step makes it -inf (from +inf: 2 * inf, and 3 - inf) or leaves it, the second brings the
+  // sign back: +-inf. +inf: the estimate is +0, the steps multiply it by 1.5: +0. All four multiplies are FMULX, also where
+  // FMUL would do (never 0 * inf there), for their factors' order: of two NaNs the first is the result, FRSQRTS turns its NaN's
+  // sign, and GCC swaps an FMUL's factors. So a NaN comes out as it went in, made quiet, as on the 360; the form below lost the
+  // sign of half of them (sasrt_test_vmx_fuzz on the console: 7,680 of 4 million lanes; here 0). CMake
+  // RENUT_VRSQRTEFP_MULX=OFF: the selection.
+  float32x4_t x2 = vrsqrteq_f32(v);
+  x2 = vmulxq_f32(x2, vrsqrtsq_f32(vmulxq_f32(v, x2), x2));
+  x2 = vmulxq_f32(x2, vrsqrtsq_f32(vmulxq_f32(v, x2), x2));
+  return simde__m128_from_neon_f32(x2);
+#else
   const float32x4_t e0 = vrsqrteq_f32(v);
   float32x4_t e = vmulq_f32(e0, vrsqrtsq_f32(vmulq_f32(v, e0), e0));
+#if !defined(REX_VMX_ESTIMATE_ONE_STEP)  // ssasr-nx (2026-11-26, SSASR_RELAXED_FLOATS): one step is ~16 bits, the 360's ~12
   e = vmulq_f32(e, vrsqrtsq_f32(vmulq_f32(v, e), e));
+#endif
   // (Batch 3's audit, finding 5: +-0 -> +-inf and +inf -> +0 come from the estimate itself; the Newton steps would
   // turn them into NaN through 0 * inf.)
   const uint32x4_t special = vorrq_u32(vceqq_f32(e0, vdupq_n_f32(0.0f)),
                                        vceqq_f32(vabsq_f32(e0), vdupq_n_f32(__builtin_inff())));
   return simde__m128_from_neon_f32(vbslq_f32(special, e0, e));
+#endif
 }
 [[gnu::always_inline]] static inline simde__m128 rex_vrefp_fast_(simde__m128 x) {
   const float32x4_t v = simde__m128_to_neon_f32(x);
   float32x4_t e = vrecpeq_f32(v);
-  e = vmulq_f32(e, vrecpsq_f32(v, e));
-  e = vmulq_f32(e, vrecpsq_f32(v, e));
+#if !defined(REX_VRSQRTEFP_SELECT)  // idea 266: FMULX for the factors' order alone (a NaN keeps its sign; never 0 * inf here)
+#define REX_EST_MUL_ vmulxq_f32
+#else
+#define REX_EST_MUL_ vmulq_f32
+#endif
+  e = REX_EST_MUL_(e, vrecpsq_f32(v, e));
+#if !defined(REX_VMX_ESTIMATE_ONE_STEP)
+  e = REX_EST_MUL_(e, vrecpsq_f32(v, e));
+#endif
+#undef REX_EST_MUL_
   return simde__m128_from_neon_f32(e);
 }
 [[gnu::always_inline]] static inline simde__m128 rex_vmaddfp_fused_(simde__m128 a, simde__m128 b, simde__m128 c) {

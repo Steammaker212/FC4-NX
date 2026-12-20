@@ -11,6 +11,7 @@
  */
 
 #include <atomic>
+#include <functional>  // port 631
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -46,6 +47,7 @@ class InputSystem : public system::IInputSystem {
 
   X_RESULT GetCapabilities(uint32_t user_index, uint32_t flags, X_INPUT_CAPABILITIES* out_caps);
   X_RESULT GetState(uint32_t user_index, X_INPUT_STATE* out_state);
+  bool IsUserConnected(uint32_t user_index);  // hexic2-nx: a controller now, without a read (xam_guest_signin_on_connect)
   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
 
@@ -53,6 +55,8 @@ class InputSystem : public system::IInputSystem {
   /// Re-enumerates every driver and notifies the assignment when the set
   /// changed.
   void RefreshDevices();
+  // Port 631: GetState's read, before the app's state filter (SetStateFilter).
+  X_RESULT ReadState(uint32_t user_index, X_INPUT_STATE* out_state);
   InputDriver* DriverForDevice(DeviceId id);
   const DeviceInfo* DeviceInfoFor(DeviceId id) const;
 
@@ -85,5 +89,9 @@ class InputSystem : public system::IInputSystem {
 /// Create a default InputSystem with SDL + NOP drivers.
 /// In tool mode, only the NOP driver is added.
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode);
+
+/// Port 631 (nier-nx): an app's filter of the controller state the game reads, called after every successful GetState
+/// (the state may be changed in place). Set it before the game runs; an empty function: none.
+void SetStateFilter(std::function<void(uint32_t user_index, X_INPUT_STATE* state)> filter);
 
 }  // namespace rex::input

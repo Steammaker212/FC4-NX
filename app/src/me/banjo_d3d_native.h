@@ -833,7 +833,7 @@ template <bool indexed>
   PPCFunc* const original = indexed ? &__imp__sub_8263F358 : &__imp__sub_821FB880;
   const uint32_t d = ctx.r3.u32;
   if (ctx.r3.u64 < kDeviceLow || ctx.r3.u64 >= kDeviceHigh) {
-    original(ctx, base);
+    rex::ppc::CallGuest(original, ctx, base);
     return true;
   }
   Scratch* t = t_scratch;
@@ -847,7 +847,7 @@ template <bool indexed>
                 t->copy + 0x6000u);
   }
   if (t->copy < kDeviceLow || t->copy >= kDeviceHigh - 0x6000u - kScratchBuffer) {  // no scratch: not checked
-    original(ctx, base);
+    rex::ppc::CallGuest(original, ctx, base);
     return true;
   }
   Bump(e.checked);
@@ -890,7 +890,7 @@ template <bool indexed>
     std::memcpy(Raw(base, x.a), x.before.data(), x.n);
   }
   if (!done) {  // declined (more than 65535 vertices, a new extents block, ...): not compared
-    original(ctx, base);
+    rex::ppc::CallGuest(original, ctx, base);
     Bump(e.not_comparable_declined);
     return true;
   }
@@ -900,7 +900,7 @@ template <bool indexed>
   {
     PPCContext c = ctx;
     c.r3.u64 = t->copy;
-    original(c, base);
+    rex::ppc::CallGuest(original, c, base);
   }
   const uint32_t ow1 = L32(cp + dev::kWptr);
   const uint32_t fence1 = fence_ok ? L32(Raw(base, fence_at)) : 0;
@@ -947,7 +947,7 @@ template <bool indexed>
   }
   // Put back what the original's copy run wrote outside the device, then the call for real.
   for (Region& x : regions) std::memcpy(Raw(base, x.a), x.before.data(), x.n);
-  original(ctx, base);
+  rex::ppc::CallGuest(original, ctx, base);
   if (!detail.empty() && (fence0 != fence1 || fence_words_only)) {
     // The GPU's completed fence moved between the two runs (the binding check reads it), or another thread loaded the
     // same shader meanwhile.
@@ -986,11 +986,11 @@ template <bool indexed>
 [[gnu::noinline]] inline bool OriginalTimed(PPCContext& ctx, uint8_t* base, Entry& e) {
   PPCFunc* const original = indexed ? &__imp__sub_8263F358 : &__imp__sub_821FB880;
   if ((++ctx.host_counters[62] & 15u) != 0) {
-    original(ctx, base);
+    rex::ppc::CallGuest(original, ctx, base);
     return true;
   }
   const uint64_t t0 = NowNs();
-  original(ctx, base);
+  rex::ppc::CallGuest(original, ctx, base);
   Bump(e.original_ns, NowNs() - t0);
   Bump(e.original_calls);
   return true;

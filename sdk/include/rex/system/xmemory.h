@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -18,7 +19,9 @@
 #include <vector>
 
 #include <rex/memory/utils.h>
+#include <rex/platform.h>  // port 655: REX_PLATFORM_SWITCH (the card groups)
 #include <rex/ppc/func.h>  // PPCFunc type
+#include <rex/system/access_gen_rule.h>  // port 863
 #include <rex/system/mmio_handler.h>
 #include <rex/thread/mutex.h>
 
@@ -69,11 +72,47 @@ class Memory;
 // DLL) passes the guest window's base (Memory::virtual_membase) to MarkStoreCardsAt instead.
 extern u8* g_store_cards;
 
+// pgr4-nx (2026-12-08, the user's 24.4 ms goal; the card groups): a byte for each 64 cards (one 64-byte card line),
+// indexed by the card's offset >> 6 (the cards end at 0xFFFFF: 0x4000 groups). A writer that zeroes a card zeroes its
+// group after it, behind a store barrier (the card's zero is visible before the group's); Renut reads a group instead of
+// its line's cards (render/draw.cpp, renut_card_groups): non-zero, no card of the line was written since Renut set the
+// group back to 1, which it does before it reads and sets the line's cards (a full barrier in between). Zero (written)
+// at start: Renut sets a group only after reading its cards.
+// Port 655 (the base): the Switch's only. On Windows the runtime is a DLL, whose data the app's code (the generated
+// tree's card marks, the hot copies, Renut) cannot name; there every writer marks its card as before and
+// renut_card_groups stays off (app/src/cpu/banjo_hot_guest.cpp: g_banjo_card_groups).
+#if REX_PLATFORM_SWITCH
+extern "C" u8 rex_card_groups[0x4000];
+
+// The groups of cards first..last (card offsets), after the cards' zeros: the barrier, then each group's zero.
+inline void MarkCardGroupsAfterCards(u32 first, u32 last) noexcept {
+#if defined(__aarch64__)
+  __asm__ volatile("dmb ishst" ::: "memory");
+#else
+  std::atomic_thread_fence(std::memory_order_release);
+#endif
+  for (u32 g = first >> 6; g <= (last >> 6); ++g) rex_card_groups[g] = 0;
+}
+#endif  // REX_PLATFORM_SWITCH
+
 inline void MarkStoreCardsAt(u8* cards, u32 guest_address, u32 length) noexcept {
   if (!cards || !length) return;
   const uint64_t end = uint64_t(guest_address) + length - 1;
   const u32 last = end > 0xFFFFFFFFull ? 0xFFFFFu : u32(end >> 12);
-  for (u32 page = guest_address >> 12; page <= last; ++page) cards[page] = 0;
+  // pgr4-nx (the card groups): a card written only when it is not zero yet (the result is the same zero), and the
+  // groups only when one was (a page Renut set back to 1 since): most calls write pages whose cards are zero already.
+  bool any = false;
+  for (u32 page = guest_address >> 12; page <= last; ++page) {
+    if (cards[page]) {
+      cards[page] = 0;
+      any = true;
+    }
+  }
+#if REX_PLATFORM_SWITCH
+  if (any) MarkCardGroupsAfterCards(guest_address >> 12, last);
+#else
+  (void)any;
+#endif
 }
 
 #if !REX_PLATFORM_SWITCH
@@ -169,6 +208,12 @@ union PageEntry {
   };
 };
 
+// sasrt-nx (2026-11-20, sasrt_rt2_readable_memo): raised at the start and the end (base port 260) of every heap
+// operation that can take read access from a page (Decommit, Release, Protect, Reset, Restore, AllocFixed without
+// read access): an answer that a range was readable holds while it is unchanged (the renderer's vertex fills keep
+// such answers instead of walking the page table).
+extern std::atomic<uint64_t> g_page_access_generation;
+
 // Heap abstraction for page-based allocation.
 class BaseHeap {
  public:
@@ -186,6 +231,26 @@ class BaseHeap {
 
   // Type of specified heap
   HeapType heap_type() const { return heap_type_; }
+
+  // Port 863 (rex/system/access_gen_rule.h): this heap's page-access generation, raised by every operation on the heap
+  // that can take read access from a page, and one for each 16 MiB of it (the chunks the operation's pages lie in). The
+  // generation an answer "the bytes [lo, hi] of this heap are readable" is kept under: the chunk's when both ends are in
+  // one chunk of the heap (*chunk = its number), else the heap's (*chunk = kAccessGenNone). Raised at the start and the
+  // end of the operation, as g_page_access_generation is.
+  uint64_t page_access_generation() const { return page_access_generation_.load(std::memory_order_acquire); }
+  uint64_t access_generation_for(uint32_t lo, uint32_t hi, uint32_t* chunk) const {
+    *chunk = kAccessGenNone;
+    if (lo >= heap_base_ && hi >= lo && uint64_t(hi) - heap_base_ < heap_size_) {
+      *chunk = AccessGenChunkOf(uint64_t(lo) - heap_base_, uint64_t(hi) - heap_base_);
+    }
+    return *chunk == kAccessGenNone ? page_access_generation()
+                                    : chunk_access_gen_[*chunk].load(std::memory_order_acquire);
+  }
+  void RaiseAccessGenerations(uint32_t first_chunk, uint32_t last_chunk) {
+    page_access_generation_.fetch_add(1, std::memory_order_acq_rel);
+    for (uint32_t c = first_chunk; c <= last_chunk && c < kAccessGenChunks; ++c)
+      chunk_access_gen_[c].fetch_add(1, std::memory_order_acq_rel);
+  }
 
   // Offset added to the virtual addresses to convert them to host addresses
   // (not including membase).
@@ -310,6 +375,12 @@ class BaseHeap {
   rex::thread::global_critical_region global_critical_region_;
   std::recursive_mutex heap_mutex_;
   std::vector<PageEntry> page_table_;
+  // Port 474 (heap_used_bitmap): a bit per page of page_table_, set while its state is not 0 (rex/system/page_bits.h),
+  // kept wherever a state goes to or from 0 (AllocFixed, AllocRange, Release, Restore, Reset); AllocRange searches it.
+  std::vector<uint64_t> used_bits_;
+  void RebuildUsedBits();
+  std::atomic<uint64_t> page_access_generation_{1};  // port 863
+  std::atomic<uint64_t> chunk_access_gen_[kAccessGenChunks];
 };
 
 // Normal heap allowing allocations from guest virtual address ranges.
@@ -598,8 +669,9 @@ class Memory {
   // Per-module function dispatch table at IMAGE_BASE + IMAGE_SIZE, indexed by
   // (guest_addr - code_base) * 2. Internally locked: callers may invoke from
   // any thread.
+  // Port 690 (Street12-NX): table_base 0 = image_base + image_size (the generator may move it: PPCImageInfo).
   bool InitializeFunctionTable(uint32_t code_base, uint32_t code_size, uint32_t image_base,
-                               uint32_t image_size);
+                               uint32_t image_size, uint32_t table_base = 0);
   bool DestroyFunctionTable(uint32_t code_base);
   // Returns false if guest_address is outside every registered module range.
   bool SetFunction(uint32_t guest_address, PPCFunc* host_function);

@@ -18,14 +18,25 @@ The input is `spirv-cross x.spv --version 460 --vulkan-semantics --relax-nan-che
 - Specialization constants: `#ifndef SPIRV_CROSS_CONSTANT_ID_n` defaults, so a variant is the same text with its values
   defined first (variant_header()).
 - gl_VertexIndex / gl_InstanceIndex -> gl_VertexID / gl_InstanceID.
+- Storage images (ssasr-nx, 2026-12-01, the compute scan-out): in the order of their (set, binding), image bindings 0, 1,
+  ...; the back end binds a load / store descriptor of the bound image table there (plume::Deko3DBindComputeImage).
 
 Exit status 1 with a message when the shader has something this does not handle (it is listed, not guessed at).
 """
 import argparse
+import os
 import re
 import sys
 
 PUSH_UBO_BINDING = 5
+
+
+def max_vertex_inputs():
+    """Port 551 (uam patch 12, vivapinata-nx): the most vertex inputs a shader may read, 32 (Maxwell's generic
+    attributes, plume's attribs[32]). RENUT_UAM_VERTEX_INPUTS=16 is the kill switch: the limit before the patch, for a
+    package another port's unpatched uam (PC tool or NRO) will compile. Anything else outside 1..32 is ignored (32)."""
+    v = os.environ.get('RENUT_UAM_VERTEX_INPUTS', '')
+    return int(v) if v.isdigit() and 1 <= int(v) <= 32 else 32
 RAW_WINDOW_SET = 15
 RAW_WINDOW_BINDING = 15
 DEFAULT_UBO_MAP = {5: 0, 6: 1, 7: 2}
@@ -140,6 +151,57 @@ def sampler_variant(expr, temps):
     return expr, 0
 
 
+# Port 596 (Theft4-NX u11-local bea2a0e, 2026-11-15): SPIRV-Cross temporaries that keep their declared value.
+# The declarations resolved, as before the port: `uint _N = expr;` (a const one or one without an initialiser is not).
+_TEMP_RESOLVED_RE = re.compile(r'^\s*uint (_\d+) = ([^;]+);', re.M)
+# Every declaration (counted: one declared twice is not a fixed value), with or without const or an initialiser.
+_TEMP_DECL_RE = re.compile(r'^[ \t]*(?:const )?uint (_\d+)(?: = ([^;]+))?;', re.M)
+# A write of a temporary after its declaration: `_N = x;`, a compound assignment, or an increment / decrement. The
+# lookbehind leaves out a member (`s._1 = ...`) and a longer name (`x_1`); `==`, `<=`, `>=` and `!=` are comparisons.
+_TEMP_WRITE_RE = re.compile(r'(?<![\w.])(_\d+)\s*(?:(?:<<|>>|[-+*/%&|^])?=(?!=)|\+\+|--)|(?:\+\+|--)\s*(_\d+)\b')
+# GLSL built-ins that write an argument (an out parameter), and the shader's own functions with out / inout parameters.
+_OUT_BUILTINS = ('modf', 'frexp', 'uaddCarry', 'usubBorrow', 'umulExtended', 'imulExtended')
+_OUT_FUNC_RE = re.compile(r'^[ \t]*\w+ (\w+)\(([^)]*\b(?:out|inout)\b[^)]*)\)\s*$', re.M)
+
+
+def immutable_uint_temps(src):
+    """Port 596: SPIRV-Cross's `uint _N = expr;` temporaries that hold that one value wherever they are read: {name: expr}.
+
+    A descriptor index resolved through a temporary (shared_word_offset, sampler_variant) decides that a fetch reads one
+    SharedConstants word and so gets a bound texture (the banjo-dk line's texb); that holds only while the temporary still
+    has its declared value at the fetch. SPIRV-Cross also writes variables it assigns again in this form: a phi whose
+    first value comes from the dominating block (`uint _N = A; if (c) { _N = B; }`), a loop's carried value. Resolving
+    those to their declaration bound word A's texture to a fetch that reads word B's (the wrong texture, silently; Theft4-NX
+    found it: 16 of its 17 test cases failed before). Left out here, so their fetches stay bindless (dkh) and read the
+    word the shader computed: a temporary written anywhere after its declaration (an assignment, a compound assignment,
+    ++ / --), named in a call of a function or built-in with an out parameter, or declared more than once.
+    RENUT_GLSL_TEMPS_DECL_ONLY=1 is the kill switch: every declaration resolved, as before."""
+    decls = {m.group(1): m.group(2).strip() for m in _TEMP_RESOLVED_RE.finditer(src)}
+    if os.environ.get('RENUT_GLSL_TEMPS_DECL_ONLY', '') == '1':
+        return decls
+    count = {}
+    decl_starts = set()
+    for m in _TEMP_DECL_RE.finditer(src):
+        count[m.group(1)] = count.get(m.group(1), 0) + 1
+        decl_starts.add(m.start(1))
+    mutable = {n for n, c in count.items() if c > 1}
+    for m in _TEMP_WRITE_RE.finditer(src):
+        if m.group(1) and m.start(1) in decl_starts:
+            continue  # the declaration's own initialiser
+        mutable.add(m.group(1) or m.group(2))
+    out_funcs = set(_OUT_BUILTINS) | {m.group(1) for m in _OUT_FUNC_RE.finditer(src)}
+    for m in re.finditer(r'\b(' + '|'.join(map(re.escape, sorted(out_funcs))) + r')\(', src):
+        try:
+            close = matching(src, m.end() - 1, '(', ')')
+        except Unsupported:
+            # an unbalanced call: every temporary after it is taken as written (a fetch through one stays bindless)
+            mutable.update(re.findall(r'(?<![\w.])(_\d+)\b', src[m.end():]))
+            continue
+        # every temporary named in the call: which parameter is the out one is not worked out
+        mutable.update(re.findall(r'(?<![\w.])(_\d+)\b', src[m.end():close]))
+    return {n: e for n, e in decls.items() if n not in mutable}
+
+
 def convert(src, stage, ubo_map, sampler_words='ids'):
     text = src.replace('\r\n', '\n')
     notes = []
@@ -155,7 +217,7 @@ def convert(src, stage, ubo_map, sampler_words='ids'):
     # type texture2DMS": the fetch became 0, the depth of field read depth 0 everywhere and blurred the whole scene);
     # bound, uam emits the multisampled TLDS.LZ form, which it decodes.
     ms_bound = {}  # index expression -> (binding, sampler type)
-    temps = {m.group(1): m.group(2).strip() for m in re.finditer(r'^\s*uint (_\d+) = ([^;]+);', src, re.M)}
+    temps = immutable_uint_temps(src)  # port 596: a temporary written again is not a fixed word
 
     def bind(stype, t_off, s_off, variant=0):
         key = (stype, t_off, s_off, variant)
@@ -164,6 +226,13 @@ def convert(src, stage, ubo_map, sampler_words='ids'):
                 return None
             bindings[key] = len(bindings)
         return f'dk_tex_b{bindings[key]}'
+
+    # ---- storage images (ssasr-nx, 2026-12-01): image bindings 0, 1, ... in (set, binding) order
+    img_re = re.compile(r'^layout\(set = (\d+), binding = (\d+), (\w+)\) uniform ((?:readonly |writeonly |coherent |'
+                        r'restrict |volatile )*)(u|i)?image(2D|3D|2DArray) (\w+);\n', re.M)
+    img_of = {k: i for i, k in enumerate(sorted({(int(m.group(1)), int(m.group(2))) for m in img_re.finditer(text)}))}
+    text = img_re.sub(lambda m: f'layout(binding = {img_of[(int(m.group(1)), int(m.group(2)))]}, {m.group(3)}) uniform '
+                                f'{m.group(4)}{m.group(5) or ""}image{m.group(6)} {m.group(7)};\n', text)
 
     # ---- texture and sampler tables
     textures = {}  # name -> sampler type
@@ -368,8 +437,11 @@ def convert(src, stage, ubo_map, sampler_words='ids'):
         if bad in text:
             raise Unsupported(f'{bad} remains')
 
-    # ---- vertex inputs: uam's GLSL frontend (Mesa's) takes locations 0..15 only; Renut's vertex shaders use up to 22
-    # (TEXCOORD4..10 are 16..22) but at most 16 at once: renumbered in order, the map in the banjo-dk line (vin).
+    # ---- vertex inputs: uam's GLSL frontend (Mesa's) took locations 0..15 only; Renut's vertex shaders use up to 26
+    # (TEXCOORD4..10 are 16..22, POSITION5..8 23..26): renumbered in order, the map in the banjo-dk line (vin).
+    # vivapinata-nx (2026-12-04): uam patch 12 takes 32, Maxwell's generic attributes (plume binds attribs[32]); Viva's
+    # morph-target vertex shaders read 17 or 18 (POSITION0..8 with normal, tangent, binormal, texcoords, colour). A
+    # shader with 17 or more needs a uam with patch 12, on the PC (the cache tool) and in the NRO (runtime compiles).
     vin = []
     if stage == 'vert':
         in_re = re.compile(r'^layout\(location = (\d+)\) in (\w+) (\w+)(\[\d+\])?;', re.M)
@@ -377,7 +449,7 @@ def convert(src, stage, ubo_map, sampler_words='ids'):
         if any(d[3] for d in decls):
             raise Unsupported('vertex input array')
         vin = sorted(int(d[0]) for d in decls)
-        if len(vin) > 16:
+        if len(vin) > max_vertex_inputs():  # port 551: 32 (RENUT_UAM_VERTEX_INPUTS=16: as before)
             raise Unsupported(f'{len(vin)} vertex inputs')
         new_of = {old: i for i, old in enumerate(vin)}
         text = in_re.sub(lambda m: f'layout(location = {new_of[int(m.group(1))]}) in {m.group(2)} {m.group(3)};', text)

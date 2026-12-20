@@ -116,6 +116,9 @@ class XSocket : public XObject {
   int RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* from,
                uint32_t* from_len);
   int SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* to, uint32_t to_len);
+  // kanelynch-nx (2026-12-06, Fragile Alliance's System Link): an offline socket's queued datagram, never waiting
+  // (whatever FIONBIO says); -1 when none is there. The overlapped WSARecvFrom and WSAGetOverlappedResult use it.
+  int RecvFromNoWait(uint8_t* buf, uint32_t buf_len, N_XSOCKADDR_IN* from);
 
   struct packet {
     // These values are in network byte order.

@@ -10,6 +10,11 @@
 # REXGLUE_SWITCH_NVK_SDK pointing at the Mesa Horizon SDK.
 #==========================================================
 include_guard(GLOBAL)
+# dmc_devil-nx (4858b474): this folder, for patch_nacp_utf8.py (rexglue_switch_add_nro).
+set(_REXGLUE_SWITCH_CMAKE_DIR "${CMAKE_CURRENT_LIST_DIR}" CACHE INTERNAL "rexglue switch cmake dir")
+# ssasr-nx (2026-11-25; renut-ultimate): nacptool through rexglue_nacp.cmake, with no shell between (a title with "&").
+option(REXGLUE_NACP_SCRIPT "nacptool through rexglue_nacp.cmake, no shell (a title with an &)" ON)
+option(DMC_NACP_UTF8 "The NRO's title, author and version in UTF-8 (patch_nacp_utf8.py after nacptool)" ON)
 
 set(REXGLUE_SWITCH_NVK_SDK "" CACHE PATH
     "portlibs/switch directory of the Mesa Horizon SDK (static NVK driver)")
@@ -37,7 +42,18 @@ if(NOT REXGLUE_SWITCH_NVK AND NOT TARGET rex::nvk)
     target_link_directories(rexglue_switch_nvk INTERFACE
         "${DEVKITPRO}/portlibs/switch/lib"
         "${DEVKITPRO}/libnx/lib")
-    # No system zstd/zlib (devkitPro switch-zstd/switch-zlib are not installed here): Renut links its own renut_zstd.
+    # renut-ultimate (2026-11-20, port 194; TFU-nx's of 2026-11-12, via S4ep1-nx): libzstd only when the switch-zstd
+    # portlib is installed. Without NVK nothing here needs it (Renut decompresses with its own copy, renut_zstd), and
+    # -lzstd with no library stops the link.
+    if(EXISTS "${DEVKITPRO}/portlibs/switch/lib/libzstd.a")
+        target_link_libraries(rexglue_switch_nvk INTERFACE zstd)
+    endif()
+    # Port 901 (ncaa14-nx, 2026-12-08): libz the same way (only with the switch-zlib portlib): without NVK nothing links
+    # zlib, and a devkitPro without switch-zlib stopped the link at "cannot find -lz". With the portlib it is linked as
+    # before; without it, a link that really needed zlib says "undefined reference" instead of "-lz".
+    if(EXISTS "${DEVKITPRO}/portlibs/switch/lib/libz.a")
+        target_link_libraries(rexglue_switch_nvk INTERFACE z)
+    endif()
     target_link_libraries(rexglue_switch_nvk INTERFACE nx stdc++ m)
     target_link_options(rexglue_switch_nvk INTERFACE -pthread)
 endif()
@@ -94,7 +110,12 @@ if(NOT TARGET rexglue_switch_startup)
         "LINKER:--wrap=nvFenceWait,--wrap=nvGpuChannelKickoff,--wrap=nvMapCreate"
         "LINKER:--wrap=nvAddressSpaceAllocFixed,--wrap=nvioctlNvhostAsGpu_MapBufferEx"
         "LINKER:--wrap=armDCacheClean,--wrap=nwindowQueueBuffer,--wrap=bqDequeueBuffer"
-        "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask")
+        # renut-ultimate (2026-11-16, port 145): async present (switch_perf.cpp, banjo_async_present).
+        "LINKER:--wrap=nwindowDequeueBuffer"
+        "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask"
+        # blur-nx (2026-11-23, the boot crash): deko3d's aborts write rex_crash.log and leave a record on the stack
+        # (switch_perf.cpp, __wrap_diagAbortWithResult).
+        "LINKER:--wrap=diagAbortWithResult")
 endif()
 
 function(rexglue_switch_configure_target target_name)
@@ -142,6 +163,75 @@ function(rexglue_switch_configure_target target_name)
         $<TARGET_PROPERTY:imgui,INTERFACE_INCLUDE_DIRECTORIES>)
 endfunction()
 
+#----------------------------------------------------------
+# street12-nx (2026-11-28; the original Street12-NX's SDK, nx-mod/rexglue-sdk-nx's rexglue_switch_link_module, adapted
+# to the base's static module registry of port 334): a game's other guest modules (a manifest's [[modules]]) in the
+# NRO. Elsewhere each is a shared library that kernel_state.cpp loads by name and enters through ReXModule_Register and
+# ReXModule_GetImageInfo; an NRO has no dlopen and every module exports those same two names, so each module (a static
+# archive here: REXGLUE_MODULE_LIBRARY_TYPE) is:
+#   1. merged into one relocatable object with ld -r --force-group-allocation (COMDAT groups resolved inside the module,
+#      or the final link could keep another copy of a group whose symbols step 2 made local);
+#   2. given local hidden symbols by objcopy --localize-hidden (modules build with hidden visibility), so modules and
+#      the title cannot clash on sub_* or helper names, and its two entry points renamed after the module;
+#   3. registered under its library name by a generated source (RexSwitchRegisterStaticModule, sdk/src/core/
+#      dynlib_switch.cpp), so DynamicLibrary::Load finds it as on the PC.
+# A hook of a function in such a module must be compiled into the module's own target (its symbols are local after 2).
+#----------------------------------------------------------
+# Port 691: REXGLUE_SWITCH_LINK_MODULES (ON) is the switch. OFF: the modules stay SHARED libraries and nothing here runs, as
+# before (an NRO cannot load them: a game with a second module needs this ON). A game without other modules: no effect.
+# renut-ultimate (2026-12-10, the merge of port 691): OFF by default, the base's rule for what can break another game:
+# a game that links its own modules (dmc_devil-nx) would link them twice with it ON. A game with a second module turns
+# it ON in its own CMake call (Street12-NX does).
+option(REXGLUE_SWITCH_LINK_MODULES "A game's other guest modules are linked into the NRO (ld -r, local symbols, registered by name)" OFF)
+if(REXGLUE_SWITCH_LINK_MODULES)
+    set(REXGLUE_MODULE_LIBRARY_TYPE STATIC CACHE STRING "Library type of a game's other guest modules (the Switch: STATIC, linked into the NRO)")
+endif()
+function(rexglue_switch_link_module target_name)
+    if(NOT REXGLUE_SWITCH_LINK_MODULES)
+        return()
+    endif()
+    cmake_parse_arguments(ARG "" "HOST" "" ${ARGN})
+    if(NOT ARG_HOST)
+        message(FATAL_ERROR "rexglue_switch_link_module: ${target_name} needs HOST (the title target)")
+    endif()
+    find_program(REXGLUE_SWITCH_LD aarch64-none-elf-ld HINTS "${DEVKITPRO}/devkitA64/bin" NO_DEFAULT_PATH REQUIRED)
+    find_program(REXGLUE_SWITCH_OBJCOPY aarch64-none-elf-objcopy HINTS "${DEVKITPRO}/devkitA64/bin" NO_DEFAULT_PATH
+                 REQUIRED)
+    string(MAKE_C_IDENTIFIER "${target_name}" _id)
+    set(_dir "${CMAKE_CURRENT_BINARY_DIR}/rexglue_modules")
+    set(_merged "${_dir}/${target_name}.merged.o")
+    set(_object "${_dir}/${target_name}.o")
+    set(_register "${_dir}/${target_name}_register.cpp")
+    file(MAKE_DIRECTORY "${_dir}")
+    add_custom_command(OUTPUT "${_object}"
+        COMMAND "${REXGLUE_SWITCH_LD}" -r --force-group-allocation
+            --whole-archive "$<TARGET_FILE:${target_name}>" --no-whole-archive -o "${_merged}"
+        COMMAND "${REXGLUE_SWITCH_OBJCOPY}" --localize-hidden
+            --redefine-sym "ReXModule_Register=ReXModule_Register_${_id}"
+            --redefine-sym "ReXModule_GetImageInfo=ReXModule_GetImageInfo_${_id}"
+            "${_merged}" "${_object}"
+        DEPENDS ${target_name}
+        COMMENT "Linking guest module ${target_name} into the NRO"
+        VERBATIM)
+    file(CONFIGURE OUTPUT "${_register}" @ONLY CONTENT [=[
+// Generated by rexglue_switch_link_module (sdk/cmake/rexglue_switch.cmake): guest module @target_name@, linked into the
+// NRO. Its two entry points were renamed by objcopy; only their addresses are taken here.
+extern "C" void ReXModule_Register_@_id@();
+extern "C" void ReXModule_GetImageInfo_@_id@();
+extern "C" void RexSwitchRegisterStaticModule(const char* name, void* register_fn, void* image_info_fn);
+namespace {
+const bool kRegistered = (RexSwitchRegisterStaticModule("@target_name@",
+                                                        reinterpret_cast<void*>(&ReXModule_Register_@_id@),
+                                                        reinterpret_cast<void*>(&ReXModule_GetImageInfo_@_id@)),
+                          true);
+}  // namespace
+]=])
+    set_source_files_properties("${_object}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+    # The title may be declared after its modules (dll_targets.cmake is included first).
+    cmake_language(EVAL CODE
+        "cmake_language(DEFER CALL target_sources ${ARG_HOST} PRIVATE \"${_object}\" \"${_register}\")")
+endfunction()
+
 function(rexglue_switch_add_nro target_name)
     cmake_parse_arguments(ARG "" "NAME;AUTHOR;VERSION;ICON" "" ${ARGN})
     if(NOT ARG_NAME)
@@ -168,11 +258,45 @@ function(rexglue_switch_add_nro target_name)
     set(_dir "$<TARGET_FILE_DIR:${target_name}>")
     # fc4-nx (2026-11-12, hw26): crt0's branch to the exception entry must not need a veneer (x16 lost).
     find_program(REXGLUE_NM NAMES aarch64-none-elf-nm HINTS "${DEVKITPRO}/devkitA64/bin" NO_DEFAULT_PATH REQUIRED)
+    # dmc_devil-nx (4858b474): nacptool.exe gets its arguments in the Windows ANSI code page, so a title or author
+    # outside ASCII (the port's author name) reached the NACP as other bytes. The three strings go to a UTF-8 file here and
+    # patch_nacp_utf8.py writes them after nacptool; ASCII strings leave nacptool's file as it is. DMC_NACP_UTF8 OFF, or
+    # no Python: nacptool's bytes alone, as before.
+    set(_nacp_patch_cmd)
+    if(DMC_NACP_UTF8)
+        set(_nacp_meta "${CMAKE_CURRENT_BINARY_DIR}/${target_name}_nacp_meta.txt")
+        file(WRITE "${_nacp_meta}" "${ARG_NAME}\n${ARG_AUTHOR}\n${ARG_VERSION}\n")
+        set(_nacp_py "${Python3_EXECUTABLE}")
+        if(NOT _nacp_py)
+            find_package(Python3 COMPONENTS Interpreter QUIET)
+            set(_nacp_py "${Python3_EXECUTABLE}")
+        endif()
+        if(_nacp_py)
+            set(_nacp_patch_cmd COMMAND "${_nacp_py}" -I "${_REXGLUE_SWITCH_CMAKE_DIR}/patch_nacp_utf8.py"
+                "${_dir}/${target_name}.nacp" "${_nacp_meta}")
+        else()
+            message(STATUS "rexglue: no Python found: ${target_name}.nacp keeps nacptool's bytes (DMC_NACP_UTF8)")
+        endif()
+    endif()
+    # ssasr-nx (2026-11-25): nacptool through rexglue_nacp.cmake (no shell), the title's "&" as __AMP__: cmd.exe split
+    # "Sonic & SEGA All-Stars Racing" at the "&" in the POST_BUILD line. renut-ultimate: REXGLUE_NACP_SCRIPT OFF, the
+    # direct call as before (the same nacptool arguments for a title without "&").
+    if(REXGLUE_NACP_SCRIPT)
+        string(REPLACE "&" "__AMP__" _nacp_name "${ARG_NAME}")
+        set(_nacp_create_cmd COMMAND "${CMAKE_COMMAND}" "-DNACPTOOL=${REXGLUE_NACPTOOL}" "-DNAME=${_nacp_name}"
+            "-DAUTHOR=${ARG_AUTHOR}" "-DVERSION=${ARG_VERSION}" "-DOUT=${_dir}/${target_name}.nacp"
+            -P "${_REXGLUE_SWITCH_CMAKE_DIR}/rexglue_nacp.cmake")
+    else()
+        set(_nacp_create_cmd COMMAND "${REXGLUE_NACPTOOL}" --create "${ARG_NAME}" "${ARG_AUTHOR}" "${ARG_VERSION}"
+            "${_dir}/${target_name}.nacp")
+    endif()
     add_custom_command(TARGET ${target_name} POST_BUILD
         COMMAND "${CMAKE_COMMAND}" "-DNM=${REXGLUE_NM}" "-DELF=$<TARGET_FILE:${target_name}>"
             -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/rexglue_switch_entry_check.cmake"
         COMMAND "${REXGLUE_NACPTOOL}" --create "${ARG_NAME}" "${ARG_AUTHOR}" "${ARG_VERSION}"
             "${_dir}/${target_name}.nacp"
+        ${_nacp_create_cmd}
+        ${_nacp_patch_cmd}
         COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:${target_name}>"
             "${_dir}/${target_name}.stripped.elf"
         COMMAND "${CMAKE_STRIP}" --strip-all "${_dir}/${target_name}.stripped.elf"

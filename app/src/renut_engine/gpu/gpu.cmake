@@ -44,6 +44,7 @@ enable_language(C)
 set(RENUT_ZSTD_LIB_DIR "${RENUT_XENOS_RECOMP_DIR}/thirdparty/zstd/lib")
 file(GLOB renut_zstd_sources
     "${RENUT_ZSTD_LIB_DIR}/common/*.c"
+    "${RENUT_ZSTD_LIB_DIR}/compress/*.c"   # S4ep2-XBLA-nx: the frame captures compress their files (s4ep2_frame_capture)
     "${RENUT_ZSTD_LIB_DIR}/decompress/*.c")
 add_library(renut_zstd STATIC ${renut_zstd_sources})
 target_include_directories(renut_zstd PUBLIC "${RENUT_ZSTD_LIB_DIR}")
@@ -79,6 +80,10 @@ endif()
 function(renut_host_shader TARGET STEM PROFILE)
     set(src "${RENUT_GPU_DIR}/shaders/host/${STEM}.hlsl")
     file(GLOB host_includes "${RENUT_GPU_DIR}/shaders/host/*.hlsli")
+    # ilomilo-nx (2026-11-25): further arguments name the .hlsl files the shader includes (its variants).
+    foreach(included IN LISTS ARGN)
+        list(APPEND host_includes "${RENUT_GPU_DIR}/shaders/host/${included}")
+    endforeach()
 
     set(formats spirv)
     if(WIN32)
@@ -112,12 +117,27 @@ function(renut_host_shader TARGET STEM PROFILE)
     if(BANJO_DEKO3D_HOST_SHADERS)
         set(out "${RENUT_GPU_GEN_DIR}/host_shaders/${STEM}.deko3d.h")
         set(tool "${CMAKE_SOURCE_DIR}/../tools/deko3d_host_shader.py")
+        # pgr4-nx (2026-12-11): shaders/host/<stem>.deko3d.glsl, when there is one, is the deko3d form (hand-written for
+        # uam: bound textures, dk_h2op's packed halves) in place of the HLSL's chain.
+        set(glsl_args "")
+        set(glsl_src "${RENUT_GPU_DIR}/shaders/host/${STEM}.deko3d.glsl")
+        if(EXISTS "${glsl_src}")
+            set(glsl_args --glsl "${glsl_src}")
+        else()
+            set(glsl_src "")
+        endif()
+        # pgr4-nx (2026-12-11): the push's textures as bound ones (render/bound_textures.h; tools/deko3d_host_shader.py
+        # bind_push_textures): their draws bind them.
+        if(STEM IN_LIST RENUT_DEKO3D_BOUND_HOST_SHADERS)
+            list(APPEND glsl_args --bound)
+        endif()
         add_custom_command(
             OUTPUT "${out}"
             COMMAND ${CMAKE_COMMAND} -E make_directory "${RENUT_GPU_GEN_DIR}/host_shaders"
             COMMAND "${PYTHON_EXECUTABLE}" "${tool}" --dxc ${RENUT_DXC} --spirv-cross "${BANJO_DEKO3D_SPIRV_CROSS}"
                     --uam "${BANJO_DEKO3D_UAM}" --profile ${PROFILE} --stem ${STEM} --src "${src}" --out "${out}"
-            DEPENDS "${src}" ${host_includes} "${tool}" "${CMAKE_SOURCE_DIR}/../tools/deko3d_glsl.py"
+                    ${glsl_args}
+            DEPENDS "${src}" ${host_includes} "${tool}" "${CMAKE_SOURCE_DIR}/../tools/deko3d_glsl.py" ${glsl_src}
             COMMENT "Compiling host shader ${STEM}.hlsl (${PROFILE}, deko3d)"
             VERBATIM)
         target_sources(${TARGET} PRIVATE "${out}")
@@ -223,7 +243,11 @@ function(renut_xenos_shader_cache TARGET)
         ${early_alpha_commands}
         COMMAND ${early_alpha_env} "${recomp_exe}" "${RENUT_SHADER_DUMP_DIR}" "${cache_cpp}"
                 "${RENUT_SHADER_COMMON_DIR}/shader_common.h"
-        DEPENDS renut_xenos_recomp "${recomp_exe}" "${RENUT_SHADER_COMMON_DIR}/shader_common.h"
+        # ssasr-nx (2026-11-25): the translator's executable, not its ExternalProject target. The target is BUILD_ALWAYS,
+        # so its stamp was new at every build and every PC build translated every shader again (Katamari's 195 in
+        # seconds; this game's 6,745 in 15 minutes). The ordering stays (add_dependencies below); a changed translator
+        # still relinks recomp_exe (BUILD_BYPRODUCTS), which reruns this.
+        DEPENDS "${recomp_exe}" "${RENUT_SHADER_COMMON_DIR}/shader_common.h"
                 "${CMAKE_SOURCE_DIR}/cmake/collect_captured_shaders.cmake"
                 ${dump_outputs} ${shader_inputs} ${captured_inputs} ${early_alpha_depends}
         COMMENT "Recompiling Xenos shaders (RENUT_RECOMP) from ${RENUT_SHADER_DUMP_DIR}"
@@ -231,6 +255,7 @@ function(renut_xenos_shader_cache TARGET)
 
     # 3. Compile into the executable.
     add_custom_target(renut_shader_cache_gen DEPENDS "${cache_cpp}")
+    add_dependencies(renut_shader_cache_gen renut_xenos_recomp)  # ssasr-nx: the translator is built first
     add_dependencies(${TARGET} renut_shader_cache_gen)
     target_sources(${TARGET} PRIVATE "${cache_cpp}")
     # The generated file is large and only holds byte arrays.
@@ -273,12 +298,14 @@ function(renut_gpu_setup TARGET)
         ${RENUT_GPU_DIR}/render/draw.cpp
         ${RENUT_GPU_DIR}/render/cpu_read_watch.cpp # fc4-nx (2026-11-10, diagnostic)
         ${RENUT_GPU_DIR}/render/edram_transfer.cpp # fc4-nx (2026-11-10, banjo_renut_color_to_depth)
+        ${RENUT_GPU_DIR}/render/fetch_filters.cpp  # renut-ultimate (2026-11-16, port 145): tw2de_nx's
         ${RENUT_GPU_DIR}/render/format.cpp
         ${RENUT_GPU_DIR}/render/graphics_options.cpp
         ${RENUT_GPU_DIR}/render/pipeline.cpp
         ${RENUT_GPU_DIR}/render/shader_library.cpp
         ${RENUT_GPU_DIR}/render/smaa.cpp  # banjo-nx (2026-10-21)
         ${RENUT_GPU_DIR}/render/ui_scale.cpp  # banjo-nx (2026-10-21, internal resolution)
+        ${RENUT_GPU_DIR}/render/fxaa.cpp  # pgr4-nx (2026-12-11, FXAA: renut_aa_handheld / _docked)
         ${RENUT_GPU_DIR}/render/surfaces.cpp
         ${RENUT_GPU_DIR}/render/texture_layout.cpp
         ${RENUT_GPU_DIR}/render/textures.cpp
@@ -295,7 +322,14 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} depth_resolve_float_ps ps_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_depth_resolve_float_ps)
     renut_host_shader(${TARGET} texture_mip_ps ps_6_0)
     renut_host_shader(${TARGET} resolve_copy_ps ps_6_0)  # banjo-nx (2026-10-18)
+    renut_host_shader(${TARGET} stencil_from_colour_ps ps_6_0)  # port 550 (fnxf_xiii-2): renut_edram_stencil
+    renut_host_shader(${TARGET} resolve_ms2_ps ps_6_0)  # port 752 (Project G.E.C.K.): renut_ms_resolve_draw
+    renut_host_shader(${TARGET} resolve_ms4_ps ps_6_0)
     renut_host_shader(${TARGET} view_fp10_encode_ps ps_6_0)  # halo3-nx (2026-11-03)
+    renut_host_shader(${TARGET} view_fp10_encode_1x_ps ps_6_0)  # asura-nx (asura_renut_view_sync_32bpp)
+    renut_host_shader(${TARGET} view_fp10_decode_ps ps_6_0)  # asura-nx: 32bpp <-> 7e3 / 8888 <-> 2101010 EDRAM views
+    renut_host_shader(${TARGET} view_fp10_decode_m0_ps ps_6_0)  # asura-nx
+    renut_host_shader(${TARGET} s4ep2_view_bits_ps ps_6_0)  # S4ep2-XBLA-nx: 32_FLOAT views (s4ep2_view_sync_32float)
     # blur-nx (2026-11-10/11, port 76; its keys 216 and 220): a multisampled view resolved from the 1x target of its
     # sample grid; one EDRAM view written into another (edram_inherit.hlsli, four sample forms).
     renut_host_shader(${TARGET} sample_grid_resolve_ps ps_6_0)
@@ -304,7 +338,14 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} edram_inherit_dst_ms_ps ps_6_0)
     renut_host_shader(${TARGET} edram_inherit_ms_ms_ps ps_6_0)
     renut_host_shader(${TARGET} resolve_clamp_ps ps_6_0)  # sasrt-nx (2026-10-20): 16-bit fixed-point resolves
+    renut_host_shader(${TARGET} resolve_clamp_scaled_ps ps_6_0)  # asura-nx (asura_renut_fixed16_bias)
+    renut_host_shader(${TARGET} s4ep2_resolve_7e3_ps ps_6_0)  # S4ep2-XBLA-nx (s4ep2_resolve_clamp_7e3)
     renut_host_shader(${TARGET} depth_restore_ps ps_6_0)  # sasrt-nx (2026-10-20): the EDRAM depth restore
+    # pgr4-nx (2026-12-11, SMAA cheaper at the same quality): on the deko3d back end these read the push's textures as
+    # BOUND ones (render/bound_textures.h: every draw of them binds the push's slots, render/smaa.cpp's Draw and
+    # render/fxaa.cpp): uam's short texture forms, 15-18 % fewer instructions, the same samples.
+    set(RENUT_DEKO3D_BOUND_HOST_SHADERS smaa_edge_ps smaa_edge_quad_ps smaa_edge_quad_rows_ps smaa_weights_ps smaa_weights_high_ps smaa_blend_ps
+        fxaa_ps fxaa_inplace_ps fxaa_upscale_ps smaa_upscale_ps fxaa_mark_ps)
     # banjo-nx (2026-10-21, banjo_renut_smaa): SMAA 1x (render/smaa.cpp; app/thirdparty/smaa, MIT).
     renut_host_shader(${TARGET} smaa_vs vs_6_0)
     renut_host_shader(${TARGET} smaa_edge_ps ps_6_0)
@@ -312,20 +353,42 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} smaa_weights_high_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_blend_ps ps_6_0)
     renut_host_shader(${TARGET} smaa_edge_ref_ps ps_6_0)
+    renut_host_shader(${TARGET} smaa_edge_quad_ps ps_6_0)  # sasrt-nx (2026-12-03, sasrt_gpu_smaa_quad_edges)
+    renut_host_shader(${TARGET} smaa_edge_quad_rows_ps ps_6_0)  # pgr3-nx (2026-12-15, pgr3_gpu_smaa_quad_rows)
+    renut_host_shader(${TARGET} smaa_edge_quad_verify_ps ps_6_0)  # sasrt-nx (2026-12-03, its diagnostic)
     # banjo-nx (2026-10-21, internal resolution): the 3D image scaled to the display's resolution (render/ui_scale.cpp).
     renut_host_shader(${TARGET} ui_upscale_ps ps_6_0)
     renut_host_shader(${TARGET} ui_upscale_bicubic_ps ps_6_0)
-    # fc4-nx (2026-11-12, hw24): the FSR 1-style upscale (banjo_renut_upscale_filter 2).
-    renut_host_shader(${TARGET} ui_upscale_easu_ps ps_6_0)
-    renut_host_shader(${TARGET} ui_upscale_rcas_ps ps_6_0)
-    renut_host_shader(${TARGET} ui_upscale_easu_lite_ps ps_6_0)  # hw25: filter 2, one pass
+    # the user (2026-12-18): MAKO Scaler (banjo_renut_upscale_filter 6; github.com/eugeniosegala/MAKO, GPL-3.0-or-later)
+    renut_host_shader(${TARGET} ui_upscale_mako_ps ps_6_0)
+    # (the user, 2026-12-18: its fast form, renut_mako_fast; on deko3d shaders/host/ui_upscale_mako_fast_ps.deko3d.glsl)
+    renut_host_shader(${TARGET} ui_upscale_mako_fast_ps ps_6_0)
+    # (its FP16 sum, renut_mako_fp16: on deko3d shaders/host/ui_upscale_mako_fp16_ps.deko3d.glsl, uam patch 19's TEXS.F16)
+    renut_host_shader(${TARGET} ui_upscale_mako_fp16_ps ps_6_0 ui_upscale_mako_fast_ps.hlsl)
+    renut_host_shader(${TARGET} fxaa_upscale_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fxaa_fused)
+    renut_host_shader(${TARGET} smaa_upscale_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_smaa_fused)
+    # pgr4-nx (2026-12-11): FXAA (render/fxaa.cpp; fxaa.hlsli, two forms) and FSR 1's two passes (render/ui_scale.cpp,
+    # banjo_renut_upscale_filter 2; shaders/host/ffx: AMD's FidelityFX headers, MIT).
+    renut_host_shader(${TARGET} fxaa_ps ps_6_0)
+    renut_host_shader(${TARGET} fxaa_inplace_ps ps_6_0)
+    renut_host_shader(${TARGET} fsr_easu_ps ps_6_0 ffx/ffx_a.h ffx/ffx_fsr1.h)
+    renut_host_shader(${TARGET} fsr_rcas_ps ps_6_0 ffx/ffx_a.h ffx/ffx_fsr1.h)
+    renut_host_shader(${TARGET} fsr_flat_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fsr_masked)
+    renut_host_shader(${TARGET} fxaa_mark_ps ps_6_0)  # pgr4-nx (2026-12-11, renut_fxaa_copy 4)
     renut_host_shader(${TARGET} ui_depth_upscale_ps ps_6_0)
     renut_host_shader(${TARGET} color_to_depth_ps ps_6_0)  # fc4-nx (2026-11-10, banjo_renut_color_to_depth)
-    renut_host_shader(${TARGET} rectangle_list_gs gs_6_0)
-    renut_host_shader(${TARGET} point_sprite_gs gs_6_0)
+    # Port 576: the geometry shaders read renut_interpolators.h (RENUT_INTERPOLATOR_TANGENT1), as XenosRecomp does.
+    renut_host_shader(${TARGET} rectangle_list_gs gs_6_0 ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
+    renut_host_shader(${TARGET} point_sprite_gs gs_6_0 ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
+    # ilomilo-nx (2026-11-25, ilomilo_renut_gs_no_clip): the two without the clip distance.
+    renut_host_shader(${TARGET} rectangle_list_noclip_gs gs_6_0 rectangle_list_gs.hlsl ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
+    renut_host_shader(${TARGET} point_sprite_noclip_gs gs_6_0 point_sprite_gs.hlsl ../../../../../thirdparty/reblue-XenosRecomp/XenosRecomp/renut_interpolators.h)
     renut_host_shader(${TARGET} stream_convert_cs cs_6_0)
     renut_host_shader(${TARGET} fetch_copy_cs cs_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_fetch_copy_compute)
     renut_host_shader(${TARGET} texel_readback_cs cs_6_0)  # sasrt-nx (2026-11-08, sasrt_gpu_texel_readback_compute)
+    renut_host_shader(${TARGET} rcp_table_cs cs_6_0)  # ssasr-nx (2026-12-01): the GPU's reciprocals (pass rcptab)
+    renut_host_shader(${TARGET} rcp_mantissa_cs cs_6_0)  # ssasr-nx (2026-12-01): its reciprocal model (preshader)
+    renut_host_shader(${TARGET} present_lut_cs cs_6_0)  # ssasr-nx (2026-12-01): the scan-out by the compute engine
     renut_host_shader(${TARGET} target_readback_cs cs_6_0)
 
     renut_xenos_shader_cache(${TARGET})

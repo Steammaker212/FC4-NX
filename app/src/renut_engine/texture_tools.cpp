@@ -48,6 +48,16 @@ REXCVAR_DEFINE_BOOL(dump_textures_raw, false, "Nuts&Bolts/Graphics",
 	"and record the fetch constant in _index.csv. Diagnostic aid for textures "
 	"that come out wrong; costs disk, so leave it off for normal dumping.");
 
+// Port 702 (Street12-NX v0.91.0, 2026-12-05, GPL-3.0): two fixes of the texture replacement's placement (this file is not in the
+// base's build list; a port that builds it, as Street12-NX does, has them). (1) the replacement is put at the allocation's own
+// physical address: a system heap address from 0xE0000000 is one 4 KB page further on in physical memory (resolveGpuAddress,
+// d3d::CpuToGpuAddress); the bare mask wrote it into the page before the allocation (someone else's) and pointed the fetch
+// there (FIFA's glyphs came out as garbage). (2) the base level's rows at the fetch's own pitch (Renut reads a linear level a
+// row of blocks every pitch / block width blocks), not the SDK layout's row pitch, which came out four times that (a 32x32
+// DXT5 glyph drew as strips). false: both as before.
+REXCVAR_DEFINE_BOOL(replace_textures_placement_fix, true, "Nuts&Bolts/Graphics",
+	"Texture replacement: the replacement at the allocation's own physical address (system heap past 0xE0000000: one page "
+	"further) and its base level's rows at the fetch's pitch. false: as before");
 REXCVAR_DEFINE_BOOL(replace_textures, false, "Nuts&Bolts/Graphics",
 	"Replace textures at bind time from the packs named by texture_packs. A "
 	"file named <hash>.dds overrides the texture whose dump has that hash. The "
@@ -632,7 +642,12 @@ bool applyReplacement(uint32_t* fetchWords, xenos::xe_gpu_texture_fetch_t& fetch
 		return false;
 	}
 
-	const uint32_t physicalAddress = allocation & 0x1FFFFFFF;
+	const bool placement_fix = REXCVAR_GET(replace_textures_placement_fix);  // port 702
+	const uint32_t physicalAddress = placement_fix ? resolveGpuAddress(allocation) : (allocation & 0x1FFFFFFF);
+	if (placement_fix && !physicalRangeIsSane(physicalAddress, uint32_t(std::min<uint64_t>(totalBytes, kMaxTextureBytes + 1)))) {
+		RNUT_ERROR("texture replace: {} bytes at {:08X} are outside physical memory", totalBytes, physicalAddress);
+		return false;
+	}
 
 	uint8_t* destBase = memory->TranslatePhysical<uint8_t*>(physicalAddress);
 	std::memset(destBase, 0, static_cast<size_t>(totalBytes));
@@ -651,8 +666,13 @@ bool applyReplacement(uint32_t* fetchWords, xenos::xe_gpu_texture_fetch_t& fetch
 		uint8_t* levelData =
 			level == 0 ? destBase : destBase + baseBytes + layout.mip_offsets_bytes[level];
 
+		// Port 702: the base level's rows at the fetch's own pitch (the rows of blocks pitchTexels / block width apart).
+		const size_t rowStride = (placement_fix && level == 0)
+			? std::min<size_t>(size_t(pitchTexels / formatInfo->block_width) * bytesPerBlock,
+				size_t(levelLayout.row_pitch_bytes))  // never past the room the layout counted
+			: size_t(levelLayout.row_pitch_bytes);
 		for (uint32_t y = 0; y < blocksHigh; ++y) {
-			std::memcpy(levelData + size_t(y) * levelLayout.row_pitch_bytes,
+			std::memcpy(levelData + size_t(y) * rowStride,
 				source.data.data() + size_t(y) * rowBytes, rowBytes);
 		}
 	}

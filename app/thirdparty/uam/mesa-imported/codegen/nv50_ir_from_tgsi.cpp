@@ -593,6 +593,7 @@ nv50_ir::DataType Instruction::inferSrcType() const
    case TGSI_OPCODE_UDIV:
    case TGSI_OPCODE_UMOD:
    case TGSI_OPCODE_UMAD:
+   case TGSI_OPCODE_H2OP: // pgr4-nx patch 1
    case TGSI_OPCODE_UMUL:
    case TGSI_OPCODE_UMUL_HI:
    case TGSI_OPCODE_UMAX:
@@ -1188,6 +1189,13 @@ bool Source::scanSource()
       }
    }
    tgsi_parse_free(&parse);
+
+   // Base port 612 (uam patch 14, 2026-12-09): every float multiply of the shader in the Xenos' rule, 0 times anything is
+   // 0 (infinity and NaN too): MUL, MAD, FMA, DP2-4, LRP and DST get dnz, which Maxwell's FMUL / FFMA carry as their FMZ
+   // mode at no cost (Gallium Nine's TGSI_PROPERTY_MUL_ZERO_WINS). XenosRecomp then writes plain products for deko3d. A
+   // shader without inf or NaN operands is unchanged. Banjo flag 536870912: IEEE products, as before.
+   if (!(nv50_ir_get_banjo_flags() & 536870912u))
+      info->io.mul_zero_wins = true;
 
    if (indirectTempArrays.size()) {
       int tempBase = 0;
@@ -3615,6 +3623,37 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
          geni->subOp = NV50_IR_SUBOP_SHFL_IDX;
       }
       break;
+   case TGSI_OPCODE_H2OP: {
+      // pgr4-nx patch 1 (packed half precision): dk_h2op(ctl, a, b, c). ctl must be an immediate: bits 0-15 are
+      // OP_H2's subOp (NV50_IR_SUBOP_H2_*), 16 saturate, 17 FTZ (HADD2/HSET2) or FMZ mode 1 (HMUL2/HFMA2),
+      // 18 FMZ mode 2 (HMUL2/HFMA2).
+      if (tgsi.getSrc(0).getFile() != TGSI_FILE_IMMEDIATE) {
+         ERROR("dk_h2op: ctl is not a constant\n");
+         return false;
+      }
+      const uint32_t ctl = tgsi.getSrc(0).getValueU32(0, info);
+      const unsigned kind = NV50_IR_SUBOP_H2_KIND(ctl);
+      if ((ctl >> 19) || ((ctl & NV50_IR_SUBOP_H2_PACK) && ctl != NV50_IR_SUBOP_H2_PACK) ||
+          (kind == 2 && (NV50_IR_SUBOP_H2_ABSA(ctl) || NV50_IR_SUBOP_H2_ABSB(ctl))) ||
+          (kind != 2 && kind != 3 && (ctl & 0x3c00)) || (kind == 3 && (ctl & 0x70000))) {
+         ERROR("dk_h2op: ctl 0x%x is not a valid combination\n", ctl);
+         return false;
+      }
+      FOR_EACH_DST_ENABLED_CHANNEL(0, c, tgsi) {
+         geni = new_Instruction(func, OP_H2, TYPE_U32);
+         geni->setDef(0, dst0[c]);
+         geni->setSrc(0, fetchSrc(1, c));
+         geni->setSrc(1, fetchSrc(2, c));
+         if (kind == 2)
+            geni->setSrc(2, fetchSrc(3, c));
+         geni->subOp = ctl & 0xffff;
+         geni->saturate = (ctl >> 16) & 1;
+         geni->ftz = (ctl >> 17) & 1;
+         geni->dnz = (ctl >> 18) & 1;
+         insert(geni);
+      }
+      break;
+   }
    case TGSI_OPCODE_CLOCK:
       // Stick the 32-bit clock into the high dword of the logical result.
       if (!tgsi.getDst(0).isMasked(0))

@@ -295,6 +295,9 @@ constexpr u32 kDeviceOffsetStreamStrides = 12904;      // SetStreamSource, u8[16
 constexpr u32 kDeviceOffsetTextures = 12920;           // SetTexture, [kTextureFetchSlots] [0x3100]
 constexpr u32 kDeviceOffsetPixelShader = 13068;        // SetPixelShader [0x3194]
 constexpr u32 kDeviceOffsetVertexShader = 13072;       // SetVertexShader [0x3198]
+// renut-ultimate (2026-11-14, port 138; blur-nx's #55): CDevice's viewport floats (x, y, width, height), which D3D
+// clamps a clear to. fc4-nx: Far Cry 4's (the SA2/FC4 layout; katamari-nx 0x3160, N&B 0x3170).
+constexpr u32 kDeviceOffsetViewport = 0x3168;
 // In m_TessellatorPacket, which holds registers 0x2280 on: VGT_HOS_CNTL
 // (tessellation mode in bits 0-1: 0 discrete, 1 continuous, 2 adaptive) and
 // the float VGT_HOS_MAX_TESS_LEVEL / VGT_HOS_MIN_TESS_LEVEL.

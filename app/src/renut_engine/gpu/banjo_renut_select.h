@@ -7,6 +7,7 @@
 // Renut's side, renut_native_sub_X, when Renut's renderer is chosen.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include <rex/hook.h>
@@ -24,6 +25,42 @@ inline bool Active() {
   const int8_t a = detail::g_active;
   return a ? a > 0 : detail::LatchActive();
 }
+
+// fable2-nx (2026-11-25, the emulated GPU's refresh rate of 0 and the game stopping after the intro): with Renut's
+// renderer not chosen a hook calls the game's original (__imp__sub_X). The generated originals of hooked functions do
+// not save and restore the non-volatile registers (the __savegprlr / __restgprlr calls are left out, their callers
+// keep them), yet the generated caller of a hooked function reads them back after the call as the hook left them. So
+// the original's own use of r14-r31 / f14-f31 leaked into its caller: CDevice::Initialize (sub_82BA0220) left r29 = 16
+// in sub_82B69978, which then copied the refresh rate from 16 + 20 instead of XGetVideoMode's answer. The fallback
+// keeps them, as the PowerPC ABI promises a caller.
+struct PreservedNonVolatiles {
+  PPCContext& ctx;
+  PPCRegister gpr[18];
+  PPCRegister fpr[18];
+  explicit PreservedNonVolatiles(PPCContext& c) : ctx(c) {
+    const PPCRegister* g = &ctx.r14;
+    const PPCRegister* f = &ctx.f14;
+    for (int i = 0; i < 18; ++i) {
+      gpr[i] = g[i];
+      fpr[i] = f[i];
+    }
+  }
+  ~PreservedNonVolatiles() {
+    PPCRegister* g = &ctx.r14;
+    PPCRegister* f = &ctx.f14;
+    for (int i = 0; i < 18; ++i) {
+      g[i] = gpr[i];
+      f[i] = fpr[i];
+    }
+  }
+};
+static_assert(offsetof(PPCContext, r31) - offsetof(PPCContext, r14) == 17 * sizeof(PPCRegister));
+static_assert(offsetof(PPCContext, f31) - offsetof(PPCContext, f14) == 17 * sizeof(PPCRegister));
+
+#if defined(RENUT_HOOK_BISECT)
+// Port 746: whether the keys renut_hooks_off / renut_hooks_only leave this hook on (banjo_renut_select.cpp).
+bool HookEnabled(const char *name);
+#endif
 
 }  // namespace banjo::renut_gpu
 
@@ -47,14 +84,27 @@ inline bool Active() {
 #define BANJO_RENUT_HOOK_RAW(subroutine) \
   [[maybe_unused]] static void banjo_renut_raw_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)
 #else
+// Port 746 (the idea is Project G.E.C.K.'s; written anew): which hook breaks a new game. A build with RENUT_HOOK_BISECT
+// (CMake, OFF) reads renut_hooks_off and renut_hooks_only ("sub_XXXXXXXX,sub_YYYYYYYY"): a hook named in the first, or
+// not in the second when that is set, runs the game's own function. Nothing of it is in any other build.
+#if defined(RENUT_HOOK_BISECT)
+#define BANJO_RENUT_HOOK_RUNS(subroutine)                                              \
+  ([] {                                                                                \
+    static const bool on = ::banjo::renut_gpu::HookEnabled(#subroutine);               \
+    return on;                                                                         \
+  }() && ::banjo::renut_gpu::Active())
+#else
+#define BANJO_RENUT_HOOK_RUNS(subroutine) (::banjo::renut_gpu::Active())
+#endif
 // Renut's hook at an address banjo-nx does not hook.
 #define BANJO_RENUT_HOOK(subroutine, function)                                         \
   REX_EXTERN(__imp__##subroutine);                                                     \
   extern "C" REX_FUNC(subroutine) {                                                    \
-    if (::banjo::renut_gpu::Active()) {                                                \
+    if (BANJO_RENUT_HOOK_RUNS(subroutine)) {                                           \
       ::rex::ppc::HostToGuestFunction<function>(ctx, base);                            \
       return;                                                                          \
     }                                                                                  \
+    ::banjo::renut_gpu::PreservedNonVolatiles banjo_keep_(ctx);                        \
     __imp__##subroutine(ctx, base);                                                    \
   }
 
@@ -69,10 +119,11 @@ inline bool Active() {
   REX_EXTERN(__imp__##subroutine);                                                     \
   static void banjo_renut_raw_##subroutine(PPCContext& ctx, uint8_t* base);            \
   extern "C" REX_FUNC(subroutine) {                                                    \
-    if (::banjo::renut_gpu::Active()) {                                                \
+    if (BANJO_RENUT_HOOK_RUNS(subroutine)) {                                           \
       banjo_renut_raw_##subroutine(ctx, base);                                         \
       return;                                                                          \
     }                                                                                  \
+    ::banjo::renut_gpu::PreservedNonVolatiles banjo_keep_(ctx);                        \
     __imp__##subroutine(ctx, base);                                                    \
   }                                                                                    \
   static void banjo_renut_raw_##subroutine([[maybe_unused]] PPCContext& __restrict ctx, uint8_t* base)

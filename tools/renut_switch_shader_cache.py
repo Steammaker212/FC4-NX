@@ -25,6 +25,22 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
+# Port 981 (rr6-nx's sync, 2026-12-19): the .incbin path relative to app/ (the build gives the assembler -I <app>, in
+# app/cmake/banjo_renut_gpu.cmake), so a Switch build on another machine finds the package; before, the absolute path of
+# the machine that made it (D:/...) broke a build on the second PC. RENUT_INCBIN_RELATIVE=0: absolute, as before; a path on
+# another drive than app/ stays absolute.
+def incbin_path(path, root=ROOT):
+    path = os.path.abspath(path)
+    if os.environ.get('RENUT_INCBIN_RELATIVE', '1') != '0':
+        try:
+            rel = os.path.relpath(path, os.path.join(root, 'app'))
+        except ValueError:
+            rel = None
+        if rel and not os.path.isabs(rel):
+            return rel.replace('\\', '/')
+    return path.replace('\\', '/')
+
+
 def numbers(line):
     return [int(v, 0) for v in re.findall(r'0x[0-9A-Fa-f]+|\d+', line)]
 
@@ -100,14 +116,21 @@ def main():
     m = re.search(r'const uint8_t g_compressedSpirvCache\[\]\s*=\s*\{(.*?)\};', text, re.S)
     if not m:
         sys.exit('renut_switch_shader_cache: no g_compressedSpirvCache in the PC shader cache')
-    blob = bytes(int(v) for v in m.group(1).replace('\n', '').split(',') if v.strip())
+    # renut-ultimate (2026-11-20, port 194; TFU-nx's): XenosRecomp writes the blobs to files and the source takes them
+    # with #embed (13,000 shaders as number lists made a 400 MB source); read the file it names (the PC build's own path
+    # on this machine). A list (BANJO_SHADER_CACHE_LIST=1) is read as before.
+    embed = re.search(r'#embed\s+"([^"]+)"', m.group(1))
+    if embed:
+        blob = open(embed.group(1), 'rb').read()
+    else:
+        blob = bytes(int(v) for v in m.group(1).replace('\n', '').split(',') if v.strip())
     size = re.search(r'const size_t g_spirvCacheCompressedSize\s*=\s*(\d+)', text)
     if not size or int(size.group(1)) != len(blob):
         sys.exit('renut_switch_shader_cache: the SPIR-V array and its size disagree')
     blob_path = os.path.join(out_dir, 'spirv_cache.zst')
     open(blob_path + '.tmp', 'wb').write(blob)
     os.replace(blob_path + '.tmp', blob_path)
-    incbin = blob_path.replace('\\', '/')
+    incbin = incbin_path(blob_path)
     asm = ('// banjo-nx: the compressed SPIR-V, embedded by the assembler (sha-256 ' +
            hashlib.sha256(blob).hexdigest()[:16] + ', ' + str(len(blob)) + ' bytes).\n'
            '__asm__(".section .rodata.banjo_renut_spirv,\\"a\\"\\n"\n'

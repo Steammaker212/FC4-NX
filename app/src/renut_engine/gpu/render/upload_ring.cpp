@@ -2,6 +2,7 @@
  * @file    gpu/render/upload_ring.cpp
  */
 #include "renut_engine/gpu/render/upload_ring.h"
+#include "renut_engine/gpu/render/upload_ring_sizes.h"  // port 506
 
 #include <algorithm>
 #include <cstring>
@@ -31,6 +32,12 @@ bool HeapRoomShort() {
 #endif
 }
 constexpr uint32_t kShortHeapTrimResets = 30;
+// fable2-nx (2026-11-19, the GPU's MMU fault at the page below a chunk): each chunk's first bytes stay unused. A vertex
+// shader read its fetch data at a small negative offset from the window (the chunk's start, bound as storage binding
+// 15): inside a chunk that reads the bytes before, but the draw whose data was a fresh chunk's first allocation read
+// the page below the chunk, which nothing maps: MMU fault, the queue lost (deko3d.log, 2026-11-19 22:12: the fault at
+// 0x5_499BF000, the window of the first unfinished draw at 0x5_499C0000).
+constexpr uint64_t kChunkGuard = 64ull << 10;
 }  // namespace
 
 bool UploadRing::Init(plume::RenderDevice *device, const char *name, bool constant_sets, bool host_cached) {
@@ -41,21 +48,56 @@ bool UploadRing::Init(plume::RenderDevice *device, const char *name, bool consta
   ++s_resets_;  // banjo-nx (2026-10-23, batch 6): its chunks go
   chunks_.clear();
   current_ = 0;
-  offset_ = 0;
+  offset_ = kChunkGuard;  // fable2-nx (2026-11-19)
   return AddChunk(kChunkSize);
 }
 
 bool UploadRing::AddChunk(uint64_t min_size) {
-  const uint64_t size = std::max(kChunkSize, min_size);
   // Guest shaders on Vulkan read their constants with vk::RawBufferLoad from
   // these allocations: CONSTANT is what gives plume's Vulkan buffer a device
   // address (see AddressableBufferFlags).
-  auto buffer = device_->createBuffer(plume::RenderBufferDesc::UploadBuffer(
-      size, plume::RenderBufferFlag::CONSTANT | plume::RenderBufferFlag::VERTEX |
-                plume::RenderBufferFlag::INDEX | plume::RenderBufferFlag::DEVICE_ADDRESSABLE |
-                (host_cached_ ? plume::RenderBufferFlag::HOST_CACHED : plume::RenderBufferFlag::NONE)));
+  const auto flags = plume::RenderBufferFlag::CONSTANT | plume::RenderBufferFlag::VERTEX |
+                     plume::RenderBufferFlag::INDEX | plume::RenderBufferFlag::DEVICE_ADDRESSABLE |
+                     (host_cached_ ? plume::RenderBufferFlag::HOST_CACHED : plume::RenderBufferFlag::NONE);
+  auto try_create = [&](uint64_t bytes) {
+    return device_->createBuffer(plume::RenderBufferDesc::UploadBuffer(bytes, flags));
+  };
+  uint64_t size = std::max(kChunkSize, min_size);
+  // Port 506's test (dmc_upload_ring_fail_inject): this chunk's full-size tries refused, as a driver short of memory
+  // would, so the reclaim and the smaller sizes run.
+  const bool inject = fail_inject_ && ++chunks_tried_ % fail_inject_ == 0;
+  const uint64_t full = size;
+  auto try_sized = [&](uint64_t bytes) {
+    return inject && bytes == full ? std::unique_ptr<plume::RenderBuffer>() : try_create(bytes);
+  };
+  auto buffer = try_sized(size);
+  // Port 506 (dmc_devil-nx v1.0.1, 546fed5; dmc_upload_ring_reclaim, the callback set only when on): GPU memory
+  // reclaimed and the chunk tried again, then smaller chunks (8 MB, 4 MB, the request rounded up to 1 MB, the request:
+  // never less than it). Without the callback: one try, as before.
+  if (!buffer && reclaim_fn_) {
+    reclaim_fn_();
+    buffer = try_sized(size);
+    if (!buffer && size > min_size) {
+      uint64_t smaller[4];
+      const size_t count = UploadChunkFallbacks(size, min_size, smaller);  // upload_ring_sizes.h (tested)
+      for (size_t i = 0; i < count && !buffer; ++i) {
+        if (auto next = try_sized(smaller[i])) {
+          size = smaller[i];
+          buffer = std::move(next);
+        }
+      }
+    }
+  }
+  if (inject && buffer) {
+    static uint32_t injected = 0;
+    if (injected++ < 8)
+      RGPU_INFO("Upload ring '{}': dmc_upload_ring_fail_inject: the {}-byte chunk refused, {} bytes made after the "
+                "reclaim", name_, full, size);
+  }
   if (!buffer) {
-    RGPU_ERROR("Upload ring '{}': createBuffer({} bytes) failed", name_, size);
+    static uint32_t logged = 0;
+    if (logged++ < 16)
+      RGPU_ERROR("Upload ring '{}': createBuffer({} bytes, at least {}) failed", name_, size, min_size);
     return false;
   }
   void *mapped = buffer->map();
@@ -109,9 +151,13 @@ void UploadRing::Reset() {
     window_resets_ = 0;
   }
   current_ = 0;
-  offset_ = 0;
+  offset_ = kChunkGuard;  // fable2-nx (2026-11-19)
+  // Port 453 (2026-11-30; found by the review of the day's ports): from the guard on. Nothing is ever written below
+  // kChunkGuard (every chunk's allocations start there), so once a chunk's first publish has cleaned [0, kChunkGuard)
+  // (a new chunk's written / published start at 0) its lines stay clean: publishing it again each frame cleaned 64 KB
+  // (1,024 lines) a chunk for nothing and counted it as published data. The GPU reads the same bytes.
   for (Chunk &chunk : chunks_)
-    chunk.written = chunk.published = 0;
+    chunk.written = chunk.published = kChunkGuard;
 }
 
 void UploadRing::Publish() {
@@ -171,10 +217,10 @@ UploadAllocation UploadRing::Allocate(uint64_t size, uint64_t alignment) {
       return out;
     }
     // Next chunk, growing the ring if this frame outgrew every existing one.
-    if (current_ + 1 >= chunks_.size() && !AddChunk(size))
+    if (current_ + 1 >= chunks_.size() && !AddChunk(size + kChunkGuard))
       return out;
     ++current_;
-    offset_ = 0;
+    offset_ = kChunkGuard;  // fable2-nx (2026-11-19)
   }
 }
 
@@ -199,10 +245,10 @@ UploadAllocation UploadRing::AllocateWithRoom(uint64_t size, uint64_t room, uint
       chunk.written = offset_;
       return out;
     }
-    if (current_ + 1 >= chunks_.size() && !AddChunk(room))
+    if (current_ + 1 >= chunks_.size() && !AddChunk(room + kChunkGuard))
       return out;
     ++current_;
-    offset_ = 0;
+    offset_ = kChunkGuard;  // fable2-nx (2026-11-19)
   }
 }
 

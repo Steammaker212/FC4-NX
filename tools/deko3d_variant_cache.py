@@ -18,6 +18,7 @@ NRO and adds what it compiles itself. Game data: the build tree and the SD card 
 """
 import argparse
 import concurrent.futures
+import hashlib  # port 722
 import json
 import os
 import re
@@ -27,12 +28,44 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-UAM = os.path.join(ROOT, 'out', 'deko3d_tools', 'uam-build', 'uam.exe')
-TAG = b'uam110-sw8-bnx4\0'  # banjo_renut_deko3d.cpp kCacheTag (16 bytes with its terminator)
+NO_HALVES = True  # ssasr-nx (2026-11-30): --no-census-halves; port 461: the base's default (--census-halves adds them)
+BATCH_OFF = False  # ssasr-nx (2026-12-01): --census-batch-off
+UAM = os.path.join(ROOT, 'out', 'deko3d_tools', 'uam-build', 'uam' + ('.exe' if os.name == 'nt' else ''))  # port 637
+TAG = b'uam110-sw8-bnx7\0'  # banjo_renut_deko3d.cpp kCacheTag (16 bytes with its terminator) (bnx5: port 521, uam patch 9; bnx6: port 535, uam patch 10; bnx7: port 612, uam patch 14)
 DEFINE_RE = re.compile(r'#define SPIRV_CROSS_CONSTANT_ID_(\d+) (\S+)')
 
 
+def _fnv_lib():
+    """ssasr-nx (2026-11-30): out/fnv1a64.dll (tools/fnv1a64.c, built here with clang when it is not there) does the
+    same hash 80 times faster; without it, the loop below."""
+    import ctypes
+    dll = os.path.join(ROOT, 'out', 'fnv1a64.dll')
+    if not os.path.isfile(dll):
+        clang = 'C:/devkitPro/msys2/clang64/bin/clang.exe'
+        if os.path.isfile(clang):
+            import subprocess
+            subprocess.run([clang, '-O2', '-shared', os.path.join(ROOT, 'tools', 'fnv1a64.c'), '-o', dll],
+                           capture_output=True)
+    if not os.path.isfile(dll):
+        return None
+    try:
+        lib = ctypes.CDLL(dll)
+    except OSError:
+        return None
+    lib.fnv1a64.restype = ctypes.c_uint64
+    lib.fnv1a64.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    return lib
+
+
+_FNV = None
+
+
 def fnv1a64(data):
+    global _FNV
+    if _FNV is None:
+        _FNV = _fnv_lib() or False
+    if _FNV:
+        return _FNV.fnv1a64(bytes(data), len(data))
     h = 0xcbf29ce484222325
     for b in data:
         h ^= b
@@ -69,19 +102,40 @@ def variant_text(glsl, defines):
     return glsl[:nl + 1] + defines + glsl[nl + 1:]
 
 
+import threading
+
+THREAD_DIRS = {}
+THREAD_LOCK = threading.Lock()
+
+def get_thread_dir():
+    tid = threading.get_ident()
+    with THREAD_LOCK:
+        if tid not in THREAD_DIRS:
+            base = os.environ.get('TEMP') or tempfile.gettempdir()
+            td = os.path.join(base, f'uam_worker_{os.getpid()}_{tid}')  # renut-ultimate: per process too
+            os.makedirs(td, exist_ok=True)
+            THREAD_DIRS[tid] = td
+        return THREAD_DIRS[tid]
+
+
 def compile_one(item):
     key, stage, text = item
     if callable(text):
         text = text()
-    with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, 'v.glsl')
-        out = os.path.join(tmp, 'v.dksh')
-        with open(src, 'wb') as f:
-            f.write(text)
-        r = subprocess.run([UAM, '-s', stage, '-o', out, src], capture_output=True, text=True)
-        if r.returncode != 0 or not os.path.isfile(out):
-            return key, None, (r.stdout + r.stderr).strip()[:300]
-        return key, open(out, 'rb').read(), ''
+    tmp = get_thread_dir()
+    src = os.path.join(tmp, 'v.glsl')
+    out = os.path.join(tmp, 'v.dksh')
+    try:
+        if os.path.isfile(out):
+            os.remove(out)
+    except OSError:
+        pass
+    with open(src, 'wb') as f:
+        f.write(text)
+    r = subprocess.run([UAM, '-s', stage, '-o', out, src], capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.isfile(out):
+        return key, None, (r.stdout + r.stderr).strip()[:300]
+    return key, open(out, 'rb').read(), ''
 
 
 def read_cache(path):
@@ -89,20 +143,70 @@ def read_cache(path):
     if not path or not os.path.isfile(path):
         return entries
     data = open(path, 'rb').read()
-    if data[:4] != b'BDKC' or data[8:24] != TAG:
+    version = struct.unpack_from('<I', data, 4)[0] if len(data) >= 24 else 0
+    if data[:4] != b'BDKC' or data[8:24] != TAG or version not in (1, 2):
         print(f'deko3d_variant_cache: {path} is another compiler\'s cache: not merged')
         return entries
     # As LoadCache (banjo_renut_deko3d.cpp): records up to the first that is not whole (its size past the end, or its
     # data not a DKSH: an append the console did not finish).
-    at = 24
+    # ssasr-nx (2026-12-02): version 2 (a zstd dictionary after the head; a record's data a DKSH or a zstd frame made
+    # against it): the frames unpacked here, so the entries are DKSH either way.
+    at, zdict = 24, None
+    if version == 2:
+        dsz = struct.unpack_from('<I', data, 24)[0]
+        zdict = zstd_dict(data[28:28 + dsz])
+        at = 28 + dsz
     while at + 16 <= len(data):
         key, size = struct.unpack_from('<QI', data, at)
-        if size < 64 or at + 12 + size > len(data) or data[at + 12:at + 16] != b'DKSH':
+        body = data[at + 12:at + 12 + size]
+        if at + 12 + size > len(data) or not ((body[:4] == b'DKSH' and size >= 64) or
+                                               (body[:4] == ZSTD_MAGIC and size >= 16 and zdict is not None)):
             print(f'deko3d_variant_cache: {path}: {len(data) - at} bytes after the last whole record left out')
             break
-        entries[key] = data[at + 12:at + 12 + size]
+        entries[key] = body if body[:4] == b'DKSH' else zstd_unpack(body, zdict)
         at += 12 + size
     return entries
+
+
+# ssasr-nx (2026-12-02; the user: "Add dictionary-compressed shader caches"): the version 2 cache's frames (Python 3.14's
+# compression.zstd; banjo_renut_deko3d.cpp kZstdMagic).
+ZSTD_MAGIC = bytes.fromhex('28b52ffd')
+
+
+def zstd_dict(content):
+    from compression import zstd
+    return zstd.ZstdDict(bytes(content))
+
+
+def zstd_unpack(frame, zdict):
+    from compression import zstd
+    return zstd.decompress(frame, zstd_dict=zdict)
+
+
+def write_cache(path, entries, dict_bytes=None, level=19, jobs=8):
+    """The cache file (LoadCache's form): version 1 (raw records), or with dict_bytes version 2: the dictionary after
+    the head, each record one zstd frame made against it at `level` (raw where the frame would not be smaller)."""
+    keys = sorted(entries)
+    if dict_bytes is None:
+        out = bytearray(b'BDKC' + struct.pack('<I', 1) + TAG)
+        for key in keys:
+            out += struct.pack('<QI', key, len(entries[key])) + entries[key]
+    else:
+        from compression import zstd
+        zdict = zstd.ZstdDict(bytes(dict_bytes))
+
+        def pack(key):
+            frame = zstd.compress(entries[key], level=level, zstd_dict=zdict)
+            return frame if len(frame) < len(entries[key]) else entries[key]
+        with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
+            bodies = list(ex.map(pack, keys))
+        out = bytearray(b'BDKC' + struct.pack('<I', 2) + TAG + struct.pack('<I', len(dict_bytes)) + bytes(dict_bytes))
+        for key, body in zip(keys, bodies):
+            out += struct.pack('<QI', key, len(body)) + body
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    open(path + '.tmp', 'wb').write(out)
+    os.replace(path + '.tmp', path)
+    return len(out)
 
 
 # render/pipeline.cpp: ListHeader (magic "RNPL", version 3 or 4, key size, streams), then records (u32 size, the key
@@ -117,8 +221,20 @@ def read_cache(path):
 # bytes on, from 192: every specialised variant it made since the GPU rounds had 926, 932-944 from the next word, and
 # the console compiled the ones it drew; checked against the console's list 1109b: 208 holds the plain-fetch masks).
 # Version 7: sasrt_words[20] (constants 950-957 from [12]-[15], 958-973 from [16]-[19]).
-LIST_KEY_SIZES = {3: 184, 4: 192, 5: 216, 6: 264, 7: 296}
+# ssasr-nx (2026-11-30): version 8, sasrt_words[34]: [20]-[27] fetch constants 8-15's conversion words and 3D / cube
+# exponents (constants 1300 + r, 1316 + r, 1332 + r; ssasr_gpu_fetch_conversion_hi), [28]-[33] the scale codes of fetch
+# constants 0-15 (1350-1355; ssasr_gpu_fetch_scale_spec); [34] the pixel shader's constant 1360 (bit 0: pass sizert's
+# off half), [35] 0; then bound_fetch_words[16] (the vertex shader's 1361 + k: pass vfetch) and fetch_types_hi[12] (its
+# 1384-1395, the types + 1 of bound fetches 4-15).
+# Port 461 (2026-12-01, the ultimate base): version 9 is that layout (472 bytes), and fetch_types_hi[0]-[4] (fetches 4-8)
+# are port 419's constants 980-984, [5]-[11] (fetches 9-15) 1389-1395. A version 8 list is either port 419's (320 bytes:
+# fetch_types_hi[5] at 296 and a pad, after twenty sasrt_words) or ssasr-nx's own (472 bytes, version 9's layout).
+LIST_KEY_SIZES = {3: 184, 4: 192, 5: 216, 6: 264, 7: 296, 9: 472}
+LIST_V8_SIZES = (320, 472)  # port 419's, ssasr-nx's
+OFF_V8_FETCH_TYPES_HI = 296  # port 419's version 8
 OFF_SASRT_WORDS = 212
+OFF_BOUND_WORDS = OFF_SASRT_WORDS + 36 * 4
+OFF_TYPES_HI = OFF_BOUND_WORDS + 16 * 4
 LIST_KEY_SIZE = 184
 OFF_BOOL_MASK, OFF_BOOL_VALUES, OFF_BLEND_SKIP, OFF_OUTPUT_TRIM, OFF_ALPHA_FUNC = 108, 140, 172, 176, 180
 OFF_FETCH_TYPES, OFF_TESS_KIND, OFF_FETCH_PAD = 188, 204, 208
@@ -213,6 +329,23 @@ def stage_spec(prefix, spec, vs_text, ps_text, ps_present=True):
     return out
 
 
+def generic_drops(cid):
+    """port 253 (rr6-nx, 2026-11-22): the constants plume_deko3d's genericDrops leaves out of a stage's generic
+    variant (the bools, 900, 901, 903-906, 909, 920-923, 929): keep the two lists the same."""
+    return 1000 <= cid <= 1255 or cid in (900, 901, 903, 904, 905, 906, 909, 929) or 920 <= cid <= 923
+
+
+# Port 986 (spacemarine-nx's pull request 4, BanhMi93P; reworked): plume's wider generic variant (genericDropsWideOnly,
+# renut_deko3d_generic_drops_wide): these constants dropped too. Keep the two lists the same. With --generic each
+# pipeline's wide generic variant is made beside its classic one (nothing made before is left out), so a cache holds the
+# generic variant the runtime asks for first. RENUT_GENERIC_DROPS_WIDE=0: the classic ones only, as before.
+GENERIC_WIDE = os.environ.get('RENUT_GENERIC_DROPS_WIDE', '1') != '0'
+
+
+def generic_drops_wide(cid):
+    return generic_drops(cid) or cid == 926 or 932 <= cid <= 944 or 950 <= cid <= 973 or 1300 <= cid <= 1355 or cid == 1403
+
+
 # 2026-10-18: alpha functions (constant 903 = function + 1) assumed for a list pipeline that records none (a version 3
 # list, or a record converted from one): 8 (no alpha test) and 7 (>=, the alpha-to-coverage test at 0.5), the two the
 # Ryujinx runs saw 161 of 164 times, and 5 (>, 103 of the 183 variants run 47 compiled during play); the console builds
@@ -222,6 +355,21 @@ ALPHA_GUESS = (8, 7, 5)
 
 # sasrt-nx (2026-11-08, the third GPU round): the pixel shaders sasrt_gpu_gpr_cap(_filter) compile with constant 910 = 1
 GPR_CAP_PS = {'364C9BF8579CE602', 'F646B7A8A3A7218B', '92D1F7E40EBB8E86', '9041AFF62011FC58'}
+
+
+def round_vs_specs(prefix, specs):
+    """banjo-nx (2026-11-20, --round-guess): a vertex shader's variant from a list record made before the GPU rounds as
+    the draws key it now: the memory fetches' byte-order words 937 / 939 (render/draw.cpp SasrtSpecWordsOf) at the two
+    values N&B's console and Ryujinx runs asked for (0x200000 / 0x800 for its vertex buffers, 0x80000000 for both), and
+    the vertex epilogue word 932 at 7 beside --sasrt-guess's 5. A shader that declares none of them keeps one variant."""
+    for s in specs:
+        yield s
+        if ROUND_GUESS and prefix == 'vs' and 937 not in s:
+            for b937, b939 in ((0x200000, 0x800), (0x80000000, 0x80000000)):
+                g = {**s, 937: b937, 939: b939}
+                yield g
+                if g.get(932) == 5:
+                    yield {**g, 932: 7}
 
 
 def sasrt_guess(hashes, spec):
@@ -241,14 +389,148 @@ def sasrt_guess(hashes, spec):
     return g
 
 
-def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
+# dmc_devil-nx (517b4928, DMC-11: "Both spec and generic tail carry 924/925/927"): the generic pipeline a specialised key
+# draws with until its own is built (render/pipeline.cpp GetPipelineSlow) is the key with its bools, alpha function, fetch
+# types, tess kind, fetch pad and spec words cleared, but its reserved word kept and, with asura_renut_generic_keeps_clamps
+# (off by default since port 390), sasrt_words[7] bits 28-31 and 16 (and 24-27 with dmc_renut_target_wide_alpha). Build()
+# so gives it 924, 925 / 927,
+# 929 and 990 as the specialised key's, which the tail below has none of: the console compiled those generic variants as
+# it went. Each such generic is made too, beside the base's tail (nothing the tool made before is left out), and 927 has
+# Build()'s value (2 for asura-nx's fixed16 bit 16; 1 before). DMC_VARIANT_GENERIC_TARGETS=0: as before;
+# DMC_VARIANT_GENERIC_CLAMPS=1: for a game that turns asura_renut_generic_keeps_clamps on (port 390: off by default, so
+# the clamped generics are left out unless asked for; they were made by default before).
+GENERIC_TARGETS = os.environ.get('DMC_VARIANT_GENERIC_TARGETS', '1') != '0'
+GENERIC_KEPT7 = 0xFF010000 if os.environ.get('DMC_VARIANT_GENERIC_CLAMPS', '0') == '1' else 0
+
+
+def target_bias_927(sw7):
+    """render/pipeline.cpp Build()'s constant 927 beside 925 (blur_renut_target_bias_rgb, on): 2 with asura-nx's fixed16
+    bit (sasrt_words[7] bit 16), 1 | the wide-alpha targets << 4 (bits 24-27, dmc_renut_target_wide_alpha), else 1."""
+    if sw7 & 0x10000:
+        return 2
+    if sw7 & 0x0F000000:
+        return 1 | (((sw7 >> 24) & 0xF) << 4)
+    return 1
+
+
+def generic_of(tail, ps, reserved, no_clip, sw7, kept7=None):
+    """The generic pipeline's constants (GetPipelineSlow), from the tail (900, 901 and the flags) and what it keeps."""
+    kept = sw7 & (GENERIC_KEPT7 if kept7 is None else kept7)
+    g = dict(tail)
+    if ps and (reserved >> 4) & 0xF:
+        g[924] = (reserved >> 4) & 0xF
+    if ps and reserved >> 8:
+        g[925] = reserved >> 8
+        g[927] = target_bias_927(kept)
+    if ps and kept >> 28:
+        g[990] = kept >> 28
+    if no_clip:
+        g[929] = 0
+    return g
+
+
+# pgr3-nx (2026-12-15, pgr3_gpu_raw_vertex_inputs): the raw vertex inputs' constants (1430 + location, 1470 + n) come from the vertex layout,
+# not from the pipeline's key: render/pipeline.cpp AddRawVertexInputs, here from a list record's layout. A list recorded by a build from before
+# the packed vertex elements has other layouts, so only the lists named with --raw-inputs are asked, and what they say of a vertex shader goes to
+# every pipeline that has it (a shader is drawn with one or two layouts).
+RAW_FORMATS = {'R32_FLOAT': (1, 1), 'R32G32_FLOAT': (2, 2), 'R32G32B32_FLOAT': (3, 3), 'R32G32B32A32_FLOAT': (4, 4), 'R16G16_FLOAT': (5, 1),
+               'R16G16_UNORM': (6, 1), 'R16G16_SNORM': (7, 1), 'R16G16_SSCALED': (8, 1), 'R16G16_USCALED': (9, 1), 'R16G16B16A16_FLOAT': (10, 2),
+               'R16G16B16A16_UNORM': (11, 2), 'R16G16B16A16_SNORM': (12, 2), 'R16G16B16A16_SSCALED': (13, 2), 'R16G16B16A16_USCALED': (14, 2),
+               'R8G8B8A8_UNORM': (15, 1), 'R8G8B8A8_SNORM': (16, 1), 'R8G8B8A8_SSCALED': (17, 1), 'R8G8B8A8_USCALED': (18, 1), 'B8G8R8A8_UNORM': (19, 1),
+               'R10G10B10A2_UNORM_VERTEX': (20, 1), 'R10G10B10A2_SNORM_VERTEX': (21, 1)}
+RAW_STREAMS = 16
+
+
+def render_formats():
+    """plume's RenderFormat: number -> name"""
+    text = open(os.path.join(ROOT, 'app', 'thirdparty', 'plume', 'plume_render_interface_types.h'), encoding='utf-8').read()
+    body = re.search(r'enum class RenderFormat \{(.*?)\};', text, re.S).group(1)
+    body = re.sub(r'//[^\n]*', '', body)
+    return dict(enumerate(n.strip() for n in body.split(',') if n.strip()))
+
+
+def raw_constants(locations, strides, elements, names):
+    """AddRawVertexInputs: {constant: value}, empty where the elements stay as they are. elements: (location, format, slot, offset)"""
+    found, parts = [], [0] * RAW_STREAMS
+    for location, fmt, slot, offset in elements:
+        if slot >= RAW_STREAMS or location >= 32 or len(found) >= 32 or location not in locations:
+            continue
+        number, words = RAW_FORMATS.get(names.get(fmt), (0, 0))
+        word = offset // 4
+        if not number or offset & 3 or (word + words) * 4 > strides[slot] or word + words > 32:
+            return {}
+        for w in range(word, word + words):
+            parts[slot] |= 1 << (w // 4)
+        found.append((location, number, slot, word))
+    raw, first = 0, []
+    for p in parts:
+        first.append(raw)
+        raw += bin(p).count('1')
+    if raw >= len(found) or raw > 8 or len(locations) + raw > 32:
+        return {}
+    out = {}
+    for location, number, slot, word in found:
+        attribute = first[slot] + bin(parts[slot] & ((1 << (word // 4)) - 1)).count('1')
+        out[1430 + location] = 0x80000000 | number | (attribute * 4 + (word & 3)) << 8
+    n = 0
+    for slot, p in enumerate(parts):
+        for part in range(32):
+            if p >> part & 1:
+                out[1470 + n] = 0x80000000 | min(4, strides[slot] // 4 - part * 4) << 16 | slot << 8 | part
+                n += 1
+    return out
+
+
+def read_raw_inputs(path, glsl_dir):
+    """{vertex shader: [its raw constants, one dict a layout]} from a list's records"""
+    data = open(path, 'rb').read()
+    magic, _, key_size, _ = struct.unpack_from('<4sIII', data, 0)
+    if magic != b'RNPL':
+        sys.exit(f'deko3d_variant_cache: {path}: not a pipeline list')
+    names, out, locations, at = render_formats(), {}, {}, 16
+    while at + 4 <= len(data):
+        (size,) = struct.unpack_from('<I', data, at)
+        at += 4
+        end = at + size
+        if end > len(data) or size < key_size + RAW_STREAMS * 5 + 4:
+            break
+        vs = f"{struct.unpack_from('<Q', data, at)[0]:016X}"
+        p = at + key_size
+        strides = []
+        for _ in range(RAW_STREAMS):
+            strides.append(struct.unpack_from('<I', data, p + 1)[0] if data[p] else 0)
+            p += 5
+        (count,) = struct.unpack_from('<I', data, p)
+        p += 4
+        elements = []
+        for _ in range(count):
+            p += 1 + data[p] + 4  # (the name and its index)
+            location, fmt, slot, offset = struct.unpack_from('<4I', data, p)
+            p += 16
+            elements.append((location, fmt, slot, offset))
+        at = end
+        if vs not in locations:
+            f = os.path.join(glsl_dir, f'vs_{vs}.glsl')
+            text = open(f, encoding='utf-8').read() if os.path.exists(f) else ''
+            locations[vs] = {int(n) for n in re.findall(r'const uint g_rv(\d+) = ', text)}
+        if locations[vs]:
+            raw = raw_constants(locations[vs], strides, elements, names)
+            if raw not in out.setdefault(vs, []):
+                out[vs].append(raw)
+    return out
+
+
+def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS, primary_only=False):
     """blend_skip_on: keep the keys' blend skip (constant 900); off (Renut's renderer since package 30,
     banjo_renut_blend_skip) the pipelines are built without it, whatever the list recorded. alpha_guess: the
-    alpha functions (903 values) also made for a pipeline with a pixel shader whose record has none."""
+    alpha functions (903 values) also made for a pipeline with a pixel shader whose record has none. primary_only
+    (ssasr-nx, 2026-12-02, tools/deko3d_variant_predict.py): each record's own pipeline only (what the configuration
+    that wrote the list asked for), none of the A/B halves or guesses added after it."""
     data = open(path, 'rb').read()
     magic, version, key_size, streams = struct.unpack_from('<4sIII', data, 0)
-    if magic != b'RNPL' or LIST_KEY_SIZES.get(version) != key_size:
+    if magic != b'RNPL' or not (LIST_KEY_SIZES.get(version) == key_size or (version == 8 and key_size in LIST_V8_SIZES)):
         sys.exit(f'deko3d_variant_cache: {path}: not a version 3, 4 or 5 pipeline list ({magic}, {version}, {key_size})')
+    full = key_size >= 472  # port 461: ssasr-nx's words (version 9, or ssasr-nx's own version 8)
     at = 16
     out = []
     while at + 4 <= len(data):
@@ -263,8 +545,13 @@ def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
         alpha_func = struct.unpack_from('<I', data, at + OFF_ALPHA_FUNC)[0] if version >= 4 else 0
         fetch_types = struct.unpack_from('<4I', data, at + OFF_FETCH_TYPES) if version >= 5 else (0, 0, 0, 0)
         tess_kind = struct.unpack_from('<I', data, at + OFF_TESS_KIND)[0] if version >= 5 else 0
-        sw = struct.unpack_from('<20I', data, at + OFF_SASRT_WORDS) if version >= 7 else (
-            struct.unpack_from('<12I', data, at + OFF_SASRT_WORDS) + (0,) * 8 if version >= 6 else (0,) * 20)  # sasrt-nx
+        sw = struct.unpack_from('<36I', data, at + OFF_SASRT_WORDS) if full else (
+            struct.unpack_from('<20I', data, at + OFF_SASRT_WORDS) + (0,) * 16 if version >= 7 else (
+                struct.unpack_from('<12I', data, at + OFF_SASRT_WORDS) + (0,) * 24 if version >= 6 else (0,) * 36))
+        # ssasr-nx (2026-11-30, the shader census): the vertex shader's bound fetches (pass vfetch)
+        bound = struct.unpack_from('<16I', data, at + OFF_BOUND_WORDS) if full else (0,) * 16
+        types_hi = struct.unpack_from('<12I', data, at + OFF_TYPES_HI) if full else (
+            struct.unpack_from('<5I', data, at + OFF_V8_FETCH_TYPES_HI) + (0,) * 7 if version == 8 else (0,) * 12)
         # sasrt-nx (2026-11-08, sasrt_gpu_plain_fetches): the key's word after tess_kind (fetch_pad), constant 926
         plain = struct.unpack_from('<I', data, at + OFF_FETCH_PAD)[0] if version >= 5 else 0
         # sasrt-nx (2026-11-08, sasrt_gpu_clip_spec): the key's reserved word (after alpha_func), bit 3 clear: the draw
@@ -273,6 +560,8 @@ def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
         no_clip = vs != 0 and not (reserved & 8)
         per_instance, rect_list, point_sprite = struct.unpack_from('<III', data, at + OFF_PER_INSTANCE)
         depth_control, stencil_ref_mask = struct.unpack_from('<II', data, at + OFF_DEPTH_CONTROL)
+        fetch_types = struct.unpack_from('<4I', data, at + OFF_FETCH_TYPES) if version >= 5 else (0, 0, 0, 0)
+        tess_kind = struct.unpack_from('<I', data, at + OFF_TESS_KIND)[0] if version >= 5 else 0
         at += size
         tail = {FLAG_TESS: per_instance, FLAG_GS: rect_list | point_sprite,
                 FLAG_DEPTH_WRITES: depth_writes(depth_control, stencil_ref_mask)}
@@ -288,6 +577,10 @@ def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
         for k in range(4):
             if fetch_types[k]:
                 spec[920 + k] = fetch_types[k]
+        # port 419 (sleeping-dogs-nx's 9 slots): fetches 4-8, constants 980-984 (port 461: types_hi[0]-[4])
+        for k in range(5):
+            if types_hi[k]:
+                spec[980 + k] = types_hi[k]
         # sasrt-nx (2026-11-08, the third GPU round; render/draw.cpp SasrtSpecWordsOf): the vertex epilogue (932), the
         # memory fetches' byte order (937-939), the pixel shader's 3D fetches (934-936)
         if sw[0] and vs:
@@ -325,14 +618,74 @@ def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
                     spec[958 + r] = e3
                 if ec & 0x80:
                     spec[966 + r] = ec
+            # ssasr-nx (2026-11-30, ssasr_gpu_fetch_conversion_hi): fetch constants 8-15 likewise
+            for r in range(8, 16):
+                k = r - 8
+                field = (sw[20 + k // 2] >> (16 * (k & 1))) & 0xFFFF
+                if field & 0x8000:
+                    spec[1300 + r] = field
+                e3 = (sw[24 + k // 4] >> (8 * (k & 3))) & 0xFF
+                ec = (sw[26 + k // 4] >> (8 * (k & 3))) & 0xFF
+                if e3 & 0x80:
+                    spec[1316 + r] = e3
+                if ec & 0x80:
+                    spec[1332 + r] = ec
+            # ssasr-nx (2026-11-30, ssasr_gpu_fetch_scale_spec): the scale codes
+            for i in range(6):
+                if sw[28 + i]:
+                    spec[1350 + i] = sw[28 + i]
+            if sw[34] & 1:  # ssasr-nx (2026-11-30): ssasr_gpu_size_roundtrip's off half, constant 1360
+                spec[1360] = 1
+            if sw[34] & 4:  # ssasr-nx (2026-11-30): ssasr_gpu_pixel_origin_spec, constant 1378
+                spec[1378] = 1
+            # ssasr-nx (2026-12-01, the Sunshine Tour shader work; render/pipeline.cpp): the stacked layer counts (1400),
+            # the texel steps' certain sizes (1401 2D, 1402 3D) and the switches 1404-1406
+            if sw[34] >> 8:
+                spec[1400] = sw[34] >> 8
+            if sw[35] >> 16:
+                spec[1401] = sw[35] >> 16
+            if (sw[7] >> 11) & 0xFFFF:
+                spec[1402] = (sw[7] >> 11) & 0xFFFF
+            for b in range(6):  # 1404-1406, 1407 (sun verify), 1408 (preshader second set), 1409 (clamp census)
+                if sw[35] & (4 << b):
+                    spec[1404 + b] = 1
+        if sw[35] & 2:  # ssasr-nx (2026-12-01, ssasr_gpu_flt_max_neg): constant 1403, both stages
+            spec[1403] = 1
+        if vs and sw[35] & 1:  # ssasr-nx (2026-11-30, ssasr_gpu_base_index_spec): constant 1377
+            spec[1377] = 1
+        if vs:  # ssasr-nx (2026-11-30, the shader census): bound fetch k's word (1361 + k), types 4-15 (1380 + k)
+            for k in range(16):
+                if bound[k]:
+                    spec[1361 + k] = bound[k]
+            for k in range(5, 12):  # port 461: fetches 9-15 (4-8 are 980-984 above)
+                if types_hi[k]:
+                    spec[1384 + k] = types_hi[k]
         if no_clip:
             spec[929] = 0
+        # blur-nx (2026-11-17): halo3-nx's target constants, as render/pipeline.cpp gives them: the gamma targets (924, the
+        # key's reserved bits 4-7) and the colour exponent biases (925, bits 8-31), with blur_renut_target_bias_rgb's 927 (on
+        # by default) beside 925. Not here before: those pipelines' variants were compiled on the device every time.
+        if ps and (reserved >> 4) & 0xF:
+            spec[924] = (reserved >> 4) & 0xF
+        if ps and reserved >> 8:
+            spec[925] = reserved >> 8
+            spec[927] = target_bias_927(sw[7]) if GENERIC_TARGETS else 1  # dmc_devil-nx: Build()'s value
         for w in range(8):
             for b in range(32):
                 if mask[w] >> b & 1:
                     spec[1000 + w * 32 + b] = values[w] >> b & 1
         hashes = (f'{vs:016X}', f'{ps:016X}')
+        if not full:
+            # ssasr-nx (2026-11-30, the shader census): a list made before version 8 has no pixel origin or base index
+            # words; most draws have both 0 (constants 1378 and 1377, A/B 313 and 314), so its pipelines are made with
+            # them (the read-at-run-time variant is what a draw with another origin, or the A/B's off half, compiles)
+            if ps:
+                spec[1378] = 1
+            if vs:
+                spec[1377] = 1
         out.append((hashes, spec))
+        if primary_only:
+            continue
         if no_clip:
             # sasrt-nx (2026-11-08): the same pipeline with sasrt_gpu_clip_spec off (its A/B's off half, the round-off
             # configs): the vertex shader keeps its clip distance
@@ -343,8 +696,49 @@ def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
             out.append((hashes, {k: v for k, v in spec.items() if not 950 <= k <= 973}))
             out.append((hashes, {k: v for k, v in spec.items() if not 958 <= k <= 973}))
             out.append((hashes, {k: v for k, v in spec.items() if not 950 <= k <= 957}))
-        if any(mask) or alpha_func or tess_kind or any(fetch_types) or plain or no_clip or any(sw):
+        # ssasr-nx (2026-11-30): ssasr_gpu_fetch_conversion_hi's off half (A/B 306) and ssasr_gpu_fetch_scale_spec's
+        # (A/B 307), each alone, as the fifth round's halves above
+        if not NO_HALVES and ps and any(1308 <= k <= 1347 for k in spec):  # port 461: with --census-halves
+            out.append((hashes, {k: v for k, v in spec.items() if not 1308 <= k <= 1347}))
+        if not NO_HALVES and ps and any(1350 <= k <= 1355 for k in spec):
+            out.append((hashes, {k: v for k, v in spec.items() if not 1350 <= k <= 1355}))
+        # ssasr-nx (2026-11-30, the shader census): the off halves of A/B 308-315, each alone: a bound fetch word without
+        # its index (bit 5), layout (bit 6), byte order (bit 7, and bit 27 with it) or folded selects (bit 27), the types
+        # 4-15 read at run time, the pixel shader with 1360 = 1 (the size round trip kept) or without 1378 (the pixel
+        # origin read), and the vertex shader without 1377
+        def without(s, lo, hi, mask):  # noqa: E306
+            half = {k: (v & ~mask if lo <= k <= hi else v) for k, v in s.items()}
+            return {k: v for k, v in half.items() if not (lo <= k <= hi and not v)}
+        if not NO_HALVES and vs and any(1361 <= k <= 1376 for k in spec):
+            for bits in (32, 64, 128 | (1 << 27), 1 << 27):
+                out.append((hashes, without(spec, 1361, 1376, bits)))
+        if not NO_HALVES and vs and any(1389 <= k <= 1395 for k in spec):
+            out.append((hashes, {k: v for k, v in spec.items() if not 1389 <= k <= 1395}))
+        if not NO_HALVES and vs and any(980 <= k <= 984 for k in spec):  # port 461: 4-8 too, where port 419 leaves them
+            out.append((hashes, {k: v for k, v in spec.items() if not (980 <= k <= 984 or 1389 <= k <= 1395)}))
+        if not NO_HALVES and ps and spec.get(926, 0) and not spec.get(1360, 0):
+            out.append((hashes, {**spec, 1360: 1}))
+        if not NO_HALVES and ps and spec.get(1378, 0):
+            out.append((hashes, {k: v for k, v in spec.items() if k != 1378}))
+        if not NO_HALVES and vs and spec.get(1377, 0):
+            out.append((hashes, {k: v for k, v in spec.items() if k != 1377}))
+        # A/B 316: the whole batch off at once (none of its words; the pixel shader's 1360 = 1)
+        batch = lambda k: 1308 <= k <= 1347 or 1350 <= k <= 1355 or 1361 <= k <= 1395 or k in (1377, 1378)  # noqa: E731
+        if (not NO_HALVES or BATCH_OFF) and any(batch(k) for k in spec):
+            off = {k: v for k, v in spec.items() if not batch(k)}
+            if ps and spec.get(926, 0):
+                off[1360] = 1
+            out.append((hashes, off))
+        if (any(mask) or alpha_func or tess_kind or any(fetch_types) or plain or no_clip or any(sw) or any(bound) or
+                any(types_hi)):
             out.append((hashes, tail))  # the generic pipeline a specialised key draws with until it is built
+        # dmc_devil-nx (GENERIC_TARGETS): that generic as Build() makes it, for a key render/pipeline.cpp Specialised()
+        # calls specialised (the kept word-7 bits are not a specialisation), when it differs from the tail
+        if GENERIC_TARGETS and (any(mask) or alpha_func or tess_kind or any(fetch_types) or plain or
+                                any((w & ~GENERIC_KEPT7) if k == 7 else w for k, w in enumerate(sw))):
+            generic = generic_of(tail, ps, reserved, no_clip, sw[7])
+            if generic != tail:
+                out.append((hashes, generic))
         made = [spec]
         if not alpha_func and ps:
             for guess in alpha_guess:
@@ -368,11 +762,32 @@ def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
         if plain and vs_mask and (plain | vs_mask) != plain:
             for s in made:
                 out.append((hashes, {**s, 926: plain | vs_mask}))
+        # banjo-nx (2026-11-20, --round-guess; the console's misses): a list record made before the GPU rounds has none
+        # of their run-time words, and the draws ask for them: the fetch conversion words (950 + r) and the 3D exponent
+        # words (958 + r, 966 + r) of each pixel-shader fetch r < 8 (render/draw.cpp SasrtSpecWordsOf), and bit 31 of
+        # 926 (sasrt_gpu_one_x: 1x targets, scale code 0). For a plain fetch (its bit in 926) those words are exactly
+        # 0x8000 and 0x80 (no gamma, signs or exponent: what makes it plain), so for each 926 guess the variant with
+        # them, and the same with bit 31. The shader's own declarations drop the words it does not have.
+        if ROUND_GUESS and ps and not any(950 <= k <= 973 for k in spec):
+            masks = {m for m in (guess_mask, guess_mask | vs_mask if guess_mask else 0, plain,
+                                 plain | vs_mask if plain else 0) if m}
+            for m in masks:
+                words = {}
+                for r in range(8):
+                    if m >> r & 1:
+                        words[950 + r] = 0x8000
+                        words[958 + r] = 0x80
+                        words[966 + r] = 0x80
+                for s in made:
+                    out.append((hashes, {**s, **words, 926: m & 0x7FFFFFFF}))
+                    out.append((hashes, {**s, **words, 926: (m & 0x7FFFFFFF) | 0x80000000}))
     return out
 
 
 # port 44: pixel shader hash -> textureFetchMask & 0x7FFFFFFF, from the NRO's shader table (--plain-guess).
 PLAIN_GUESS = {}
+# banjo-nx (2026-11-20): --round-guess (the GPU rounds' run-time words for lists made before them).
+ROUND_GUESS = False
 
 
 def load_plain_guess(table):
@@ -413,14 +828,142 @@ def config_specs(prefix, defaults, sspec):
     return sspecs
 
 
+def res_copies(pipelines, odd_heights=False):
+    """ssasr-nx (2026-12-02, --res-copies): each pipeline with a fetch at scale code 4 or 6 (constants 1350-1355: four bits
+    a fetch, 8 | code; constant 1350 + 2d + r // 8, nibble r % 8, for fetch r's word of dimension d) as other internal
+    heights draw it: 720 lines (code 0: those nibbles 8, and the draw 1x, so bit 31 of 926 when every fetch's code is then
+    0: render/draw.cpp SasrtPlainFetchMask) and 1080 lines (code 2, not an exact code: those nibbles left out); with
+    odd_heights also with each set of the scaled fetches' texel step bits cleared (1401 bit r for the 2D word, 1402 for
+    the 3D one: the 480 / 640 / 641-line heights and the odd sizes of 38 others). [(source index, (hashes, spec))]."""
+    out = []
+    for i, (h, sp) in enumerate(pipelines):
+        if h[1] == '0' * 16:
+            continue  # no pixel shader: no 926 and no scale nibbles (render/draw.cpp, both pixel-shader words)
+        nibbles = [(k, n, (sp.get(k, 0) >> (4 * n)) & 15) for k in range(1350, 1356) for n in range(8)]
+        scaled = [(k, n) for k, n, nib in nibbles if nib in (0xC, 0xE)]
+        # the console's 720-line race (out/console_runs/t102_h720): every target is 1x there, so a draw that samples
+        # only code-0 textures (at 612 lines drawn into a scaled target: bit 31 clear) gets bit 31 too
+        one_x = all(nib in (0, 8, 0xC, 0xE) for _, _, nib in nibbles) and not sp.get(926, 0) >> 31
+        if not scaled and not one_x:
+            continue
+        made = []
+        for to in (0x8, 0x0) if scaled else (0x8,):  # 720 lines, 1080 lines (only a scaled fetch changes there)
+            s = dict(sp)
+            for k, n in scaled:
+                s[k] = (s[k] & ~(15 << (4 * n))) | (to << (4 * n))
+            for k in range(1350, 1356):
+                if k in s and not s[k]:
+                    del s[k]
+            if to == 0x8 and all(((s.get(k, 0) >> (4 * n)) & 15) in (0, 8) for k in range(1350, 1356) for n in range(8)):
+                s[926] = s.get(926, 0) | 0x80000000
+            made.append(s)
+        if odd_heights:
+            bits = []
+            for k, n in scaled:
+                d, r = (k - 1350) // 2, (k - 1350) % 2 * 8 + n
+                if d < 2 and (sp.get(1401 + d, 0) >> r) & 1:
+                    bits.append((1401 + d, r))
+            subsets = [[b] for b in bits] + ([bits] if len(bits) > 1 else [])
+            if len(bits) == 3:
+                subsets += [[bits[0], bits[1]], [bits[0], bits[2]], [bits[1], bits[2]]]
+            for sub in subsets:
+                s = dict(sp)
+                for c, r in sub:
+                    s[c] &= ~(1 << r)
+                    if not s[c]:
+                        del s[c]
+                made.append(s)
+        unique = []
+        for s in made:
+            if s != sp and s not in unique:
+                unique.append(s)
+        out += [(i, (h, s)) for s in unique]
+    return out
+
+
+def sub_one_x_copies(pipelines, step_mask):
+    """Port 940 (mua2-nx d16a208d, 2026-12-15, --sub-one-x): each pipeline with a pixel shader and bit 31 of 926 (sasrt_gpu_one_x: set only
+    when resolution_scale is 1.0, render/draw.cpp) as dynamic resolution below 720 lines draws it: bit 31 clear, and
+    also with the texel step bits of step_mask cleared in 1401 where set (run E2 against run D, the same hashes: of
+    116 new console records, 100 differ by bit 31 only or with 1401's 0x140, 11 more by 926's 0x140 too, also made).
+    [(source
+    index, (hashes, spec))]."""
+    out = []
+    for i, (h, sp) in enumerate(pipelines):
+        if h[1] == '0' * 16 or not sp.get(926, 0) >> 31:
+            continue
+        a = dict(sp)
+        a[926] = sp[926] & 0x7FFFFFFF
+        if not a[926]:
+            del a[926]
+        made = [a]
+        if step_mask and sp.get(1401, 0) & step_mask:
+            b = dict(a)
+            b[1401] = sp[1401] & ~step_mask
+            if not b[1401]:
+                del b[1401]
+            made.append(b)
+        if step_mask and sp[926] & step_mask:
+            for base in list(made):  # the same fetches no longer plain (926's bits of those fetches clear too)
+                c = dict(base)
+                c[926] = c.get(926, 0) & ~step_mask
+                if not c[926]:
+                    del c[926]
+                made.append(c)
+        out += [(i, (h, m)) for m in made if m != sp]
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
+    # ssasr-nx (2026-12-01; the user: "build the prediction"): the variants a mode switch makes. The first internal
+    # height of a session takes scale code 4 (render/surfaces.cpp CodeForHeightLocked), whichever mode it boots in; after
+    # a switch between handheld and docked the other height takes code 6. A fetch's code is in constants 1350-1355 (4
+    # bits a fetch: 8 | the code; render/draw.cpp, ssasr_gpu_fetch_scale_spec), and nothing else in a key depends on it
+    # (the texel step words are known at every size at both heights: every guest size 1-2048 checked at 612 and 837
+    # lines). So 4:6 adds, for each pipeline with a fetch at code 4, the same pipeline at code 6: what the NRO asks for
+    # after docking or undocking mid-session. Repeatable (6:4 for a list recorded after a switch).
+    ap.add_argument('--code-copy', action='append', default=[], metavar='A:B',
+                    help='each pipeline with a fetch at scale code A also at code B (constants 1350-1355)')
+    # ssasr-nx (2026-12-02; the user: "can you make the shaders predict support resolutions 360p to 1080p?"): the
+    # variants another internal height asks for. render/surfaces.cpp CodeForHeightLocked gives 720 lines code 0 (1x)
+    # and 1080 lines code 2 (3/2, not an exact code: no scale nibble), every other height code 4 or 6 (the lists'
+    # own); the texel step words (1401 / 1402) are known at every height for the targets' sizes (RenderScale::Size of
+    # 1280x720 and its halvings; scratchpad texel_targets.py) but at 480, 640 and 641 lines, and for some odd sizes at
+    # 38 heights (--res-odd-heights: each scaled fetch's bits also cleared).
+    ap.add_argument('--dksh-dict', default=None,
+                    help='write a version 2 cache: every variant a zstd frame against this dictionary '
+                         '(tools/deko3d_dksh_dict.py; banjo_renut_deko3d.cpp reads it from 1.0.2 on)')
+    ap.add_argument('--dksh-level', type=int, default=19, help="with --dksh-dict: zstd's level")
+    # ssasr-nx (2026-12-02): the release NRO (SSASR_NO_AB) never asks for an A/B half's variant: the installer's lists
+    # without them (each record's own pipeline, config_specs' first variant). The 1.0.2 console races at 612, 720 and
+    # 1080 lines asked only for variants in that set (with --res-copies): 99.9 %, 100 %, 100 %.
+    ap.add_argument('--shipped-only', action='store_true',
+                    help="only the shipped configuration's variants (no A/B halves, no configuration alternates)")
+    ap.add_argument('--res-copies', action='store_true',
+                    help='each pipeline with a fetch at scale code 4 or 6 also as 720 and 1080 lines draw it')
+    ap.add_argument('--sub-one-x', action='store_true',
+                    help="port 940 (mua2-nx): each listed pipeline with 926's bit 31 also as dynamic resolution below 720 draws it "
+                         "(bit 31 clear; also with --sub-one-x-step-mask's 1401 bits clear)")
+    ap.add_argument('--sub-one-x-step-mask', type=lambda v: int(v, 0), default=0x140,
+                    help="with --sub-one-x: 1401's texel step bits that also change (default 0x140, from mua2-nx's run E2's list)")
+    ap.add_argument('--res-odd-heights', action='store_true',
+                    help="with --res-copies: also with the scaled fetches' texel step bits (1401 / 1402) cleared")
     ap.add_argument('--generic', action='store_true',
                     help="also every GLSL file's generic variant (2026-10-21, banjo_deko3d_async_variants: what a draw "
                          "uses while its own variant compiles in the background; no constant of the key's state, the "
                          "configuration's A/B ones as for the pipelines)")
     ap.add_argument('--variants', action='append', default=[])
     ap.add_argument('--list', action='append', default=[], help="a Renut pipeline list (renut_pipeline_list)")
+    # ssasr-nx (2026-12-02; the user: "tools that can generate all the variants a game needs based on a small subset"):
+    # tools/deko3d_variant_predict.py's output, the pipelines it predicts from a short play's list: one a line,
+    # "vs HASH ps HASH id=value ..." with read_list's ids (the flags -1 to -3 too), taken as read_list gives them.
+    ap.add_argument('--predicted', action='append', default=[],
+                    help='predicted pipelines (tools/deko3d_variant_predict.py), compiled like the lists\' own')
+    ap.add_argument('--raw-inputs', action='append', default=[],
+                    help='pgr3-nx: a pipeline list of a build with pgr3_gpu_raw_vertex_inputs: its layouts give the vertex shaders\' raw input constants')
+    ap.add_argument('--predicted-min-score', type=float, default=0.0,
+                    help='only the predicted pipelines scored at least this (the size against the coverage)')
     ap.add_argument('--glsl', default=os.path.join(ROOT, 'out', 'deko3d_shaders', 'glsl_opt'))
     ap.add_argument('--out', default=os.path.join(ROOT, 'out', 'deko3d_shaders', 'deko3d_shaders.bin'))
     ap.add_argument('--merge', default=None, help='an existing cache whose entries are kept')
@@ -438,6 +981,9 @@ def main():
     ap.add_argument('--round-ab', action='store_true',
                     help='vivapinata-nx (2026-11-12): also every pixel variant with constant 975 = 0, the shader '
                          "round's A/B off half (vivapinata_shader_round, A/B 150)")
+    ap.add_argument('--round-guess', action='store_true',
+                    help="banjo-nx (2026-11-20): for lists made before the GPU rounds, each guessed plain-fetch variant also "
+                         "with the rounds' run-time words of its plain fetches (950/958/966 + r) and with 926's bit 31")
     ap.add_argument('--sasrt-guess', action='store_true',
                     help='sasrt-nx (2026-11-08): each listed pipeline also with the third round\'s guessable key words '
                          '(constant 932 = 5, the register cap of the listed pixel shaders): lists made before them')
@@ -453,9 +999,24 @@ def main():
                     help="write every variant as '<vs|ps>_<HASH> <id>=<value>,...' (the constants that differ from the "
                          "shader's defaults, ids ascending): the banjo-nx installer's list. Metadata only (shader hashes "
                          "and numbers); each line is checked to give its key again from the GLSL")
+    ap.add_argument('--no-census-halves', action='store_true',
+                    help='ssasr-nx (2026-11-30): leave out the off halves of A/B 306-315 (a base cache; a first run '
+                         'records the keys the A/B asks for). Port 461: the default')
+    ap.add_argument('--census-halves', action='store_true',
+                    help="port 461: the off halves of A/B 306-315 too (ssasr-nx's default; for a console A/B run of them)")
+    ap.add_argument('--census-batch-off', action='store_true',
+                    help='ssasr-nx (2026-12-01): with --no-census-halves, still the variant with the whole batch off (A/B '
+                         '316: the off half of the measurement run)')
+    ap.add_argument('--drop', default='',
+                    help="pgr3-nx (2026-12-03): constant ids taken out of every pipeline's variants ('1350-1355,1404'): "
+                         "features the lists were recorded with that the shipped settings now leave off")
     ap.add_argument('--runtime-log', action='append', default=[],
                     help="a console's renut log: the run-time variants it names (base size and hash) are added")
     a = ap.parse_args()
+    global ROUND_GUESS, NO_HALVES, BATCH_OFF
+    ROUND_GUESS = a.round_guess
+    NO_HALVES = a.no_census_halves or not a.census_halves  # port 461
+    BATCH_OFF = a.census_batch_off
 
     glsl_cache = {}
     signature = {}  # name -> 'size:mtime_ns' of the GLSL file (the key memo below is by it)
@@ -465,11 +1026,14 @@ def main():
         name = f'{prefix}_{h}.glsl'
         if name not in glsl_cache:
             p = os.path.join(a.glsl, name)
-            text = open(p, 'rb').read().decode('utf-8') if os.path.isfile(p) else None
+            raw = open(p, 'rb').read() if os.path.isfile(p) else None
+            text = raw.decode('utf-8') if raw is not None else None
             glsl_cache[name] = (text, spec_defaults(text)) if text is not None else None
             if text is not None:
                 st = os.stat(p)
-                signature[name] = f'{st.st_size}:{st.st_mtime_ns}'
+                # Port 722 (FNV-NX v1.1, its 6b932cf): the content's hash too. A tree copied or restored from an archive
+                # can give another GLSL the same size and time: its memo's keys were another text's (a wrong variant).
+                signature[name] = f'{st.st_size}:{st.st_mtime_ns}:{hashlib.sha256(raw).hexdigest()}'
         return glsl_cache[name]
 
     # The variant keys of earlier runs (FNV-1a of each variant's text in pure Python was most of a run's time): by the
@@ -485,7 +1049,8 @@ def main():
     if a.plain_guess:  # port 44
         print(f'deko3d_variant_cache: plain-fetch guesses for {load_plain_guess(a.plain_guess)} pixel shaders')
     for path in a.list:
-        pipelines += read_list(path, a.blend_skip, tuple(int(x) for x in a.alpha_guess.split(',') if x))
+        pipelines += read_list(path, a.blend_skip, tuple(int(x) for x in a.alpha_guess.split(',') if x),
+                               primary_only=a.shipped_only)
     if a.sasrt_guess:  # sasrt-nx (2026-11-08): the third round's key words as race draws have them (sasrt_guess)
         pipelines += [(h, sasrt_guess(h, sp)) for h, sp in list(pipelines)]
     if a.noearly_ab:  # vivapinata-nx (2026-11-12): each pixel shader's variant also with 976 = 0 (A/B 151's on half)
@@ -494,6 +1059,63 @@ def main():
         pipelines += [(h, {**sp, 977: 1}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 977 not in sp]
     if a.round_ab:  # vivapinata-nx (2026-11-12): each pixel shader's variant also with 975 = 0 (A/B 150's off half)
         pipelines += [(h, {**sp, 975: 0}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 975 not in sp]
+    for pair in a.code_copy:  # ssasr-nx (2026-12-01): see --code-copy
+        src, dst = (int(x) for x in pair.split(':'))
+        added = []
+        for h, sp in list(pipelines):
+            new_sp, changed = dict(sp), False
+            for k in range(1350, 1356):
+                v = sp.get(k, 0)
+                out = 0
+                for n in range(8):
+                    nib = (v >> (4 * n)) & 15
+                    if nib == (8 | src):
+                        nib, changed = 8 | dst, True
+                    out |= nib << (4 * n)
+                if k in sp:
+                    new_sp[k] = out
+            if changed:
+                added.append((h, new_sp))
+        pipelines += added
+        print(f'deko3d_variant_cache: --code-copy {src}:{dst}: {len(added)} pipelines with a fetch at scale code {src} '
+              f'also at code {dst}')
+    predicted_at = set()  # the --predicted pipelines' places: the shipped configuration's variant only (no A/B ones)
+    for path in a.predicted:
+        n = 0
+        for line in open(path, encoding='utf-8'):
+            parts = line.split()
+            if len(parts) < 4 or parts[0] != 'vs' or parts[2] != 'ps':
+                continue
+            pairs = [p.partition('=') for p in parts[4:]]
+            score = next((float(v) for k, _, v in pairs if k == 'score'), 1.0)
+            if score < a.predicted_min_score:
+                continue
+            spec = {int(k): int(v) & 0xFFFFFFFF for k, _, v in pairs if k != 'score'}
+            predicted_at.add(len(pipelines))
+            pipelines.append(((parts[1], parts[3]), spec))
+            n += 1
+        print(f'deko3d_variant_cache: {n} predicted pipelines from {path}')
+    if a.res_copies:  # ssasr-nx (2026-12-02): see --res-copies; the copies are the shipped configuration's only
+        added = res_copies(pipelines, a.res_odd_heights)
+        for src, item in added:
+            predicted_at.add(len(pipelines))
+            pipelines.append(item)
+        print(f'deko3d_variant_cache: --res-copies: {len(added)} pipelines as other internal heights draw them')
+    if a.sub_one_x:  # port 940 (mua2-nx, 2026-12-15): see --sub-one-x; the shipped configuration's variant only
+        # of each list record's own pipeline only (the A/B halves and guesses would add about 3,200 for nothing seen)
+        seen = {(h, tuple(sorted(sp.items()))) for h, sp in pipelines}
+        primary = []
+        for path in a.list:
+            primary += read_list(path, a.blend_skip, primary_only=True)
+        added = [(src, item) for src, item in sub_one_x_copies(primary, a.sub_one_x_step_mask)
+                 if (item[0], tuple(sorted(item[1].items()))) not in seen]
+        uniq = {}
+        for src, item in added:
+            uniq.setdefault((item[0], tuple(sorted(item[1].items()))), item)
+        for item in uniq.values():
+            predicted_at.add(len(pipelines))
+            pipelines.append(item)
+        print(f'deko3d_variant_cache: --sub-one-x: {len(uniq)} pipelines as dynamic resolution below 720 draws them')
     for path in a.variants:
         for line in open(path, encoding='utf-8', errors='replace'):
             parts = line.split()
@@ -521,8 +1143,42 @@ def main():
                 if at + 1 < len(parts) and parts[at + 1].isdigit():
                     spec[FLAG_GS] = int(parts[at + 1])
             pipelines.append(((parts[1], parts[3]), spec))
-    if not pipelines and not a.generic:
-        sys.exit('deko3d_variant_cache: no pipelines (--list or --variants)')
+    if a.raw_inputs:  # pgr3-nx (2026-12-15): see read_raw_inputs
+        raw = {}
+        for path in a.raw_inputs:
+            for vs, sets in read_raw_inputs(path, a.glsl).items():
+                for s in sets:
+                    if s not in raw.setdefault(vs, []):
+                        raw[vs].append(s)
+        out, unknown = [], set()
+        predicted_old, predicted_at = predicted_at, set()
+        for i, (h, sp) in enumerate(pipelines):
+            if any(1430 <= k < 1480 for k in sp) or h[0] == '0' * 16:
+                sets = [{}]
+            elif h[0] in raw:
+                sets = raw[h[0]]
+            else:
+                sets = [{}]
+                unknown.add(h[0])
+            for s in sets:
+                if i in predicted_old:
+                    predicted_at.add(len(out))
+                out.append((h, {**sp, **s}))
+        print(f'deko3d_variant_cache: --raw-inputs: layouts of {len(raw)} vertex shaders; {len(unknown)} others in these pipelines have none known')
+        pipelines = out
+    # pgr3-nx (2026-12-03): --drop, the constants of features the shipped settings now leave off taken out of every
+    # pipeline (the lists were recorded with them on; the game asks for the variants without them).
+    if a.drop:
+        ids = set()
+        for part in a.drop.split(','):
+            lo, _, hi = part.partition('-')
+            ids.update(range(int(lo), int(hi or lo) + 1))
+        dropped = sum(1 for _, sp in pipelines if ids & sp.keys())
+        pipelines = [(h, {k: v for k, v in sp.items() if k not in ids}) for h, sp in pipelines]
+        print(f'deko3d_variant_cache: --drop {a.drop}: {dropped} of {len(pipelines)} pipelines had one of them')
+    # banjo-nx (2026-11-22): --runtime-log alone is enough (a small cache of a level's misses, appended to the card's).
+    if not pipelines and not a.generic and not a.runtime_log:
+        sys.exit('deko3d_variant_cache: no pipelines (--list, --variants or --runtime-log)')
 
     todo = {}
 
@@ -530,7 +1186,7 @@ def main():
     seen = set()  # (shader, defines) already hashed
     missing = 0
     lines = len(pipelines)
-    for (vs_hash, ps_hash), spec in pipelines:
+    for at, ((vs_hash, ps_hash), spec) in enumerate(pipelines):
         vs_shader = glsl_of('vs', vs_hash)
         no_ps = ps_hash == '0000000000000000'
         ps_shader = None if no_ps else glsl_of('ps', ps_hash)
@@ -543,7 +1199,24 @@ def main():
                 continue
             sspec = stage_spec(prefix, spec, vs_shader[0] if vs_shader else None,
                                ps_shader[0] if ps_shader else None, not no_ps)
-            for sspec in config_specs(prefix, shader[1], sspec):
+            sspecs = list(round_vs_specs(prefix, config_specs(prefix, shader[1], sspec)))
+            if at in predicted_at or a.shipped_only:
+                sspecs = sspecs[:1]  # config_specs' first: the shipped configuration's (the others are A/B halves)
+            if a.generic:
+                # port 253 (rr6-nx, 2026-11-22, its synced build's console run cache1): with --generic, each pipeline's
+                # own generic variant too: its constants without the ones plume drops for it (genericDrops), what the
+                # prebuild builds the pipeline with while the full variant compiles in the background. 926, 950-973 and
+                # 977 are not dropped, so a list pipeline with them has a generic variant of its own, which the shader-
+                # wide generic below is not: without it the prebuild compiled it, blocking, and every specialised
+                # pipeline queued behind it (one took 354 s on core 3 in a race, 3 draws a frame on the generic pipeline
+                # meanwhile).
+                gens = [{k: v for k, v in s.items() if not generic_drops(k)} for s in sspecs]
+                if GENERIC_WIDE:  # port 986: the wide generic variants too
+                    gens += [{k: v for k, v in s.items() if not generic_drops_wide(k)} for s in sspecs]
+                for g in gens:
+                    if g not in sspecs:
+                        sspecs.append(g)
+            for sspec in sspecs:
                 defines = variant_defines(shader[1], sspec)
                 if (prefix, h, defines) in seen:
                     continue
@@ -650,9 +1323,12 @@ def main():
             defines = ''.join(f'#define SPIRV_CROSS_CONSTANT_ID_{i} {v}u\n' for i, v in pairs)
             if defines != rest:
                 sys.exit(f'deko3d_variant_cache: --export-variants: unexpected defines for {stem}: {rest!r}')
-            glsl = open(os.path.join(a.glsl, stem + '.glsl'), encoding='utf-8').read()
-            if fnv1a64(variant_text(glsl, defines).encode('utf-8')) != key:
-                sys.exit(f'deko3d_variant_cache: --export-variants: {stem} {pairs} does not give {key:016X}')
+            # Port 722 (FNV-NX v1.1): the bytes as they are. The renderer hashes the packaged text verbatim; a text-mode
+            # read on Windows turned CRLF into LF and gave another key.
+            glsl = open(os.path.join(a.glsl, stem + '.glsl'), 'rb').read().decode('utf-8')
+            actual = fnv1a64(variant_text(glsl, defines).encode('utf-8'))
+            if actual != key:
+                sys.exit(f'deko3d_variant_cache: --export-variants: {stem} {pairs} gives {actual:016X}, not {key:016X}')
             lines_out.append(f'{stem} ' + ','.join(f'{i}={v}' for i, v in pairs))
         with open(a.export_variants, 'w', encoding='utf-8', newline='\n') as f:
             f.write('\n'.join(lines_out) + '\n')
@@ -682,13 +1358,10 @@ def main():
                 print(f'  {i + 1}/{len(work)}', flush=True)
     if a.prune:
         entries = {k: v for k, v in entries.items() if k in todo}
-    out = bytearray(b'BDKC' + struct.pack('<I', 1) + TAG)
-    for key in sorted(entries):
-        out += struct.pack('<QI', key, len(entries[key])) + entries[key]
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    open(a.out + '.tmp', 'wb').write(out)
-    os.replace(a.out + '.tmp', a.out)
-    print(f'deko3d_variant_cache: {len(entries)} variants, {len(out) >> 10} KB -> {a.out} ({failed} failed)')
+    dict_bytes = open(a.dksh_dict, 'rb').read() if a.dksh_dict else None
+    size = write_cache(a.out, entries, dict_bytes, a.dksh_level, a.jobs)
+    print(f'deko3d_variant_cache: {len(entries)} variants, {size >> 10} KB -> {a.out} ({failed} failed'
+          + (f'; version 2, compressed at zstd {a.dksh_level} against {a.dksh_dict})' if dict_bytes else ')'))
 
 
 if __name__ == '__main__':

@@ -1,11 +1,13 @@
 #include "shader.h"
 #include "container_0e.h"  // kameo-nx / feedingfrenzy-nx: version 0x0E containers
+#include "container_10.h"  // culdcept-nx: version 0x10 containers (XDK 2.0.3424)
 #include "shader_recompiler.h"
 #include "dxc_compiler.h"
 #ifdef RENUT_RECOMP
 #include "banjo_pred_select.h"
 #include "banjo_bool_spec.h"
 #include <atomic>
+#include <cstdlib>  // port 194: getenv
 // banjo-nx: rewritten shaders (BANJO_HLSL_OVERRIDE) that fell back to their own text.
 static std::atomic<size_t> banjoOverrideFallbacks{0};
 static std::atomic<size_t> banjoKillShaders{0}, banjoDepthShaders{0};  // banjo-nx (banjo_gpu_depth_only)
@@ -166,6 +168,35 @@ int main(int argc, char** argv)
                     i += originalSize;
                     continue;
                 }
+                // culdcept-nx (2026-11-19): version 0x10 (XDK 2.0.3424's run-time compiler, Culdcept Saga): keyed by its own
+                // hash and translated from its 0x11 form (container_10.h: only the definition table differs).
+                if (container_10::IsContainer10(fileData.get() + i, fileSize - i))
+                {
+                    const uint8_t* original = fileData.get() + i;
+                    const size_t originalSize = size_t(container_10::Rd(original, 4)) + container_10::Rd(original, 8);
+                    XXH64_hash_t hash = XXH3_64bits(original, originalSize);
+                    auto shader = shaders.try_emplace(hash);
+                    if (shader.second)
+                    {
+                        std::vector<uint8_t> converted = container_10::Convert(original);
+                        auto copy = std::make_unique<uint8_t[]>(converted.size());
+                        std::memcpy(copy.get(), converted.data(), converted.size());
+                        shader.first->second.data = copy.get();
+                        files.emplace_back(std::move(copy));
+#ifdef RENUT_RECOMP
+                        std::string stem = file.path().stem().string();
+                        if (containerIndex > 0)
+                            stem += fmt::format(".{}", containerIndex);
+                        shader.first->second.sourceName = std::move(stem);
+#endif
+                        foundAny = true;
+                    }
+#ifdef RENUT_RECOMP
+                    ++containerIndex;
+#endif
+                    i += originalSize;
+                    continue;
+                }
                 // renut-ultimate (port 68, 2026-11-10, blur-nx): a vertex shader with two bindings (flags bit 0x20,
                 // which Renut's XGRegisterVertexShader hook reads as two slots) keeps the second binding's tables at
                 // 0x1C / 0x20. It was skipped here without a word, so it stayed "not in the shader cache" every run
@@ -209,6 +240,21 @@ int main(int argc, char** argv)
 #ifdef RENUT_RECOMP
         if (!hlslDumpDir.empty())
             std::filesystem::create_directories(hlslDumpDir);
+        // dmc_devil-nx (4858b474, Phase 3: "BANJO_DEKO3D_ONLY=1 (XenosRecomp/main.cpp)"): with BANJO_DEKO3D_SPIRV_DIR set
+        // too, only the deko3d SPIR-V the Switch package is made from (tools/deko3d_shaders.py): no DXIL, no SPIR-V for
+        // the PC's cache, no shader cache file (a Switch package build's run: one DXC compile a shader instead of two or
+        // three). The .spv / .fail files are the same as the full run's (the same compile below). Unlike the port, every
+        // shader is compiled again (it kept an existing .spv, which a changed translator would leave stale). Unset: as
+        // before.
+        const char* dekoOnlyDir = std::getenv("BANJO_DEKO3D_SPIRV_DIR");
+        const char* dekoOnlyEnv = std::getenv("BANJO_DEKO3D_ONLY");
+        const bool dekoOnly = dekoOnlyDir && *dekoOnlyDir && dekoOnlyEnv && *dekoOnlyEnv == '1';
+        if (dekoOnly)
+        {
+            std::error_code dekoEc;
+            std::filesystem::create_directories(dekoOnlyDir, dekoEc);
+            fmt::println("BANJO_DEKO3D_ONLY: {} shaders, the deko3d SPIR-V alone into {}", shaders.size(), dekoOnlyDir);
+        }
 #endif
 
         std::atomic<uint32_t> progress = 0;
@@ -328,6 +374,37 @@ int main(int argc, char** argv)
 
                 thread_local DxcCompiler dxcCompiler;
 
+#ifdef RENUT_RECOMP
+                if (dekoOnly)  // dmc_devil-nx: the deko3d SPIR-V alone, as the BANJO_DEKO3D_SPIRV_DIR block below makes it
+                {
+                    const std::string stem = fmt::format("{}_{:016X}", recompiler.isPixelShader ? "ps" : "vs", hash);
+                    IDxcBlob* deko = dxcCompiler.compile(recompiler.out, recompiler.isPixelShader, false, true, true);
+                    if (deko == nullptr && !originalHlsl.empty())
+                    {
+                        // banjo-nx: the override did not compile; the shader's own text (as the full run's fallback).
+                        recompiler.out = std::move(originalHlsl);
+                        originalHlsl.clear();
+                        banjoOverrideFallbacks.fetch_add(1, std::memory_order_relaxed);
+                        deko = dxcCompiler.compile(recompiler.out, recompiler.isPixelShader, false, true, true);
+                    }
+                    if (deko != nullptr)
+                    {
+                        const std::string path = (std::filesystem::path(dekoOnlyDir) / (stem + ".spv")).string();
+                        writeAllBytes(path.c_str(), deko->GetBufferPointer(), deko->GetBufferSize());
+                        deko->Release();
+                    }
+                    else
+                    {
+                        const std::string path = (std::filesystem::path(dekoOnlyDir) / (stem + ".fail")).string();
+                        writeAllBytes(path.c_str(), "dxc", 3);
+                    }
+                    size_t dekoProgress = ++progress;
+                    if ((dekoProgress % 500) == 0 || dekoProgress == shaders.size())
+                        fmt::println("deko3d SPIR-V... {}/{}", dekoProgress, shaders.size());
+                    return;
+                }
+#endif
+
 #ifdef XENOS_RECOMP_DXIL
                 shader.dxil = dxcCompiler.compile(recompiler.out, recompiler.isPixelShader, recompiler.specConstantsMask != 0, false);
 #ifdef RENUT_RECOMP
@@ -415,10 +492,24 @@ int main(int argc, char** argv)
             fmt::println(stderr, "Recompile failures ({}):", g_failures.size());
             for (const auto& failure : g_failures)
                 fmt::println(stderr, "  hash=0x{:016X} reason={}", failure.hash, failure.reason);
-            return 2;
+            // renut-ultimate (2026-11-20, port 194; TFU-nx's of 2026-11-11, via S4ep1-nx): left out of the cache instead
+            // of failing the build (a game's packs give thousands of shaders, captured or dumped; one the translator
+            // cannot take stays out, and the renderer captures it again and logs it). BANJO_RECOMP_FAILURES_FATAL=1: the
+            // old behaviour, the build stops.
+            if (const char* fatal = std::getenv("BANJO_RECOMP_FAILURES_FATAL"); fatal && *fatal == '1')
+                return 2;
+            for (const auto& failure : g_failures)
+                shaders.erase(failure.hash);
+            fmt::println(stderr, "Those {} shaders are left out of the cache.", g_failures.size());
         }
 
 #ifdef RENUT_RECOMP
+        if (dekoOnly)  // dmc_devil-nx: no shader cache file in this mode
+        {
+            fmt::println("BANJO_DEKO3D_ONLY done: {} shaders, {} rewritten shaders kept their own text",
+                         shaders.size(), banjoOverrideFallbacks.load());
+            return 0;
+        }
         fmt::println("banjo-nx: {} predicated blocks without a branch, {} memory fetches in them (banjo_pred_select.h)",
                      banjo_pred_select::g_blocks.load(), banjo_pred_select::g_fetches.load());
         fmt::println("banjo-nx: {} bool specialization constants in {} shaders (banjo_bool_spec.h)",
@@ -503,6 +594,35 @@ int main(int argc, char** argv)
         fmt::println("Compressing DXIL cache...");
 
         int level = ZSTD_maxCLevel();
+        // Port 194 (TFU-nx's of 2026-11-11): TFU's level packs gave about 13,000 shaders, and written as number lists the
+        // cache was a 400 MB source file. The compressed blobs go to files next to it and the source takes them with
+        // #embed (clang 19+, GCC 15+; the PC's clang 22 and devkitA64's GCC 16 here), unless BANJO_SHADER_CACHE_LIST=1.
+        // Level 19 for big caches (22 took minutes).
+        const bool listBlobs = [] {
+            const char* v = std::getenv("BANJO_SHADER_CACHE_LIST");
+            return v && *v == '1';
+        }();
+        if (shaders.size() > 4000)
+            level = 19;
+        auto embedBlob = [&](const std::vector<uint8_t>& blob, const char* suffix)
+        {
+            if (listBlobs)
+            {
+                for (auto data : blob)
+                    f.print("{},", data);
+                return;
+            }
+            std::string path = std::filesystem::absolute(std::string(output) + suffix).string();
+            for (auto& c : path)
+                if (c == '\\')
+                    c = '/';
+            writeAllBytes(path.c_str(), blob.data(), blob.size());
+            // clang takes #embed in C++ as an extension and says so (-Wc23-extensions): quiet there only.
+            f.print("\n#if defined(__clang__)\n#pragma clang diagnostic push\n"
+                    "#pragma clang diagnostic ignored \"-Wc23-extensions\"\n#endif\n");
+            f.print("#embed \"{}\"\n", path);
+            f.print("#if defined(__clang__)\n#pragma clang diagnostic pop\n#endif\n");
+        };
 
 #ifdef XENOS_RECOMP_DXIL
         std::vector<uint8_t> dxilCompressed(ZSTD_compressBound(dxil.size()));
@@ -510,8 +630,7 @@ int main(int argc, char** argv)
 
         f.print("const uint8_t g_compressedDxilCache[] = {{");
 
-        for (auto data : dxilCompressed)
-            f.print("{},", data);
+        embedBlob(dxilCompressed, ".dxil.zst");
 
         f.println("}};");
         f.println("const size_t g_dxilCacheCompressedSize = {};", dxilCompressed.size());
@@ -525,8 +644,7 @@ int main(int argc, char** argv)
 
         f.print("const uint8_t g_compressedSpirvCache[] = {{");
 
-        for (auto data : spirvCompressed)
-            f.print("{},", data);
+        embedBlob(spirvCompressed, ".spirv.zst");
 
         f.println("}};");
 

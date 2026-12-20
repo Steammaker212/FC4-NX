@@ -12,7 +12,10 @@
 #include <cstdio>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include <fmt/format.h>
 
@@ -35,6 +38,10 @@
 #include <rex/system/xevent.h>
 #include <rex/system/xmutant.h>
 #include <rex/system/xthread.h>
+#include <rex/kernel/guest_block_hook.h>  // game-code batch 4, idea 256
+#include <rex/system/thread_cpu_rule.h>  // port 531
+#include <rex/runahead.h>
+#include <rex/trail.h>
 #include <rex/thread.h>
 #include <rex/vec128.h>
 
@@ -44,11 +51,45 @@
 #include "../core/threading_switch.h"
 #endif
 
+#include <rex/system/kernel_exact_rules.h>  // port 579
+REXCVAR_DECLARE(bool, kernel_suspend_counts_exact);  // port 579 (xboxkrnl_threading.cpp)
+REXCVAR_DECLARE(bool, kernel_suspend_counts_signed);  // port 978 (xboxkrnl_threading.cpp)
+
+// asura-nx (v1.0.0), off by default (Asura's own layout): with the guest core layout (banjo_renut_core_layout), the
+// main XThread raised to 0x30 (above the 0x3B workers and the timer queue, below the render thread 0x2C and audio), and
+// the other guest threads spread round-robin over the layout's cores instead of all on its preferred core.
+// ssasr-nx (2026-11-26; renut-ultimate's key): an unnamed guest thread named XT@<start address>#<id>, so
+// switch_thread_cores / _priorities can place it by its start ("@XXXXXXXX=..."). false: XThread<id>, as before.
+REXCVAR_DEFINE_BOOL(ssasr_thread_start_names, true, "Threading",
+                    "An unnamed guest thread named XT@<start address>#<id> (switch_thread_cores / _priorities "
+                    "entries \"@XXXXXXXX=...\" place it by its start); false: XThread<id>, as before");
+// Port 484 (pgr3-nx's 2026-12-01 hand-off, hardened 2026-12-02): XHostThread::Execute seeds its context's FPSCR.
+REXCVAR_DEFINE_BOOL(pgr3_xhostthread_fpscr_host, true, "Threading",
+                    "A host thread that runs guest code (an audio worker) starts its context's FPSCR from the host's "
+                    "word, as a guest thread does (PGR3's audio worker stopped the PC build with C000008F without it). "
+                    "false: left as made, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(asura_guest_main_priority_30, false, "Threading",
+                    "Guest core layout: the main XThread at priority 0x30 (asura-nx). false: as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(asura_guest_workers_round_robin, false, "Threading",
+                    "Guest core layout: the other guest threads' preferred cores taken in turn over the mask "
+                    "(asura-nx). false: all on the layout's preferred core, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(ignore_thread_priorities, true, "Kernel",
                     "Ignores game-specified thread priorities");
 
 REXCVAR_DEFINE_BOOL(ignore_thread_affinities, true, "Kernel",
                     "Ignores game-specified thread affinities");
+
+// Port 531 (mw3-nx v1.0.1; rex/system/thread_cpu_rule.h): a guest thread made by a guest thread without a processor
+// mask reports its parent's hardware thread, as the XDK says the console keeps it. Off by default: see the header.
+REXCVAR_DEFINE_BOOL(mw3_thread_cpu_inherit, false, "Kernel",
+                    "A guest thread created without a processor mask reports its creator's hardware thread "
+                    "(KeGetCurrentProcessorNumber), as on the console, instead of the next of 0-5 in turn (Modern "
+                    "Warfare 3's main thread on 4 overwrote memory). Changes every unpinned thread's number: for a game "
+                    "that needs it, with kernel_main_thread_cpu0. false: in turn, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // sasrt-nx (2026-11-09; port 58): a guest thread's host stack, 16 MB (Xenia's) unless the key says less: on the Switch
 // it is heap (SASRT's 31 guest threads at once held ~500 MB). The profiler's thread lines give each thread's deepest
@@ -72,6 +113,63 @@ REXCVAR_DEFINE_BOOL(xbox_core_spread, true, "Kernel",
                     "Switch: each guest thread prefers the core matching the Xbox core the game put it on (hardware "
                     "threads 0-1, 2-3, 4-5 -> cores 0, 1, 2), allowed on all three. Off: the system default core")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// gears-nx (2026-11-20): guest threads placed by their entry point. Their names (XThread<id>) change from run to run,
+// so switch_thread_cores cannot name them; their start addresses do not. Each guest thread logs its start address as
+// it starts (to find the one to place: match its name with the profiler's thread lines of the same run) and takes the
+// mask listed for it here, set by the thread itself (no svcSetThreadCoreMask on another thread: port 103). A mask with
+// core 3 (the system's core) is taken only by a thread at the game threads' 0x3B or lower (a larger number).
+REXCVAR_DEFINE_STRING(guest_thread_entry_cores, "", "Threading",
+                      "Host core masks for guest threads by their entry point, taken as each starts: a comma-separated "
+                      "list of ADDRESS=MASK in hex (bits 0-3 = cores 0-3, within the process's; the highest core "
+                      "preferred). Example: \"829D1000=0xF\". Empty: no change")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+#if REX_PLATFORM_SWITCH
+namespace {
+struct EntryCores {
+  uint32_t address;
+  uint32_t mask;
+};
+const std::vector<EntryCores>& GuestEntryCores() {
+  static const std::vector<EntryCores> table = [] {
+    std::vector<EntryCores> t;
+    const std::string spec = REXCVAR_GET(guest_thread_entry_cores);
+    size_t at = 0;
+    while (at < spec.size()) {
+      size_t end = spec.find(',', at);
+      if (end == std::string::npos) end = spec.size();
+      const std::string item = spec.substr(at, end - at);
+      const size_t eq = item.find('=');
+      if (eq != std::string::npos) {
+        const uint32_t address = uint32_t(std::strtoul(item.substr(0, eq).c_str(), nullptr, 16));
+        const uint32_t mask = uint32_t(std::strtoul(item.substr(eq + 1).c_str(), nullptr, 16)) & 0xF;
+        if (address && mask) t.push_back({address, mask});
+      }
+      at = end + 1;
+    }
+    return t;
+  }();
+  return table;
+}
+void PlaceGuestThreadByEntry(const std::string& name, uint32_t entry) {
+  uint32_t mask = 0;
+  for (const EntryCores& e : GuestEntryCores())
+    if (e.address == entry) mask = e.mask;
+  if (!mask) {
+    // Port 455 (2026-11-30): the first 64 a run (a game that keeps starting threads wrote one line each).
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 64)
+      REXLOG_INFO("[threads] guest thread {} starts at {:08X}", name, entry);
+    return;
+  }
+  const int priority = RexSwitchCurrentThreadPriority();
+  const int preferred = 31 - __builtin_clz(mask);
+  const bool ok = (!(mask & 0x8) || priority >= 0x3B) && RexSwitchSetCurrentThreadCores(preferred, mask);
+  REXLOG_INFO("[threads] guest thread {} starts at {:08X}: cores {:#x} preferring {} {} (priority {:#x}; "
+              "guest_thread_entry_cores)", name, entry, mask, preferred, ok ? "taken" : "not taken", priority);
+}
+}  // namespace
+#endif
 
 #if REX_PLATFORM_SWITCH
 namespace {
@@ -102,8 +200,32 @@ void PreferXboxCore(void* native_handle, uint8_t cpu_index, bool current) {
     (void)RexSwitchSetThreadMaskOf(native_handle, core, 0x7);  // false until the thread has registered itself
   }
 }
+thread_local bool t_layout_locked = false;  // asura-nx
 }  // namespace
 #endif
+
+// culdcept-nx (2026-11-19): the guest wait hook (SetGuestWaitHook, ApplyGuestCoreLayoutAtWait) and whether this
+// thread is a game thread that runs it.
+static std::atomic<void (*)()> g_guest_wait_hook{nullptr};
+static thread_local bool t_guest_wait_hook_ok = false;
+
+// renut-ultimate (2026-11-16, port 144; tw2de_nx's rex_spin_hint of 2026-10-22): the Xenon's spin-wait hints with the
+// codegen option spin_hint_yield (off by default; rex/ppc/context.h). The base's yield: on the Switch MaybeYield, whose
+// backoff (switch_yield_backoff) turns a long run of them into short sleeps, so a spinning thread gives its core to the
+// one it waits for.
+extern "C" void rex_spin_hint(void) { rex::thread::MaybeYield(); }
+
+// Port 424 (2026-11-30; Theft4-NX's guest thread start hook, its U20 commit 0216cef0): the app sees each XThread once,
+// on that thread, before its guest code runs (XThread::Execute): entry and context are the start address and parameter
+// as the guest created the thread, base the guest memory, name the XThread's name so far, game_cpu the hardware thread
+// the game asked for (0-5, active_cpu()). Theft4's app names and places GTA IV's threads by entry there. This weak
+// empty definition stands in when the app defines none (as port 258's RenutCountShownFrame in display_sync.cpp: a
+// weak definition links with lld-link on the PC and with ld on the Switch, where an undefined weak reference would
+// not be safe on the PC's COFF), so the base and every app without one run as before: one empty call a thread start.
+// An app overrides it with its own extern "C" definition of the same signature (Theft4's links unchanged).
+extern "C" void RexAppGuestThreadStarting(uint32_t entry, uint32_t context, uint8_t* base, const char* name,
+                                          uint32_t game_cpu);
+extern "C" __attribute__((weak)) void RexAppGuestThreadStarting(uint32_t, uint32_t, uint8_t*, const char*, uint32_t) {}
 
 namespace rex::system {
 
@@ -150,6 +272,8 @@ XThread::XThread(KernelState* kernel_state, uint32_t stack_size, uint32_t xapi_t
 }
 
 XThread::~XThread() {
+  if (thread_state_) rex::trail::ThreadEnds(thread_state_->context());  // port 779 (one that never reached Exit)
+  if (thread_state_) rex::runahead::ThreadEnds(thread_state_->context());  // T14
   if (main_fiber_) {
     main_fiber_->Destroy();
     main_fiber_ = nullptr;
@@ -275,6 +399,10 @@ static uint8_t GetFakeCpuNumber(uint8_t proc_mask) {
   assert_true(cpu_number < 6);
   return cpu_number;
 }
+
+// pokersmash-nx (kernel_main_thread_cpu0, kernel_state.cpp's PrepareModuleLaunch): the main thread given hardware
+// thread 0 leaves the round-robin where it would have been, so no other thread's number changes.
+void XThread::SkipFakeCpuNumber() { (void)GetFakeCpuNumber(0); }
 
 void XThread::InitializeGuestObject() {
   auto guest_thread = guest_object<X_KTHREAD>();
@@ -508,7 +636,21 @@ X_STATUS XThread::Create() {
   REXSYS_NOISY_DEBUG("XThread{:08X} ({:X}) Stack: {:08X}-{:08X}", handle(), thread_id_,
                      stack_limit_, stack_base_);
 
-  uint8_t cpu_index = GetFakeCpuNumber(static_cast<uint8_t>(creation_params_.creation_flags >> 24));
+  const uint8_t proc_mask = static_cast<uint8_t>(creation_params_.creation_flags >> 24);
+  // Port 531 (mw3_thread_cpu_inherit, off): no mask, made by a guest thread: the parent's number (this runs on the
+  // parent's thread). Otherwise, and for anything the rule refuses, the mask or the next in turn as before.
+  static const bool inherit_on = REXCVAR_GET(mw3_thread_cpu_inherit);
+  int inherited = -1;
+  if (inherit_on && guest_thread_ && !proc_mask) [[unlikely]] {
+    XThread* parent = XThread::IsInThread() ? XThread::GetCurrentThread() : nullptr;
+    inherited = InheritedThreadCpu(true, proc_mask, parent && parent->is_guest_thread(),
+                                   parent ? uint32_t(parent->active_cpu()) : kGuestHardwareThreads);
+    static std::atomic<uint32_t> logged{0};
+    if (inherited >= 0 && logged.fetch_add(1, std::memory_order_relaxed) < 16)
+      REXSYS_INFO("[threads] mw3_thread_cpu_inherit: thread {:X} on hardware thread {} (its creator's)", thread_id_,
+                  inherited);
+  }
+  uint8_t cpu_index = inherited >= 0 ? static_cast<uint8_t>(inherited) : GetFakeCpuNumber(proc_mask);
 
   // Initialize the KTHREAD object.
   InitializeGuestObject();
@@ -536,12 +678,17 @@ X_STATUS XThread::Create() {
   thread_ = rex::thread::Thread::Create(params, [this]() {
     rex::initialize_seh_thread();
 #if REX_PLATFORM_SWITCH
-    RexSwitchSetCurrentThreadPriority(SwitchPriorityFor(guest_thread_, thread_name_));
+    std::string initial_name;
+    {
+      std::lock_guard<std::mutex> lock(thread_lock_);
+      initial_name = thread_name_;
+    }
+    RexSwitchSetCurrentThreadPriority(SwitchPriorityFor(guest_thread_, initial_name));
     // banjo-nx (2026-10-27): with four cores granted, the audio threads go to the system core (NetherSX2_nx's
     // layout: threading_switch.h, banjo_system_core), at the same priority (0x2B; the output thread is above them).
     // (The XMA Decoder only with banjo_system_core_xma: the first four-core console run had core 3 full.)
-    if (!guest_thread_ && (std::string_view(thread_name_).starts_with("Audio Worker") ||
-                           (std::string_view(thread_name_).starts_with("XMA Decoder") && RexSwitchSystemCoreXma()))) {
+    if (!guest_thread_ && (std::string_view(initial_name).starts_with("Audio Worker") ||
+                           (std::string_view(initial_name).starts_with("XMA Decoder") && RexSwitchSystemCoreXma()))) {
       (void)RexSwitchMoveCurrentThreadToSystemCore(REX_SWITCH_PRIO_AUDIO);
     }
     // banjo-nx (2026-10-20, from sa2-nx): known to the pthread layer by its kernel handle, so another thread can set its cores
@@ -564,15 +711,21 @@ X_STATUS XThread::Create() {
     }
     t_guest_kind = guest_thread_ ? (main_thread_ ? 1 : 2) : 0;  // dishonored-nx (port 103): ApplyGuestCoreLayoutAtWait
 #endif
+    t_guest_wait_hook_ok = guest_thread_;  // culdcept-nx: game threads run the wait hook (SetGuestWaitHook)
     runtime::ThreadState::Bind(thread_state_.get());
 
     // Set thread ID override. This is used by logging.
     rex::thread::set_current_thread_id(handle());
 
+    std::string active_name;
+    {
+      std::lock_guard<std::mutex> lock(thread_lock_);
+      active_name = thread_name_;
+    }
     // Set name immediately, if we have one.
-    thread_->set_name(thread_name_);
+    thread_->set_name(active_name);
 
-    PROFILE_THREAD_ENTER(thread_name_.c_str());
+    PROFILE_THREAD_ENTER(active_name.c_str());
     PROFILE_THREAD_CREATED();
 
     // Execute user code.
@@ -601,7 +754,16 @@ X_STATUS XThread::Create() {
 
   // Set the thread name based on host ID (for easier debugging).
   if (thread_name_.empty()) {
-    set_name(fmt::format("XThread{:04X}", thread_->system_id()));
+    // ssasr-nx (2026-11-26): the start address in the name, so switch_thread_cores / switch_thread_priorities can place
+    // an unnamed guest thread by it ("@XXXXXXXX=..."); first, because the Switch keeps a thread's first 15 characters
+    // (threading_posix.cpp set_name). The log names each such thread once.
+    if (REXCVAR_GET(ssasr_thread_start_names)) {
+      set_name(fmt::format("XT@{:08X}#{:04X}", creation_params_.start_address, thread_->system_id()));
+      REXSYS_INFO("[threads] guest thread {} starts at {:08X} (xapi startup {:08X})", thread_name_,
+                  creation_params_.start_address, creation_params_.xapi_thread_startup);
+    } else {
+      set_name(fmt::format("XThread{:04X}", thread_->system_id()));
+    }
   }
 
 #if !REX_PLATFORM_SWITCH
@@ -633,6 +795,8 @@ X_STATUS XThread::Exit(int exit_code) {
   // into pthread_exit(). Otherwise ReleaseHandle() below may delete `this`
   // while this method is still running.
   auto self = retain_object(this);
+  rex::trail::ThreadEnds(thread_state_->context());  // port 779
+  rex::runahead::ThreadEnds(thread_state_->context());  // T14
 
   // Mark as terminated before running down APCs.
   auto kthread = guest_object<X_KTHREAD>();
@@ -681,6 +845,8 @@ X_STATUS XThread::Exit(int exit_code) {
 
 X_STATUS XThread::Terminate(int exit_code) {
   // TODO(benvanik): inform the profiler that this thread is exiting.
+  rex::trail::ThreadEnds(thread_state_->context());  // port 779
+  rex::runahead::ThreadEnds(thread_state_->context());  // T14
 
   // Set exit code.
   X_KTHREAD* thread = guest_object<X_KTHREAD>();
@@ -753,6 +919,9 @@ void XThread::Execute() {
     return;
   }
 
+#if REX_PLATFORM_SWITCH
+  if (guest_thread_) PlaceGuestThreadByEntry(thread_name_, creation_params_.start_address);  // gears-nx (2026-11-20)
+#endif
   auto* ctx = thread_state_->context();
   uint8_t* base = memory->virtual_membase();
 
@@ -781,9 +950,17 @@ void XThread::Execute() {
   // when another fiber switches back to the main execution context.
   main_fiber_ = rex::thread::Fiber::ConvertCurrentThread();
 
+  // Port 424 (Theft4-NX's U20): the app's hook (above: a weak empty one unless the app defines it), on this thread,
+  // before the guest code runs. Every XThread that runs guest code, as Theft4's: the app tells them apart by entry.
+  RexAppGuestThreadStarting(creation_params_.start_address, creation_params_.start_context, base,
+                            thread_name_.c_str(), active_cpu());
+
+  if (guest_thread_) rex::trail::ThreadStarts(ctx, thread_name_.c_str(), base);  // port 779
+  if (guest_thread_) rex::runahead::ThreadStarts(ctx, thread_name_.c_str());  // T14 (rex/runahead.h)
+
   // Execute the function
   REXSYS_NOISY_DEBUG("XThread::Execute - Calling function at {:08X}", address);
-  func(*ctx, base);
+  rex::ppc::CallGuest(func, *ctx, base);
 
   exit_code = static_cast<int>(ctx->r3.u32);
 
@@ -860,6 +1037,16 @@ void XThread::DeliverAPCs() {
   auto* ctx = thread_state_->context();
   auto kthread = guest_object<X_KTHREAD>();
   auto* dispatcher = kernel_state_->function_dispatcher();
+
+  // blur-nx (2026-11-16, the 15 ms batch, #171): every alertable wait calls this twice, almost always with nothing
+  // queued, and the guest spinlock (an interlocked loop on the KTHREAD plus the PCR's IRQL bookkeeping, twice) was
+  // taken just to see that. An empty queue is now seen by one read of its head's forward link first. Exact: a read
+  // that sees it empty is the same as taking the lock just before another thread queues an APC (the queueing thread
+  // holds the lock while it links the entry, and the link word changes in one aligned store); one that sees an entry
+  // takes the locked path below, which checks again.
+  if (kthread->apc_lists[1].empty(mem)) {
+    return;
+  }
 
   auto old_irql = kernel::xboxkrnl::xeKeKfAcquireSpinLock(ctx, &kthread->apc_lock);
   auto& user_apc_queue = kthread->apc_lists[1];
@@ -1084,6 +1271,14 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
   if (out_suspend_count) {
     *out_suspend_count = previous_suspend_count;
   }
+  // Port 978 (rr6-nx's sync, 2026-12-19; kernel_suspend_counts_signed), with port 579's exact counts: a resume of a
+  // running thread (count 0 or below) is remembered in the count and wakes nothing (rex::kernel_exact::ResumeWakes; see
+  // XThread::Suspend).
+  static const bool counts_signed =
+      REXCVAR_GET(kernel_suspend_counts_exact) && REXCVAR_GET(kernel_suspend_counts_signed);
+  if (counts_signed && !rex::kernel_exact::ResumeWakes(previous_suspend_count)) {
+    return X_STATUS_SUCCESS;
+  }
   return thread_->Resume(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
 #elif REX_PLATFORM_LINUX || REX_PLATFORM_MAC
   bool should_resume_host = false;
@@ -1119,13 +1314,42 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
 
 X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
   auto guest_thread = guest_object<X_KTHREAD>();
-  uint8_t previous_suspend_count =
-      reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count)->fetch_add(1);
+  auto* count = reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count);
+  uint8_t previous_suspend_count;
+  // Port 579 (kernel_suspend_counts_exact, upstream v0.13.0 3dfaf6d): the console stops at 127 and leaves the count.
+  static const bool counts_exact = REXCVAR_GET(kernel_suspend_counts_exact);
+  // Port 978 (kernel_suspend_counts_signed, on; only with the exact counts). false: port 579 as taken.
+  static const bool counts_signed = counts_exact && REXCVAR_GET(kernel_suspend_counts_signed);
+  if (counts_exact) {
+    // rr6-nx (2026-12-19): the count read as signed (rex::kernel_exact::PendingResume / SuspendStops / ResumeWakes):
+    // on Windows Resume takes one off unconditionally, so resumes that reach a running thread leave it below zero
+    // (255 = -1, 254 = -2: resumes waiting). Such a count is not a suspension at the cap: the suspend is allowed and
+    // goes toward 0, and it stops the thread only when the count becomes positive. Refused at 255 (port 579 as taken),
+    // the count stayed there; let through but stopping the thread at -1 (as before port 579), the thread slept with a
+    // resume owed. Ridge Racer 6's worker 82207690 is resumed by its main thread and by itself (requests it queues for
+    // itself) and suspends itself: it ended suspended at 127, or at 255, and the game sat at "Now Loading" for good in
+    // about one PC run in four (the Switch's Resume never goes below 0).
+    previous_suspend_count = count->load();
+    do {
+      if (!rex::kernel_exact::SuspendAllowed(previous_suspend_count) &&
+          !(counts_signed && rex::kernel_exact::PendingResume(previous_suspend_count)))
+        return X_STATUS_SUSPEND_COUNT_EXCEEDED;
+    } while (!count->compare_exchange_weak(previous_suspend_count, uint8_t(previous_suspend_count + 1)));
+  } else {
+    previous_suspend_count = count->fetch_add(1);
+  }
   if (out_suspend_count) {
     *out_suspend_count = previous_suspend_count;
   }
 
   uint32_t unused_host_suspend_count = 0;
+  if (counts_signed) {
+    // rr6-nx: a resume was waiting (the count still 0 or below): the thread goes on.
+    if (!rex::kernel_exact::SuspendStops(uint8_t(previous_suspend_count + 1))) {
+      return X_STATUS_SUCCESS;
+    }
+    return thread_->Suspend(&unused_host_suspend_count) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  }
   // Wrapped to 0 - treat as not suspended.
   if (guest_thread->suspend_count == 0) {
     return X_STATUS_SUCCESS;
@@ -1147,8 +1371,21 @@ uint32_t XThread::SelfSuspend() {
 // dishonored-nx (sa2-nx's, 2026-10-20; port 103): RexSetGuestThreadCoreLayout's layout applied by the calling guest
 // thread itself, once per new layout (one atomic load and compare otherwise): from XObject::Wait / SignalAndWait /
 // WaitMultiple and XThread::Delay, so no thread's cores are set while it runs elsewhere.
+// culdcept-nx (2026-11-19): a hook the renderer sets (SetGuestWaitHook), run by a game thread as it enters a wait or a
+// sleep, from here: Renut's GPU callbacks (D3DDevice_InsertCallback) the render thread has reached. On the console the
+// GPU runs them as an interrupt whatever the game threads do; Renut ran them only inside its own D3D hooks, so a game
+// whose threads all wait for a callback, with no D3D call left to make, waited for ever (Culdcept Saga's movie skip:
+// the XMV renderer's frames-in-flight count, decremented by each frame's callback, polled with Sleep(50) by its
+// control thread). Game threads only (not the SDK's host threads); the hook returns at once when none is waiting.
+void SetGuestWaitHook(void (*hook)()) { g_guest_wait_hook.store(hook, std::memory_order_release); }
+
 void ApplyGuestCoreLayoutAtWait() {
+  if (t_guest_wait_hook_ok) {
+    if (auto* hook = g_guest_wait_hook.load(std::memory_order_acquire)) hook();
+  }
 #if REX_PLATFORM_SWITCH
+  if (t_layout_locked) [[unlikely]]  // asura-nx: placed by the title (RexSwitchSetCustomGuestThreadPlacement)
+    return;
   const uint32_t gen = g_guest_layout_gen.load(std::memory_order_acquire);
   if (gen == 0 || gen == t_layout_applied) [[likely]]
     return;
@@ -1156,12 +1393,34 @@ void ApplyGuestCoreLayoutAtWait() {
   if (t_guest_kind == 1) {
     const int32_t core = g_guest_main_core.load(std::memory_order_relaxed);
     if (core >= 0) RexSwitchSetCurrentThreadMask(core, uint64_t(1) << core);
+    // asura-nx: raise Main XThread above 0x3B workers/TimerQueue (stays below Render 0x2C and Audio 0x2A-0x2D).
+    if (REXCVAR_GET(asura_guest_main_priority_30)) RexSwitchSetCurrentThreadPriority(0x30);
   } else if (t_guest_kind == 2) {
     const uint32_t mask = g_guest_core_mask.load(std::memory_order_relaxed);
-    if (mask) RexSwitchSetCurrentThreadMask(g_guest_core_preferred.load(std::memory_order_relaxed), mask);
+    if (mask) {
+      int pref = g_guest_core_preferred.load(std::memory_order_relaxed);
+      if (REXCVAR_GET(asura_guest_workers_round_robin)) {
+        // asura-nx: spread non-main guest workers (e.g. UE3 RenderThread & Havok Physics) across all cores in mask
+        // instead of piling all of them onto the same preferred core at priority 0x3B.
+        static std::atomic<uint32_t> g_other_core_rr{0};
+        int cores[4];
+        int ncores = 0;
+        for (int c = 0; c < 4; ++c) {
+          if (mask & (1u << c)) cores[ncores++] = c;
+        }
+        if (ncores >= 2) {
+          pref = cores[g_other_core_rr.fetch_add(1, std::memory_order_relaxed) % uint32_t(ncores)];
+        }
+      }
+      RexSwitchSetCurrentThreadMask(pref, mask);
+    }
   }
 #endif
 }
+
+#if REX_PLATFORM_SWITCH
+extern "C" thread_local bool g_rex_yield_backoff_exempt;
+#endif
 
 X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t interval) {
   ApplyGuestCoreLayoutAtWait();  // dishonored-nx (sa2-nx's; port 103)
@@ -1192,7 +1451,13 @@ X_STATUS XThread::Delay(uint32_t processor_mode, uint32_t alertable, uint64_t in
     }
   } else {
     if (timeout_ms == 0) {
-      if (priority_ <= rex::thread::ThreadPriority::kBelowNormal) {
+#if REX_PLATFORM_SWITCH
+      const bool sleep_low_prio =
+          priority_ <= rex::thread::ThreadPriority::kBelowNormal && !g_rex_yield_backoff_exempt;
+#else
+      const bool sleep_low_prio = priority_ <= rex::thread::ThreadPriority::kBelowNormal;
+#endif
+      if (sleep_low_prio) {
         rex::thread::Sleep(std::chrono::microseconds(100));
       } else {
         rex::thread::MaybeYield();
@@ -1564,10 +1829,15 @@ object_ref<XThread> XThread::Restore(KernelState* kernel_state, stream::ByteStre
       rex::thread::set_current_thread_id(thread->handle());
       runtime::ThreadState::Bind(thread->thread_state_.get());
 
+      std::string active_name;
+      {
+        std::lock_guard<std::mutex> lock(thread->thread_lock_);
+        active_name = thread->thread_name_;
+      }
       // Set name immediately, if we have one.
-      thread->thread_->set_name(thread->name());
+      thread->thread_->set_name(active_name);
 
-      PROFILE_THREAD_ENTER(thread->name().c_str());
+      PROFILE_THREAD_ENTER(active_name.c_str());
 
       current_xthread_tls_ = thread;
 
@@ -1616,6 +1886,16 @@ void XHostThread::Execute() {
   // Let the kernel know we are starting.
   kernel_state_->OnThreadExecute(this);
 
+  // pgr3-nx (2026-12-01): a host thread that runs guest code (the audio worker calls the game's render-driver client)
+  // starts its context's FPSCR from the host's word, as XThread::Execute does for a guest thread. Left at 0, the first
+  // flush-mode switch of the guest code (enableFlushModeUnconditional: csr |= FlushMask; setcsr(csr)) wrote an MXCSR
+  // with FTZ / DAZ and every exception mask clear: Project Gotham Racing 3's XAudio mixer then stopped the PC build with
+  // C000008F (an inexact result) in its first second of sound (rr6-nx and kameo-nx met the same and masked it per game).
+  // Port 484 (hardened: pgr3_xhostthread_fpscr_host, on; false: the context's FPSCR left as made, as before).
+  if (thread_state_ && thread_state_->context() && REXCVAR_GET(pgr3_xhostthread_fpscr_host)) {
+    thread_state_->context()->fpscr.InitHost();
+  }
+
   int ret = host_fn_();
 
   // Exit.
@@ -1660,6 +1940,7 @@ extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_m
   g_guest_core_mask.store(others_mask, std::memory_order_relaxed);
   g_guest_main_core.store(main_core, std::memory_order_relaxed);
   g_guest_layout_gen.fetch_add(1, std::memory_order_acq_rel);
+  rex::kernel::NextWaitGateGeneration();  // game-code batch 4, idea 256: every thread's next wait is a full one
   rex::system::ApplyGuestCoreLayoutAtWait();  // the caller's own, now
   auto* kernel = rex::system::kernel_state();
   if (!kernel) return 0;
@@ -1673,4 +1954,71 @@ extern "C" uint32_t RexSetGuestThreadCoreLayout(int main_core, uint32_t others_m
   (void)others_preferred;
   return 0;
 #endif
+}
+
+// asura-nx (v1.0.0): a title's hook places its own thread; the guest core layout then leaves that thread alone (no key:
+// nothing changes until a title calls them).
+extern "C" void RexSwitchLockCurrentGuestThreadLayout(void) {
+#if REX_PLATFORM_SWITCH
+  t_layout_locked = true;
+  t_layout_applied = g_guest_layout_gen.load(std::memory_order_acquire);
+#endif
+}
+
+extern "C" bool RexSwitchSetCustomGuestThreadPlacement(int preferred_core, uint32_t core_mask, int priority) {
+#if REX_PLATFORM_SWITCH
+  if (t_guest_kind != 2) return false;
+  t_layout_locked = true;
+  t_layout_applied = g_guest_layout_gen.load(std::memory_order_acquire);
+  bool ok = true;
+  if (core_mask) ok = RexSwitchSetCurrentThreadMask(preferred_core, core_mask) && ok;
+  if (priority >= 0) ok = RexSwitchSetCurrentThreadPriorityOk(priority) && ok;
+  return ok;
+#else
+  (void)preferred_core;
+  (void)core_mask;
+  (void)priority;
+  return false;
+#endif
+}
+
+// Port 167 (from fnxf_xiii, its note of 2026-11-11): each guest thread's guest call chain, for the on-demand stall dump
+// (app/src/profiler/stall_watch_switch.cpp, the file stall_dump: a game stuck while it still draws). Its r1 (current
+// while it waits in a kernel call: the import reads its arguments from the context), then the back chain ([sp]) and
+// each frame's saved lr ([back - 8]), only inside the thread's own guest stack (its KTHREAD's base and limit: fnxf_xiii's
+// first walk read past a stack into an unmapped page and crashed). Lines into out (NUL-terminated); their length.
+extern "C" size_t RexGuestCallChains(char* out, size_t cap) {
+  if (!out || cap == 0)
+    return 0;
+  out[0] = 0;
+  auto* ks = rex::system::kernel_state();
+  if (!ks || !ks->object_table())
+    return 0;
+  auto* mem = ks->memory();
+  size_t n = 0;
+  for (const auto& t : ks->object_table()->GetObjectsByType<rex::system::XThread>()) {
+    if (!t->is_guest_thread() || !t->thread_state() || !t->thread_state()->context())
+      continue;
+    const uint32_t r1 = uint32_t(t->thread_state()->context()->r1.u64);
+    const auto* kt = t->guest_object() ? t->guest_object<rex::system::X_KTHREAD>() : nullptr;
+    const uint32_t base = kt ? uint32_t(kt->stack_base) : 0, limit = kt ? uint32_t(kt->stack_limit) : 0;
+    std::string chain;
+    uint32_t sp = r1;
+    for (int i = 0; i < 32 && limit && sp >= limit && sp + 4 <= base; ++i) {
+      const uint32_t back = __builtin_bswap32(*mem->TranslateVirtual<const uint32_t*>(sp));
+      if (back <= sp || back > base || back - 8 < limit)
+        break;
+      const uint32_t lr = __builtin_bswap32(*mem->TranslateVirtual<const uint32_t*>(back - 8));
+      chain += fmt::format(" {:08X}", lr);
+      sp = back;
+    }
+    const std::string line = fmt::format("[stall]   guest {:08X} \"{}\" r1 {:08X} (stack {:08X}-{:08X}):{}\n", t->handle(),
+                                         t->name(), r1, limit, base, chain);
+    if (n + line.size() + 1 > cap)
+      break;
+    std::memcpy(out + n, line.data(), line.size());
+    n += line.size();
+    out[n] = 0;
+  }
+  return n;
 }

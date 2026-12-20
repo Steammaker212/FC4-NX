@@ -95,6 +95,9 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
 
   // --- Virtual hooks for customization ---
 
+  /// Called right after built-in and user TOML configs load, before system/logging init.
+  virtual void OnPostConfig() {}
+
   /// Called before Runtime::Setup(). Override to modify backend config.
   virtual void OnPreSetup(RuntimeConfig& config) {}
 
@@ -258,6 +261,8 @@ class ReXApp : public ui::WindowedApp, public ui::WindowListener, public ui::Win
   ui::ImmediateDrawer* immediate_drawer() const { return immediate_drawer_.get(); }
   system::AchievementManager& achievements() const;
 
+  // blur-nx (2026-11-18): the config file the app reads (an app's own menu writes the player's settings into it).
+  const std::filesystem::path& config_path() const { return config_path_; }
   const std::filesystem::path& game_data_root() const { return game_data_root_; }
   const std::filesystem::path& user_data_root() const { return user_data_root_; }
   const std::filesystem::path& update_data_root() const { return update_data_root_; }

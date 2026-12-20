@@ -7,6 +7,7 @@
 #include "globals.h"
 #include "profiler/profiler.h"
 #include "renut_engine/display_sync.h"  // banjo-nx (2026-10-19, latency batch 3)
+#include "renut_engine/limiter_spin.h"  // port 698
 
 #include <chrono>
 #include <cstdlib>
@@ -175,12 +176,13 @@ void renutFrameLimit()
 			previousRelease = release;
 			next = clock::time_point(std::chrono::duration_cast<clock::duration>(std::chrono::nanoseconds(release)));
 			if (next > now) {
-				constexpr auto kTail = std::chrono::microseconds(400);
+				const bool hint = renut::limiter::SpinHintOn();  // port 698
+				const auto kTail = renut::limiter::Tail(hint);
 				for (;;) {
 					now = clock::now();
 					if (now >= next) break;
 					if (next - now > kTail) std::this_thread::sleep_for(next - now - kTail);
-					else std::this_thread::yield();
+					else renut::limiter::SpinPause(hint);
 				}
 			}
 			banjo::display_sync::NoteRelease(release, anchored);
@@ -200,7 +202,8 @@ void renutFrameLimit()
 #if defined(_WIN32)
 	HANDLE timer = renutFrameTimer();
 #endif
-	constexpr auto kSpinTail = std::chrono::microseconds(400);
+	const bool spinHint = renut::limiter::SpinHintOn();  // port 698
+	const auto kSpinTail = renut::limiter::Tail(spinHint);
 	for (;;) {
 		now = clock::now();
 		if (now >= next) break;
@@ -223,7 +226,7 @@ void renutFrameLimit()
 			std::this_thread::sleep_for(waitFor);
 #endif
 		} else {
-			std::this_thread::yield();  // brief sub-ms tail for pacing accuracy
+			renut::limiter::SpinPause(spinHint);  // brief sub-ms tail for pacing accuracy (port 698: the hint, or yield)
 		}
 	}
 }

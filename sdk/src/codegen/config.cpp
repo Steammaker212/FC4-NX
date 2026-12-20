@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 
 #include <rex/codegen/config.h>
+#include <rex/codegen/switch_selector.h>
 #include <rex/logging.h>
 
 #include "codegen_logging.h"
@@ -121,6 +122,11 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
   MergeBool(cfg.rotateWordShifts, toml["rotate_word_shifts"].value_or(false), hasBool("rotate_word_shifts"),
             "rotate_word_shifts");
   MergeBool(cfg.fctiInline, toml["fcti_inline"].value_or(false), hasBool("fcti_inline"), "fcti_inline");
+  // port 467: on by default
+  MergeBool(cfg.fctid2p63Exact, toml["fctid_2p63_exact"].value_or(true), hasBool("fctid_2p63_exact"),
+            "fctid_2p63_exact");
+  MergeBool(cfg.shiftCarryExact, toml["shift_carry_exact"].value_or(true), hasBool("shift_carry_exact"),
+            "shift_carry_exact");
   MergeBool(cfg.fpCopyPairs, toml["fp_copy_pairs"].value_or(false), hasBool("fp_copy_pairs"), "fp_copy_pairs");
   MergeBool(cfg.fpCopyForwarding, toml["fp_copy_forwarding"].value_or(false), hasBool("fp_copy_forwarding"),
             "fp_copy_forwarding");
@@ -128,6 +134,8 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
             hasBool("fp_copy_only_functions"), "fp_copy_only_functions");
   MergeBool(cfg.dcbtPrefetch, toml["dcbt_prefetch"].value_or(false), hasBool("dcbt_prefetch"), "dcbt_prefetch");
   MergeBool(cfg.divInline, toml["div_inline"].value_or(false), hasBool("div_inline"), "div_inline");
+  MergeBool(cfg.jumpTableRejectEarlierTarget, toml["jump_table_reject_earlier_target"].value_or(false),
+            hasBool("jump_table_reject_earlier_target"), "jump_table_reject_earlier_target");  // tekken6-nx
   MergeBool(cfg.vmxExactMinMax, toml["vmx_exact_minmax"].value_or(false), hasBool("vmx_exact_minmax"),
             "vmx_exact_minmax");
   MergeBool(cfg.vmxFusedMadd, toml["vmx_fused_madd"].value_or(false), hasBool("vmx_fused_madd"), "vmx_fused_madd");
@@ -136,6 +144,24 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
   MergeBool(cfg.vmxCmpbNan, toml["vmx_cmpb_nan"].value_or(false), hasBool("vmx_cmpb_nan"), "vmx_cmpb_nan");
   MergeBool(cfg.vmxDotOverflowQnan, toml["vmx_dot_overflow_qnan"].value_or(false), hasBool("vmx_dot_overflow_qnan"),
             "vmx_dot_overflow_qnan");
+  // renut-ultimate (2026-11-16, port 144; tw2de_nx's): off by default.
+  MergeBool(cfg.vcmpbfpCr6Exact, toml["vcmpbfp_cr6_exact"].value_or(false), hasBool("vcmpbfp_cr6_exact"),
+            "vcmpbfp_cr6_exact");
+  MergeBool(cfg.vupkd3dExact, toml["vupkd3d_exact"].value_or(false), hasBool("vupkd3d_exact"), "vupkd3d_exact");
+  MergeBool(cfg.vupkd3dPacked64Exact, toml["vupkd3d_packed64_exact"].value_or(true),
+            hasBool("vupkd3d_packed64_exact"), "vupkd3d_packed64_exact");  // pgr3-nx (2026-12-02)
+  MergeBool(cfg.fpscrMovesExact, toml["fpscr_moves_exact"].value_or(false), hasBool("fpscr_moves_exact"),
+            "fpscr_moves_exact");
+  MergeBool(cfg.extraInstructions, toml["extra_instructions"].value_or(false), hasBool("extra_instructions"),
+            "extra_instructions");
+  MergeBool(cfg.spinHintYield, toml["spin_hint_yield"].value_or(false), hasBool("spin_hint_yield"),
+            "spin_hint_yield");  // port 144
+  MergeBool(cfg.vmx360Estimates, toml["vmx_360_estimates"].value_or(false), hasBool("vmx_360_estimates"),
+            "vmx_360_estimates");  // port 144
+  MergeBool(cfg.vmxDot360, toml["vmx_dot_360"].value_or(false), hasBool("vmx_dot_360"), "vmx_dot_360");  // port 144
+  MergeBool(cfg.exactFp, toml["exact_fp"].value_or(false), hasBool("exact_fp"), "exact_fp");  // port 144
+  MergeBool(cfg.exactFpLog, toml["exact_fp_log"].value_or(false), hasBool("exact_fp_log"), "exact_fp_log");
+  MergeBool(cfg.fpOriginLog, toml["fp_origin_log"].value_or(false), hasBool("fp_origin_log"), "fp_origin_log");
   MergeBool(cfg.skipMsr, toml["skip_msr"].value_or(false), hasBool("skip_msr"), "skip_msr");
   MergeBool(cfg.ctrAsLocalVariable, toml["ctr_as_local"].value_or(false), hasBool("ctr_as_local"),
             "ctr_as_local");
@@ -312,6 +338,7 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
 
       auto address_opt = (*table)["address"].value<uint32_t>();
       auto register_opt = (*table)["register"].value<uint32_t>();
+      auto selector_mask_opt = (*table)["selector_mask"].value<int64_t>();  // port 802 (tekken6-nx)
       auto labels_array = (*table)["labels"].as_array();
 
       if (!address_opt) {
@@ -329,7 +356,8 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
       // Keys other than these are not read. The usual cause is a [functions] line appended to a file whose last
       // table is a [[switch_tables]] entry: TOML puts the key in that entry and the function is never declared.
       for (const auto& [key, value] : *table) {
-        if (key.str() != "address" && key.str() != "register" && key.str() != "labels") {
+        if (key.str() != "address" && key.str() != "register" && key.str() != "labels" &&
+            key.str() != "selector_mask") {
           REXCODEGEN_WARN(
               "Ignored key '{}' in the [[switch_tables]] entry for 0x{:08X} ({}): a [functions] line placed after "
               "a [[switch_tables]] header belongs to that switch table",
@@ -341,6 +369,11 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
       jt.bctrAddress = *address_opt;
       jt.tableAddress = 0;
       jt.indexRegister = static_cast<uint8_t>(*register_opt);
+      if (!SelectorMaskIsValid(selector_mask_opt)) {
+        REXCODEGEN_WARN("[[switch_tables]] 0x{:08X} ({}): selector_mask {} is not a mask of 1 to 32 bits; ignored", *address_opt,
+                        filePath, *selector_mask_opt);
+      }
+      jt.selectorMask = SelectorMaskOf(selector_mask_opt);
 
       for (auto& label : *labels_array) {
         if (auto label_val = label.value<int64_t>()) {
@@ -475,6 +508,16 @@ void ApplyToml(const toml::table& toml, RecompilerConfig& cfg, const std::string
         cfg.nonArgumentKeep.insert(static_cast<uint32_t>(*addr));
       else
         REXCODEGEN_ERROR("non_argument_as_local_keep: expected function addresses ({})", filePath);
+    }
+  }
+
+  // renut-ultimate (2026-11-16, port 144): exact_fp_functions -> exactFpFunctions (set), the functions that get exact_fp.
+  if (auto exactArray = toml["exact_fp_functions"].as_array()) {
+    for (auto& entry : *exactArray) {
+      if (auto addr = entry.value<int64_t>())
+        cfg.exactFpFunctions.insert(static_cast<uint32_t>(*addr));
+      else
+        REXCODEGEN_ERROR("exact_fp_functions: expected function addresses ({})", filePath);
     }
   }
 

@@ -22,6 +22,31 @@
 #include <rex/system/xmemory.h>  // banjo-nx (2026-10-19): rex::memory::MarkStoreCardsAt
 #include <rex/ppc/context.h>
 
+// renut-ultimate (2026-12-09, game-code idea 18; docs/game-code-ideas.md): the globals the machine copies read on their
+// hot paths, declared hidden on the Switch. The NRO is one static executable, but -fPIE has GCC reach an extern variable
+// through the GOT (adrp, a load of its address, then the load itself); hidden, it is adrp + add (or the load's own
+// offset): one dependent load fewer at each site. The same variables, the same values: only how their address is
+// found changes. A redeclaration (GCC keeps the hidden visibility whichever declaration comes first). CMake
+// RENUT_GOT_FREE_GLOBALS=OFF (REX_GLOBALS_VIA_GOT): through the GOT as before.
+#if defined(__SWITCH__) && defined(__aarch64__) && !defined(REX_GLOBALS_VIA_GOT)
+extern "C" __attribute__((visibility("hidden"))) unsigned char rex_card_groups[];
+extern "C" __attribute__((visibility("hidden"))) unsigned char g_rex_atomic_legacy_barrier;
+extern "C" __attribute__((visibility("hidden"))) unsigned char g_rex_guest_cas_seq_cst;
+extern "C" __attribute__((visibility("hidden"))) unsigned char g_rex_site_cache_dirty;
+// (rex/system/xmemory.h declares the card groups inside rex::memory: an extern "C" declaration in a namespace is a
+// declaration of its own for GCC's visibility, so its uses (xmemory.h's range marks, CardPage below) kept the GOT until
+// it was redeclared there too: 354 GOT loads of rex_card_groups in one shard.)
+namespace rex::memory {
+extern "C" __attribute__((visibility("hidden"))) u8 rex_card_groups[0x4000];
+}
+namespace banjo::renut_gpu {
+extern __attribute__((visibility("hidden"))) std::atomic<int> g_ab_off;
+}
+namespace banjo::hand {
+extern __attribute__((visibility("hidden"))) uint8_t g_state[];
+}
+#endif
+
 namespace banjo::hand {
 // banjo_hot_count: one call of a hand-written native (hot/banjo_hand_natives.h) with its size (banjo_hot_guest.cpp).
 void Count(uint32_t which, uint32_t n);
@@ -111,9 +136,76 @@ struct WriteLog {
 
 // banjo-nx (2026-10-19): a range a hand-written native writes (outside the stack) marks its store cards, as the guest
 // code's stores would (rex/system/xmemory.h; Renut proves its cached vertex and index copies by them).
+// blur-nx (2026-11-13, M-22 of docs/cpu-moonshots-50-1113.md): a range of one or two pages (nearly every native store)
+// marks as the copies' own stores do (banjo_hot_prelude.h's rex_card_mark_, VS-11/VS-12): only the pages whose card
+// Renut reads (the views it checks and the page in front of each), the card byte written only when it is not zero yet.
+// MarkStoreCardsAt's page loop became a memset call (the copies held at least 136 card-range `bl memset`s, about
+// 0.5 ms a frame, mostly in the job-queue and audio copies the hand natives are inlined into). Exact for every card
+// Renut reads (the other cards are never read); a longer range marks as before. BLUR_CARD_RUN_ALL_PAGES: as before.
+#if !defined(BLUR_CARD_RUN_ALL_PAGES)
+[[gnu::always_inline]] inline void CardPage(uint8_t* base, uint32_t page) {
+#if defined(REX_CARD_BIT_TEST)  // game-code ideas 234 and 251: the short test and the shared routine, as the copies' own stores
+#if defined(REX_CARD_STRAIGHT)  // idea 262 (banjo_hot_card_runs.h): the card itself is the test
+  {
+#else
+  if (page >= 0x80000u) {
+#endif
+    uint8_t* const card = base + page;
+    if (__builtin_expect(*(volatile const uint8_t*)card != 0, 0)) {
+#if defined(__SWITCH__) && defined(REX_QUIET_CARDS)
+      __asm__ volatile("adr x17, 1f\n\tb RexQuietCardMark_%w0\n1:" : : "r"(page << 12), "m"(*(const unsigned char(*)[])base) : "x16", "x17");
+#else
+      *(volatile uint8_t*)card = 0;
+#if defined(__SWITCH__)
+      __asm__ volatile("dmb ishst\n\tstrb wzr, [%0, %1]" : : "r"(rex::memory::rex_card_groups), "r"((uintptr_t)(page >> 6)));
+#endif
+#endif
+    }
+  }
+  return;
+#endif
+#if !defined(REX_CARD_RANGE_PLAIN)  // game-code idea 55: pages are 20 bits here (Card's first / last)
+  if (page > 0x9FFFEu || page - 0x7EFFFu <= 0x1000u) {
+#else
+  if (page - 0x9FFFFu <= 0x60000u || page - 0x7EFFFu <= 0x1000u) {
+#endif
+    uint8_t* const card = base + page;
+    if (*card) {
+      // pgr4-nx (2026-12-08, the card groups; rex/system/xmemory.h): the line's group zeroed after the card, behind a
+      // store barrier (renut_pch.h's rex_card_gen_).
+#if defined(__SWITCH__) && !defined(REX_CARD_GROUP_PLAIN_ASM)  // game-code idea 65 (banjo_hot_card_runs.h)
+      *(volatile uint8_t*)card = 0;
+      __asm__ volatile("dmb ishst\n\tstrb wzr, [%0, %1]"
+                       : : "r"(rex::memory::rex_card_groups), "r"((uintptr_t)(page >> 6)));
+#else
+      *card = 0;
+#if defined(__SWITCH__)  // port 655: the Switch's only (rex/system/xmemory.h)
+      __asm__ volatile("dmb ishst\n\tstrb wzr, [%1]" : : "m"(*card), "r"(rex::memory::rex_card_groups + (page >> 6)));
+#endif
+#endif
+    }
+  }
+}
+[[gnu::always_inline]] inline void Card(uint8_t* base, uint32_t addr, uint32_t len) {
+  if (!len) return;
+  const uint64_t end = uint64_t(addr) + len - 1;
+  const uint32_t first = addr >> 12;
+  const uint32_t last = end > 0xFFFFFFFFull ? 0xFFFFFu : uint32_t(end >> 12);
+  // Game-code idea 265 (2026-12-14): which way is the usual one is said here: GCC guessed even odds and put the first page's
+  // card at the function's far end in places (0.7 % of the game threads' samples on the Switch stood at the first instruction
+  // there). At most 4,096 bytes are on two pages at most: nothing to ask where the length is a constant.
+  if ((__builtin_constant_p(len) && len <= 4096) || __builtin_expect(last - first <= 1, 1)) {
+    CardPage(base, first);
+    if (__builtin_expect(last != first, 0)) CardPage(base, last);
+    return;
+  }
+  rex::memory::MarkStoreCardsAt(base, addr, len);
+}
+#else
 [[gnu::always_inline]] inline void Card(uint8_t* base, uint32_t addr, uint32_t len) {
   rex::memory::MarkStoreCardsAt(base, addr, len);
 }
+#endif
 
 // The copy that runs: nothing is recorded, nothing stops it. Every member folds to a constant.
 struct Fast {
@@ -149,7 +241,42 @@ struct Counting {
   void Hand(uint32_t which, uint32_t n) { ::banjo::hand::Count(which, n); }
 };
 
+// ssasr-nx (2026-11-26, batch 4 row 11): the redundancy census of the copies (REX_SSASR_MEMO_CENSUS, a PC census
+// build; tools/ssasr_memo_census.py puts REX_SSASR_MEMO_NOTE(addr) at the top of every copy's running form). Each copy
+// hashes its argument registers (r3-r10, f1-f8) at entry and counts the calls whose hash is one of its last eight:
+// the most a memo keyed by the arguments could skip (an upper bound: memory the function reads can differ).
+struct MemoSite {
+  uint32_t addr = 0;
+  std::atomic<uint64_t> calls{0}, repeats{0};
+  uint64_t recent[8] = {};
+  uint32_t next = 0;
+  MemoSite* link = nullptr;
+};
+void MemoRegister(MemoSite* site, uint32_t addr);
+[[gnu::always_inline]] inline void MemoNote(MemoSite& site, uint32_t addr, const PPCContext& ctx) {
+  if (site.addr == 0) [[unlikely]] MemoRegister(&site, addr);
+  uint64_t h = 0x9E3779B97F4A7C15ull;
+  const uint64_t words[] = {ctx.r3.u64, ctx.r4.u64, ctx.r5.u64, ctx.r6.u64, ctx.r7.u64, ctx.r8.u64, ctx.r9.u64,
+                            ctx.r10.u64, ctx.f1.u64, ctx.f2.u64, ctx.f3.u64, ctx.f4.u64, ctx.f5.u64, ctx.f6.u64,
+                            ctx.f7.u64, ctx.f8.u64};
+  for (uint64_t w : words) h = (h ^ w) * 0x100000001B3ull;
+  site.calls.fetch_add(1, std::memory_order_relaxed);
+  for (uint64_t r : site.recent)
+    if (r == h) {
+      site.repeats.fetch_add(1, std::memory_order_relaxed);
+      return;
+    }
+  site.recent[site.next++ & 7] = h;
+}
+
 }  // namespace banjo::hot
+
+#if defined(REX_SSASR_MEMO_CENSUS) && !defined(__SWITCH__)
+#define REX_SSASR_MEMO_NOTE(addr) \
+  do { static ::banjo::hot::MemoSite rex_memo_site_; ::banjo::hot::MemoNote(rex_memo_site_, (addr), ctx); } while (0)
+#else
+#define REX_SSASR_MEMO_NOTE(addr) ((void)0)
+#endif
 
 // The stores of the copies (tools/localize_native.py renames REX_STORE_* to these): recorded, then made.
 #define BANJO_HOT_STORE_U8(x, y) (s.Note((u32)(x), 1) ? (void)(REX_STORE_U8(x, y)) : (void)0)
@@ -174,8 +301,37 @@ struct Counting {
   (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_U32(r, d, y), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
 #define BANJO_HOT_STORE_D_U64_C(r, d, y) \
   (s.Note((u32)(r) + (u32)(d), 8) ? (void)(REX_STORE_D_U64(r, d, y), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+// blur-nx (2026-11-13, M-23): tools/float_loads.py's single stores from the vector unit, as the 32-bit ones.
+#define BANJO_HOT_STORE_F32ANY(x, v) (s.Note((u32)(x), 4) ? (void)(REX_STORE_F32ANY(x, v)) : (void)0)
+#define BANJO_HOT_STORE_D_F32ANY(r, d, v) \
+  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32ANY(r, d, v)) : (void)0)
+#define BANJO_HOT_STORE_F32ANY_C(x, v) (s.Note((u32)(x), 4) ? (void)(REX_STORE_F32ANY(x, v), REX_CARD(x)) : (void)0)
+#define BANJO_HOT_STORE_D_F32ANY_C(r, d, v) \
+  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32ANY(r, d, v), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+// renut-ultimate (2026-12-09, game-code idea 86; tools/double_stores.py): a double stored from the vector unit, as the
+// 64-bit ones.
+#define BANJO_HOT_STORE_D_F64BE(r, d, f) (s.Note((u32)(r) + (u32)(d), 8) ? (void)(REX_STORE_D_F64BE(r, d, f)) : (void)0)
+#define BANJO_HOT_STORE_D_F64BE_C(r, d, f) \
+  (s.Note((u32)(r) + (u32)(d), 8) ? (void)(REX_STORE_D_F64BE(r, d, f), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
+// renut-ultimate (2026-12-09, game-code idea 88; tools/single_stores.py): a plain conversion's single stored from the
+// vector unit, as the 32-bit ones.
+#define BANJO_HOT_STORE_F32BE(x, f) (s.Note((u32)(x), 4) ? (void)(REX_STORE_F32BE(x, f)) : (void)0)
+#define BANJO_HOT_STORE_F32BE_C(x, f) (s.Note((u32)(x), 4) ? (void)(REX_STORE_F32BE(x, f), REX_CARD(x)) : (void)0)
+#define BANJO_HOT_STORE_D_F32BE(r, d, f) (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32BE(r, d, f)) : (void)0)
+#define BANJO_HOT_STORE_D_F32BE_C(r, d, f) \
+  (s.Note((u32)(r) + (u32)(d), 4) ? (void)(REX_STORE_D_F32BE(r, d, f), REX_CARD((u32)(r) + (u32)(d))) : (void)0)
 // sasrt-nx (2026-11-11, port 74; its idea 52): a prefetch of the guest node a pointer-chasing loop just loaded
 // (tools/localize_native.py, PREFETCH). A hint: it cannot fault. CMake SASRT_HOT_PREFETCH=OFF: nothing.
+// ssasr-nx (2026-11-26, the non-exact batch row 3; tools/ssasr_copy_rewrites.py): a stack word's load back across stores
+// that do not go through r1. REX_SSASR_FWD_LOOSE (CMake SSASR_NON_EXACT): the stored value (the frame assumed not
+// written through the guest's other pointers; the guard compares); otherwise the load, as before.
+#ifndef REX_SFWD_LOOSE
+#if defined(REX_SSASR_FWD_LOOSE)
+#define REX_SFWD_LOOSE(stored, load) (stored)
+#else
+#define REX_SFWD_LOOSE(stored, load) (load)
+#endif
+#endif
 #ifndef REX_PREFETCH_GUEST
 #if defined(SASRT_HOT_PREFETCH_OFF)
 #define REX_PREFETCH_GUEST(a) ((void)0)
@@ -186,7 +342,9 @@ struct Counting {
 // sasrt-nx (2026-11-11, port 74; its idea 39): tools/localize_native.py's store-card runs; nothing unless
 // banjo_hot_prelude.h (the bulk shards, CMake SASRT_HOT_CARD_RUNS, copies written with the runs) defines them.
 #ifndef REX_CARD_RUN_DECL
-#define REX_CARD_RUN_DECL
+// renut-ultimate (2026-12-09, game-code idea 11): the run's variable even without the runs (unused then): a member that
+// takes its caller's run by reference (u32& rex_card_run) is called with it in every build.
+#define REX_CARD_RUN_DECL [[maybe_unused]] uint32_t rex_card_run = 0;
 #endif
 #ifndef REX_CARD_FLUSH
 #define REX_CARD_FLUSH() ((void)0)

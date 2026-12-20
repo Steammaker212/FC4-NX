@@ -37,6 +37,13 @@
 
 REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
 
+// Port 770 (2026-12-14, upstream ReXGlue SDK v0.15.0, its d3c0c71b of 2026-12-13, with Graine25; BSD 3-Clause).
+REXCVAR_DEFINE_BOOL(ring_publish_before_wait, true, "GPU",
+                    "The command ring's read position is written back for the game before the ring waits for the game "
+                    "(WAIT_REG_MEM): a game may wait for room in the ring before it writes what the ring waits for "
+                    "(upstream ReXGlue v0.15.0). false: the position as of the last whole step, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(clear_memory_page_state, true, "GPU",
                     "Refresh page-valid state from GPU-written memory at frame end. "
                     "Disable for minor CPU overhead reduction, but may break memory coherency.")
@@ -324,6 +331,23 @@ bool CommandProcessor::SetupContext() {
 void CommandProcessor::ShutdownContext() {}
 
 void CommandProcessor::InitializeRingBuffer(uint32_t ptr, uint32_t size_log2) {
+  // fable2-nx (2026-11-25, the emulated GPU hanging at the first frame): Fable calls VdInitializeRingBuffer three times,
+  // the last from another guest thread after it has already kicked commands into the ring. Moving the ring under the
+  // running GPU thread lost its place, so the change is made on the GPU thread, between batches; and a ring initialized
+  // again starts empty, its write pointer at 0 as well as its read pointer (the game writes it from 0 again).
+  if (worker_running_ && worker_thread_ && !system::XThread::IsInThread(worker_thread_.get())) {
+    thread::Fence fence;
+    CallInThread([this, ptr, size_log2, &fence]() {
+      InitializeRingBuffer(ptr, size_log2);
+      fence.Signal();
+    });
+#if !REX_PLATFORM_SWITCH
+    write_ptr_index_event_->Set();
+#endif
+    fence.Wait();
+    return;
+  }
+  write_ptr_index_ = 0;
   read_ptr_index_ = 0;
   primary_buffer_ptr_ = ptr;
   primary_buffer_size_ = uint32_t(1) << (size_log2 + 3);
@@ -668,7 +692,9 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
                                               : 0x100u;
   uint32_t published = read_index;
 
+  primary_reader_ = &reader;  // port 770
   do {
+    primary_packet_start_ = uint32_t(reader.read_offset() / sizeof(uint32_t));
     if (!ExecutePacket(&reader)) {
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");
@@ -687,6 +713,7 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
       }
     }
   } while (reader.read_count());
+  primary_reader_ = nullptr;
 
   OnPrimaryBufferEnd();
 
@@ -1050,6 +1077,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool is_memory = (wait_info & 0x10) != 0;
 
   bool matched = false;
+  bool published = false;  // port 770
   do {
     uint32_t value = 0;
     if (is_memory) {
@@ -1090,6 +1118,17 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         break;
     }
     if (!matched) {
+      // Port 770: everything before this packet is done (a wait inside an indirect buffer: before the packet that started
+      // the buffer), so the game may have its room in the ring now.
+      if (!published) {
+        published = true;
+        static const bool publish = REXCVAR_GET(ring_publish_before_wait);
+        if (publish && primary_reader_ && read_ptr_writeback_ptr_) {
+          memory::store_and_swap<uint32_t>(
+              memory_->TranslatePhysical(read_ptr_writeback_ptr_),
+              reader == primary_reader_ ? uint32_t(reader->read_offset() / sizeof(uint32_t)) : primary_packet_start_);
+        }
+      }
       // Wait.
       if (wait >= 0x100) {
         PrepareForWait();

@@ -32,6 +32,7 @@
 
 #include "st_glsl_to_tgsi.h"
 #include "uam_log.h" // SwitchWakerHD patch 4
+extern "C" unsigned nv50_ir_get_banjo_flags2(); // port 794 (nv50_ir_peephole.cpp): bit 1, uam patch 17 undone
 
 #include "glsl/glsl_parser_extras.h" // fincs-edit
 #include "glsl/ir_optimization.h" // fincs-edit
@@ -1642,27 +1643,33 @@ glsl_to_tgsi_visitor::visit_expression(ir_expression* ir, st_src_reg *op)
    case ir_unop_dFdy_coarse:
    case ir_unop_dFdy_fine:
    {
-      /* The X component contains 1 or -1 depending on whether the framebuffer
-       * is a FBO or the window system buffer, respectively.
-       * It is then multiplied with the source operand of DDY.
+      /* pgr3-nx (2026-12-15, uam patch 17): Mesa multiplies the operand by
+       * STATE_FB_WPOS_Y_TRANSFORM.x, 1 or -1 by the window's origin. uam gives
+       * that state no storage: it read word 0 of constant buffer 0, which
+       * deko3d's driver buffer holds as gl_BaseVertex, so every dFdy was 0.
+       * deko3d's origin does not change under a shader: the derivative as the
+       * hardware takes it, the row below minus the row above (HLSL's ddy).
+       * Port 794: the second flags word's bit 1 (renut_deko3d_uam_dfdy_exact =
+       * false) gives Mesa's form back, the multiply by the unbacked state.
        */
-      static const gl_state_index16 transform_y_state[STATE_LENGTH]
-         = { STATE_INTERNAL, STATE_FB_WPOS_Y_TRANSFORM };
-
-      unsigned transform_y_index =
-         _mesa_add_state_reference(this->prog->Parameters,
-                                   transform_y_state);
-
-      st_src_reg transform_y = st_src_reg(PROGRAM_STATE_VAR,
-                                          transform_y_index,
-                                          glsl_type::vec4_type);
-      transform_y.swizzle = SWIZZLE_XXXX;
-
-      st_src_reg temp = get_temp(glsl_type::vec4_type);
-
-      emit_asm(ir, TGSI_OPCODE_MUL, st_dst_reg(temp), transform_y, op[0]);
+      if (nv50_ir_get_banjo_flags2() & 1u) {
+         static const gl_state_index16 transform_y_state[STATE_LENGTH]
+            = { STATE_INTERNAL, STATE_FB_WPOS_Y_TRANSFORM };
+         unsigned transform_y_index =
+            _mesa_add_state_reference(this->prog->Parameters,
+                                      transform_y_state);
+         st_src_reg transform_y = st_src_reg(PROGRAM_STATE_VAR,
+                                             transform_y_index,
+                                             glsl_type::vec4_type);
+         transform_y.swizzle = SWIZZLE_XXXX;
+         st_src_reg temp = get_temp(glsl_type::vec4_type);
+         emit_asm(ir, TGSI_OPCODE_MUL, st_dst_reg(temp), transform_y, op[0]);
+         emit_asm(ir, ir->operation == ir_unop_dFdy_fine ?
+              TGSI_OPCODE_DDY_FINE : TGSI_OPCODE_DDY, result_dst, temp);
+         break;
+      }
       emit_asm(ir, ir->operation == ir_unop_dFdy_fine ?
-           TGSI_OPCODE_DDY_FINE : TGSI_OPCODE_DDY, result_dst, temp);
+           TGSI_OPCODE_DDY_FINE : TGSI_OPCODE_DDY, result_dst, op[0]);
       break;
    }
 
@@ -4151,6 +4158,9 @@ glsl_to_tgsi_visitor::visit(ir_call *ir)
       return;
    case ir_intrinsic_read_first_invocation:
       visit_generic_intrinsic(ir, TGSI_OPCODE_READ_FIRST);
+      return;
+   case ir_intrinsic_dk_h2op: /* pgr4-nx patch 1 (packed half precision) */
+      visit_generic_intrinsic(ir, TGSI_OPCODE_H2OP);
       return;
    case ir_intrinsic_read_invocation:
       visit_generic_intrinsic(ir, TGSI_OPCODE_READ_INVOC);

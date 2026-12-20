@@ -24,6 +24,12 @@ Only the f_ bodies (the copies that run); the o_ bodies (the original statements
 Idempotent: a converted store no longer has its card, and the inserted card statements end stretches.
 
 Run by post_codegen.py after store_cards.py.
+
+renut-ultimate (2026-12-09, game-code idea 15; docs/game-code-ideas.md): one card statement, REX_CARD(r + d_min), when
+every byte the group stores lies within 4096 bytes of r + d_min (d_max - d_min <= 4088: an 8-byte store at d_max ends
+inside). Renut counts page P + 1 as written when card P is zero (render/draw.cpp's PagesCleanImpl reads a range's cards
+from the page before its first), so card P covers the group's bytes in P and P + 1. RENUT_CARD_GROUPS_ONE=0: the
+second card at d_max as before.
 """
 import argparse
 import glob
@@ -31,8 +37,12 @@ import os
 import re
 import sys
 
-STORE = re.compile(r'^(\s*)BANJO_HOT_STORE_D_U(8|16|32|64)_C\(([A-Za-z_]\w*\.(?:u8|u16|u32|u64|s8|s16|s32|s64)), (-?\d+), (.*)\);\s*$')
-FUNC_START = re.compile(r'^(?:\[\[gnu::always_inline\]\] )?static (?:inline )?void ([fo])_sub_[0-9A-F]+\(.*\{\s*$')
+ONE_CARD = os.environ.get('RENUT_CARD_GROUPS_ONE', '1') != '0'  # game-code idea 15
+
+STORE = re.compile(r'^(\s*)BANJO_HOT_STORE_D_(U8|U16|U32|U64|F32ANY|F64ANY)_C\(([A-Za-z_]\w*\.(?:u8|u16|u32|u64|s8|s16|s32|s64)), (-?\d+), (.*)\);\s*$')
+# (renut-ultimate 2026-12-13, game-code idea 162: every form tools/localize_native.py writes: the roots' BANJO_HOT_ROOT_SPEC, the
+# out-of-line members' [[gnu::noinline, gnu::cold]]; the pattern before passed the roots by, 1,567 copies of 1,567)
+FUNC_START = re.compile(r'^(?:(?:\[\[[\w:, ]+\]\]|BANJO_HOT_ROOT_SPEC) )?static (?:inline )?void ([fo])_sub_[0-9A-F]+\(.*\{\s*$')
 FUNC_END = re.compile(r'^\}\s*$')
 # Anything that ends a straight stretch.
 BREAK = re.compile(
@@ -86,7 +96,10 @@ def process_body(lines, stats):
         for i in g['stores']:
             out[i] = out[i].replace('_C(', '(', 1)
         cards = ['%sREX_CARD((u32)(%s) + (u32)(%d));\n' % (g['indent'], base, g['dmin'])]
-        if g['dmax'] != g['dmin']:
+        if ONE_CARD and g['dmax'] - g['dmin'] <= 4096 - 8:
+            if g['dmax'] != g['dmin']:
+                stats['one'] = stats.get('one', 0) + 1  # game-code idea 15: card P covers P + 1
+        elif g['dmax'] != g['dmin']:
             cards.append('%sREX_CARD((u32)(%s) + (u32)(%d));\n' % (g['indent'], base, g['dmax']))
         # after the group's last store (and the folded stop check that follows it)
         at = g['stores'][-1] + 1
@@ -184,6 +197,8 @@ def main():
         process_file(p, stats)
     print('card_groups: %d groups of card stores (%d stores, %d card statements instead) in %d copies' %
           (stats['groups'], stats['stores'], stats['cards'], stats['files']))
+    if stats.get('one'):
+        print('card_groups: %d groups marked by one card (game-code idea 15)' % stats['one'])
     return 0
 
 

@@ -19,11 +19,17 @@
 #include <thread>
 #include <vector>
 
+#include <rex/kernel/xam/keyboard_rules.h>
 #include <rex/logging.h>
 #include <rex/string.h>
 
 #if REX_PLATFORM_SWITCH
 #include <switch.h>
+
+// Port 717 (FNV-NX v1.1, its 6b932cf: the hard freeze at the name entry): the renderer pauses its presents while the
+// keyboard applet has the display (present.cpp, renut_keyboard_pause_present). Weak: a build without that renderer
+// shows the keyboard as before.
+extern "C" __attribute__((weak)) void RexSwitchKeyboardPausePresentation(bool) {}
 #endif
 
 namespace rex::kernel::xam {
@@ -65,6 +71,20 @@ void WaitForButtonsReleased() {
 }
 
 }  // namespace
+
+// Port 830 (pes13-nx, f44d36ae): the free bytes of the System memory pool (the one `hid` draws on), or
+// kSystemPoolUnknown. The SVC is only called when this process may (envIsSyscallHinted: a forbidden SVC kills it).
+uint64_t SwitchSystemPoolFree() {
+  if (!envIsSyscallHinted(0x6F)) {  // svcGetSystemInfo
+    return kSystemPoolUnknown;
+  }
+  u64 total = 0, used = 0;
+  if (R_FAILED(svcGetSystemInfo(&total, SystemInfoType_TotalPhysicalMemorySize, INVALID_HANDLE, 2)) ||
+      R_FAILED(svcGetSystemInfo(&used, SystemInfoType_UsedPhysicalMemorySize, INVALID_HANDLE, 2))) {
+    return kSystemPoolUnknown;
+  }
+  return PoolFreeBytes(total, used);
+}
 
 // Shows the keyboard and waits for the player (the caller's thread blocks until the applet closes: the kernel's
 // dispatch thread, a host thread that holds no lock, while the game keeps running as on the 360). max_chars is the
@@ -109,9 +129,11 @@ SwitchKeyboardResult ShowSwitchKeyboard(const std::u16string& title, const std::
 
   // UTF-8 takes at most 3 bytes per UTF-16 unit (4 per surrogate pair), and swkbd stops at max_chars units.
   std::vector<char> text(size_t(max_chars) * 4 + 1, '\0');
+  RexSwitchKeyboardPausePresentation(true);  // port 717
   REXKRNL_INFO("Switch keyboard: shown (flags {:08X}, at most {} characters)", flags, max_chars);
   rc = swkbdShow(&kbd, text.data(), text.size());
   swkbdClose(&kbd);
+  RexSwitchKeyboardPausePresentation(false);  // port 717
   WaitForButtonsReleased();
   if (R_FAILED(rc)) {
     // The player's cancel closes the applet with a non-zero result, which libnx returns
@@ -130,6 +152,8 @@ SwitchKeyboardResult ShowSwitchKeyboard(const std::u16string& title, const std::
 }
 
 #else
+
+uint64_t SwitchSystemPoolFree() { return kSystemPoolUnknown; }
 
 SwitchKeyboardResult ShowSwitchKeyboard(const std::u16string&, const std::u16string&, const std::u16string&,
                                         uint32_t, uint32_t, std::u16string&) {

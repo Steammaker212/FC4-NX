@@ -120,6 +120,8 @@ class FunctionScanner {
   // of the config): never a jump table, whatever the code before them looks like. Both detectors read them: this
   // class's detect_jump_table (late detection at emission) and the free detectJumpTable (block discovery).
   static void setForcedIndirectCalls(const std::unordered_set<uint32_t>& addresses);
+  // tekken6-nx: RecompilerConfig::jumpTableRejectEarlierTarget for detectJumpTable.
+  static void setRejectEarlierTarget(bool on);
 
   // Set discontinuous function chunks (chunk_addr -> FunctionConfig with parent set)
   void setChunks(const std::unordered_map<uint32_t, FunctionConfig>& chunks) { chunks_ = chunks; }
@@ -283,6 +285,7 @@ BlockDiscoveryResult discoverBlocks(
  */
 std::optional<JumpTable> detectJumpTable(DecodedBinary& decoded, uint32_t bctrAddr,
                                          const CodeRegion& containingRegion, uint32_t funcStart,
-                                         uint32_t funcEnd);
+                                         uint32_t funcEnd,
+                                         const std::unordered_set<uint32_t>* knownFunctions = nullptr);  // port 769
 
 }  // namespace rex::codegen

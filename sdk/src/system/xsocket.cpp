@@ -148,8 +148,13 @@ X_STATUS XSocket::Close() {
     incoming_cv_.notify_all();  // a thread blocked in RecvFrom returns
     return X_STATUS_SUCCESS;
   }
+  // fable2-nx (the himdo fork): a second Close of a native socket does nothing.
+  if (native_handle_ == uint64_t(-1)) {
+    return X_STATUS_SUCCESS;
+  }
 
   int ret = rex::net::socket_close(native_handle_);
+  native_handle_ = -1;
   if (ret != 0) {
     return X_STATUS_UNSUCCESSFUL;
   }
@@ -373,6 +378,29 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
   }
 
   return ret;
+}
+
+int XSocket::RecvFromNoWait(uint8_t* buf, uint32_t buf_len, N_XSOCKADDR_IN* from) {
+  if (!offline_) {
+    return -1;
+  }
+  std::unique_lock<std::mutex> lock(incoming_packet_mutex_);
+  if (incoming_packets_.empty()) {
+    return -1;
+  }
+  uint8_t* raw = incoming_packets_.front();
+  incoming_packets_.pop();
+  const packet* pkt = reinterpret_cast<const packet*>(raw);
+  const uint32_t data_len = pkt->data_len;
+  std::memcpy(buf, pkt->data, std::min(data_len, buf_len));
+  if (from) {
+    from->sin_family = 2;  // AF_INET
+    from->sin_addr = pkt->src_ip;
+    from->sin_port = pkt->src_port;
+    std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
+  }
+  delete[] raw;
+  return int(std::min(data_len, buf_len));
 }
 
 int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {

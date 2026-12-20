@@ -27,6 +27,7 @@
 #include <rex/memory/utils.h>
 
 #include "codegen_logging.h"
+#include "gapfill_index.h"  // port 555: CodegenPlainScans
 
 #include <dis-asm.h>
 #include <ppc.h>
@@ -1000,6 +1001,7 @@ void FunctionGraph::addUnresolvedJumpToFunction(uint32_t entry, uint32_t site, u
   }
 
   // Not resolvable yet - add as unresolved
+  unresolvedCallersByTarget_[target].push_back(entry);
   node->addUnresolvedJump(site, target, isCall, conditional);
   REXCODEGEN_TRACE("FunctionGraph: added unresolved {} 0x{:08X}->0x{:08X} to function 0x{:08X}",
                    isCall ? "call" : "jump", site, target, entry);
@@ -1288,9 +1290,12 @@ bool FunctionGraph::isMergeableEntryPoint(uint32_t addr) const {
 }
 
 TargetKind FunctionGraph::classifyTarget(uint32_t target, uint32_t callerAddr,
-                                         bool isCallInstruction) const {
+                                         bool isCallInstruction, const FunctionNode* owner) const {
   // Find the caller's function
-  const FunctionNode* callerFn = getFunctionContaining(callerAddr);
+  // Port 555 (watchdogs-nx): the function being emitted when the builder gives it (an address inside overlapping
+  // functions found whichever the map gave first); REXGLUE_CODEGEN_PLAIN_SCANS=1, the lookup by address as before.
+  const FunctionNode* callerFn =
+      owner && !detail::CodegenPlainScans() ? owner : getFunctionContaining(callerAddr);
 
   // Case 1: Target is an import - always a call/tail-call
   if (isImport(target)) {
@@ -1322,11 +1327,29 @@ TargetKind FunctionGraph::classifyTarget(uint32_t target, uint32_t callerAddr,
 }
 
 void FunctionGraph::notifyFunctionAdded(FunctionNode* newFunction) {
-  for (auto& [base, node] : functions_) {
-    if (node.get() != newFunction && node->isPending()) {
+  // Port 555 (watchdogs-nx): FunctionNode::tryResolveAgainst resolves only jumps whose target is the new function's
+  // base, and every unresolved jump is added through addUnresolvedJumpToFunction, which indexes its function by that
+  // target: so only those functions are tried (the same result as sweeping every pending function). Entries are
+  // addresses, not pointers (a function can be replaced or removed). REXGLUE_CODEGEN_PLAIN_SCANS=1: the sweep.
+  if (detail::CodegenPlainScans()) {
+    for (auto& [base, node] : functions_) {
+      if (node.get() != newFunction && node->isPending()) {
+        node->tryResolveAgainst(newFunction);
+      }
+    }
+    unresolvedCallersByTarget_.erase(newFunction->base());
+    return;
+  }
+  auto waiting = unresolvedCallersByTarget_.find(newFunction->base());
+  if (waiting == unresolvedCallersByTarget_.end())
+    return;
+  for (uint32_t caller : waiting->second) {
+    auto* node = getFunction(caller);
+    if (node && node != newFunction && node->isPending()) {
       node->tryResolveAgainst(newFunction);
     }
   }
+  unresolvedCallersByTarget_.erase(waiting);
 }
 
 }  // namespace rex::codegen

@@ -28,6 +28,16 @@
 // renut-ultimate (2026-11-07): locations 23-27 hold one of two sets. The hardware takes 32 vertex inputs and the host binds
 // every row of the table below, and halo3-nx's set, vivapinata-nx's and rr6-nx's TANGENT1 together would be 34. halo3-nx's
 // by default; vivapinata-nx's morph inputs with RENUT_VERTEX_INPUTS_MORPH defined, for the translator and the host alike.
+// Port 609 (kanelynch-nx, 2026-12-05): a third set, RENUT_VERTEX_INPUTS_COLORS (0 by default; a port defines it 1): Kane
+// & Lynch's vertex shaders read COLOR0-7 and BINORMAL1 (a census of its 188 vertex containers: COLOR3 54, COLOR7 13,
+// BINORMAL1 9, COLOR6 4, COLOR4 2, COLOR5 2) and never BLENDWEIGHT1-3 or POSITION5-7. Without rows, 54 of its shaders
+// failed in DXC ("partial explicit stage input location assignment") and most of its first mission's draws had no host
+// shader. The set: COLOR3-5 at 23-25 (in place of halo3-nx's BLENDWEIGHT1-3), COLOR2 and NORMAL1 kept at 26 / 27, and
+// COLOR6, COLOR7 and BINORMAL1 at 29-31. Not with RENUT_VERTEX_INPUTS_MORPH, POSITION5_7, NORMAL2 or POSITION5_6 (the
+// same locations: a compile error below). Another shader interface: every shader package and DKSH cache made again.
+#ifndef RENUT_VERTEX_INPUTS_COLORS
+#define RENUT_VERTEX_INPUTS_COLORS 0
+#endif
 #if defined(RENUT_VERTEX_INPUTS_MORPH)
 #define RENUT_VERTEX_INPUTS_23_27(X) \
     /* vivapinata-nx (tools/viva_vertex_inputs.py): morph targets. */ \
@@ -36,6 +46,14 @@
     X(Position,  7, 25) \
     X(Position,  8, 26) \
     X(Position,  9, 27)
+#elif RENUT_VERTEX_INPUTS_COLORS
+#define RENUT_VERTEX_INPUTS_23_27(X) \
+    /* port 609 (kanelynch-nx): Kane & Lynch's colours. */ \
+    X(Color,     3, 23) \
+    X(Color,     4, 24) \
+    X(Color,     5, 25) \
+    X(Color,     2, 26) \
+    X(Normal,    1, 27)
 #else
 #define RENUT_VERTEX_INPUTS_23_27(X) \
     /* halo3-nx (tools/halo3_shader_usages.py): Halo 3's vertex elements beyond N&B's. */ \
@@ -44,6 +62,106 @@
     X(BlendWeight,  3, 25) \
     X(Color,     2, 26) \
     X(Normal,    1, 27)
+#endif
+
+// asura-nx (v1.0.0): POSITION5-7 at locations 29-31 outside the morph set (UE3 vertex shaders read them), which fills
+// the 32 inputs. A compile-time switch for the translator and the host alike, 0 by default here (renut-ultimate's
+// hardening: the host adds every row a shader does not read as a zero-stream input, render/vertex_format.cpp, so the
+// rows on by default would give every pipeline three more attributes); a port whose shaders read them defines it 1
+// (then rebuild the shader cache and the host).
+#ifndef RENUT_VERTEX_INPUTS_POSITION5_7
+#define RENUT_VERTEX_INPUTS_POSITION5_7 0
+#endif
+#if !defined(RENUT_VERTEX_INPUTS_MORPH) && RENUT_VERTEX_INPUTS_POSITION5_7
+#define RENUT_VERTEX_INPUTS_29_31(X) \
+    X(Position,  5, 29) \
+    X(Position,  6, 30) \
+    X(Position,  7, 31)
+#elif !defined(RENUT_VERTEX_INPUTS_MORPH) && RENUT_VERTEX_INPUTS_COLORS
+#define RENUT_VERTEX_INPUTS_29_31(X) \
+    /* port 609 (kanelynch-nx) */ \
+    X(Color,     6, 29) \
+    X(Color,     7, 30) \
+    X(Binormal,  1, 31)
+#else
+#define RENUT_VERTEX_INPUTS_29_31(X)
+#endif
+
+// pgr3-nx (2026-12-01): NORMAL2, which 18 of Project Gotham Racing 3's vertex shaders read (run-time containers): with
+// no row it had no vk::location while the shader's other inputs had theirs, and DXC refused the SPIR-V ("partial
+// explicit stage input location assignment via vk::location(X) unsupported"): those shaders were left out of the
+// cache and 30,588 front-end draws were skipped in 10 s. Location 29, free while POSITION5-7 are off (asura-nx's rows
+// take 29-31 when on, so the two cannot both be on). A port switch, off by default (every pipeline would get
+// one more zero-stream attribute; pgr3-nx defines it 1); the host binds the row like any other (render/vertex_format.cpp reads this table).
+#ifndef RENUT_VERTEX_INPUT_NORMAL2
+#define RENUT_VERTEX_INPUT_NORMAL2 0
+#endif
+#if RENUT_VERTEX_INPUT_NORMAL2 && !RENUT_VERTEX_INPUTS_POSITION5_7
+#define RENUT_VERTEX_INPUT_NORMAL2_ROW(X) X(Normal, 2, 29)
+#else
+#define RENUT_VERTEX_INPUT_NORMAL2_ROW(X)
+#endif
+
+// Port 576 (pgr4-nx, 2026-12-04): POSITION5 and POSITION6 beside NORMAL2: 24 of Project Gotham Racing 4's vertex shaders
+// read the two (none POSITION7); with no row they had no vk::location and DXC refused the SPIR-V, as NORMAL2 had.
+// asura-nx's POSITION5-7 rows take 29-31 and so cannot be on with NORMAL2 (29); these take the two left, 30 and 31,
+// which fills the 32 inputs. A port switch, off by default (pgr4-nx: 1, with NORMAL2 1); needs NORMAL2 on and
+// POSITION5_7 off, and is left out with RENUT_VERTEX_INPUTS_MORPH.
+#ifndef RENUT_VERTEX_INPUTS_POSITION5_6
+#define RENUT_VERTEX_INPUTS_POSITION5_6 0
+#endif
+#if RENUT_VERTEX_INPUTS_POSITION5_6 && RENUT_VERTEX_INPUT_NORMAL2 && !RENUT_VERTEX_INPUTS_POSITION5_7 && \
+    !defined(RENUT_VERTEX_INPUTS_MORPH)
+#define RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X) X(Position, 5, 30) X(Position, 6, 31)
+#else
+#define RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X)
+#endif
+
+// Port 820 (mua-nx 53c8f885, 2026-12-04): PSIZE0-2, which Marvel: Ultimate Alliance's particle vertex shader
+// (vs_a20bfb80aaf6c745, shaders/particle.igb) reads as vertex inputs: with no rows they had no vk::location and DXC refused
+// the SPIR-V (the pgr3-nx failure above), so the shader was left out of the cache and its particle draws were skipped.
+// Locations 29-31, free while POSITION5-7, NORMAL2, POSITION5_6, COLORS and MORPH are off. A port switch like those, OFF
+// by default here (every pipeline would get three more zero-stream attributes; mua-nx defines it 1); the host binds the
+// rows (render/vertex_format.cpp reads this table; PointSize is its name for usage PSIZE). With another set that takes 29-31
+// on it is an error, not a silent drop of the rows (the shader would then be left out as before).
+#ifndef RENUT_VERTEX_INPUT_PSIZE
+#define RENUT_VERTEX_INPUT_PSIZE 0
+#endif
+#if RENUT_VERTEX_INPUT_PSIZE && (defined(RENUT_VERTEX_INPUTS_MORPH) || RENUT_VERTEX_INPUTS_POSITION5_7 || \
+                                 RENUT_VERTEX_INPUT_NORMAL2 || RENUT_VERTEX_INPUTS_POSITION5_6 || RENUT_VERTEX_INPUTS_COLORS)
+#error "RENUT_VERTEX_INPUT_PSIZE shares its locations (29-31) with MORPH, POSITION5_7, NORMAL2, POSITION5_6 and COLORS"
+#endif
+#if RENUT_VERTEX_INPUT_PSIZE
+#define RENUT_VERTEX_INPUT_PSIZE_ROWS(X) \
+    X(PointSize, 0, 29) \
+    X(PointSize, 1, 30) \
+    X(PointSize, 2, 31)
+#else
+#define RENUT_VERTEX_INPUT_PSIZE_ROWS(X)
+#endif
+// fc4-nx (2026-11-09): Far Cry 4's FOG0 / PSIZE0 vertex inputs (322 vertex shaders; docs/fc4-shaders.md) at 29 and 30,
+// the port's own rows (on in this port's copy; vertex_format.cpp reads PointSize and Fog). Like PSIZE above, they share
+// 29-31 with the other port switches.
+#ifndef RENUT_VERTEX_INPUT_FC4
+#define RENUT_VERTEX_INPUT_FC4 1
+#endif
+#if RENUT_VERTEX_INPUT_FC4 && (defined(RENUT_VERTEX_INPUTS_MORPH) || RENUT_VERTEX_INPUTS_POSITION5_7 || \
+                               RENUT_VERTEX_INPUT_NORMAL2 || RENUT_VERTEX_INPUTS_POSITION5_6 || RENUT_VERTEX_INPUTS_COLORS || \
+                               RENUT_VERTEX_INPUT_PSIZE)
+#error "RENUT_VERTEX_INPUT_FC4 shares its locations (29-30) with MORPH, POSITION5_7, NORMAL2, POSITION5_6, COLORS and PSIZE"
+#endif
+#if RENUT_VERTEX_INPUT_FC4
+#define RENUT_VERTEX_INPUT_FC4_ROWS(X) \
+    X(PointSize, 0, 29) \
+    X(Fog,       0, 30)
+#else
+#define RENUT_VERTEX_INPUT_FC4_ROWS(X)
+#endif
+
+// Port 609: RENUT_VERTEX_INPUTS_COLORS takes 23-27 and 29-31, which the other port sets take too.
+#if RENUT_VERTEX_INPUTS_COLORS && (defined(RENUT_VERTEX_INPUTS_MORPH) || RENUT_VERTEX_INPUTS_POSITION5_7 || \
+                                   RENUT_VERTEX_INPUT_NORMAL2 || RENUT_VERTEX_INPUTS_POSITION5_6)
+#error "RENUT_VERTEX_INPUTS_COLORS shares its locations with MORPH, POSITION5_7, NORMAL2 and POSITION5_6"
 #endif
 
 // SPIR-V vertex input locations for reNut, shared with its host input-layout
@@ -75,9 +193,11 @@
     X(TexCoord, 10, 22) \
     RENUT_VERTEX_INPUTS_23_27(X) \
     X(Tangent,   1, 28)  /* rr6-nx (23 there) */ \
-    /* fc4-nx (2026-11-09): Far Cry 4's FOG0 / PSIZE0 vertex inputs (322 vertex shaders; docs/fc4-shaders.md) */ \
-    X(PointSize, 0, 29) \
-    X(Fog,       0, 30)
+    RENUT_VERTEX_INPUTS_29_31(X) \
+    RENUT_VERTEX_INPUT_NORMAL2_ROW(X) \
+    RENUT_VERTEX_INPUTS_POSITION5_6_ROWS(X) \
+    RENUT_VERTEX_INPUT_PSIZE_ROWS(X) \
+    RENUT_VERTEX_INPUT_FC4_ROWS(X)
 
 // SPEC_CONSTANTS_ONLY keeps the HLSL below out of host C++ TUs, which IntelliSense would otherwise parse.
 #if (!defined(__cplusplus) || defined(__INTELLISENSE__)) && !defined(SHADER_COMMON_SPEC_CONSTANTS_ONLY)
@@ -263,7 +383,12 @@ uint g_SpecConstants();
 
 #ifdef RENUT_RECOMP
 // halo3-nx (2026-11-02): loop constant N from the device, unpacked as a shader's own definition is: count, start, step, each a signed byte.
-#define g_LoopConstant(n) int4(int(g_LoopConstantWord(n) << 24) >> 24, int(g_LoopConstantWord(n) << 16) >> 24, \
+#define g_LoopConstantSigned(n) int4(int(g_LoopConstantWord(n) << 24) >> 24, int(g_LoopConstantWord(n) << 16) >> 24, \
+                                     int(g_LoopConstantWord(n) << 8) >> 24, int(g_LoopConstantWord(n)) >> 24)
+// Port 915 (evil_within-nx dbd9f88a, 2d6dd2be): Xenos SQ_LOOP_CONST is count (bits 0..7) and start (bits 8..15), each 0..255
+// UNSIGNED, then step (bits 16..23, signed). The signed form above turned a count or start of 128..255 negative (a loop
+// of 200 passes ran none); the translator emits g_LoopConstantSigned only with RENUT_RECOMP_LOOP_UNSIGNED=0.
+#define g_LoopConstant(n) int4(int(g_LoopConstantWord(n) & 0xFFu), int((g_LoopConstantWord(n) >> 8) & 0xFFu), \
                                int(g_LoopConstantWord(n) << 8) >> 24, int(g_LoopConstantWord(n)) >> 24)
 #endif
 
@@ -278,6 +403,15 @@ uint2 getTexture2DDimensions(Texture2D<float4> texture)
     texture.GetDimensions(dimensions.x, dimensions.y);
     return dimensions;
 }
+
+// Port 569: see "Port 569" below (the sampler index without the integer field on the PC).
+#ifdef BANJO_DEKO3D
+#define RENUT_SAMPLER_INDEX(s) (s)
+#define RENUT_INT_FIELD(s) (((s) >> 5u) & 0xFFu)
+#else
+#define RENUT_SAMPLER_INDEX(s) ((s) & 0x00FFFFFFu)
+#define RENUT_INT_FIELD(s) ((s) >> 24u)
+#endif
 
 #ifdef RENUT_RECOMP
 // Descriptor indices carry flags above the slot: bits 29-31 the stacked texture flags (see
@@ -308,14 +442,28 @@ float renutPWLGammaToLinear(float gamma)
 {
     gamma = saturate(gamma);
     const bool high = gamma >= 96.0 / 255.0;
-    const float scale = select(high, select(gamma >= 192.0 / 255.0, 8.0 / 1024.0, 4.0 / 1024.0),
-                               select(gamma >= 64.0 / 255.0, 2.0 / 1024.0, 1.0 / 1024.0));
-    const float offset = select(high, select(gamma >= 192.0 / 255.0, -1024.0, -256.0),
-                                select(gamma >= 64.0 / 255.0, -64.0, 0.0));
+    // Port 416 (gears-nx's of 2026-11-20): the literals float (f). select() of literals alone is double in DXC: fp64 in
+    // every gamma fetch (a small fraction of the float rate on Maxwell and the PC's GPUs). The same results: 192.0f /
+    // 255.0f and 64.0f / 255.0f are the first floats at or above the double thresholds, so a float gamma compares the
+    // same way; the scales and offsets are powers of two.
+    const float scale = select(high, select(gamma >= 192.0f / 255.0f, 8.0f / 1024.0f, 4.0f / 1024.0f),
+                               select(gamma >= 64.0f / 255.0f, 2.0f / 1024.0f, 1.0f / 1024.0f));
+    const float offset = select(high, select(gamma >= 192.0f / 255.0f, -1024.0f, -256.0f),
+                                select(gamma >= 64.0f / 255.0f, -64.0f, 0.0f));
     float value = gamma * (255.0 * 1024.0) * scale + offset;  // not "linear": an HLSL keyword
     value += trunc(value * scale);
     return value * (1.0 / 1023.0);
 }
+
+// Port 569 (2026-12-06; the exact form of fnv-nx's integer texture scale; render/texture_int_rule.h): a fetch whose fetch
+// constant asks for the integer number format reads the stored integers (0-255, 0-65535, -127..127) where the host view
+// reads them normalized. The texture word's exponent (below) carries 2^n of the range; the channels the field names are
+// first multiplied by 1 - 2^-n, which makes it the exact 2^n - 1, and the others (a constant of the swizzle, a gamma or
+// biased component) by 2^-n, so they keep the exponent adjust alone. The field: the channel mask in bits 0-3, n - 1 in
+// bits 4-7; in the sampler word's bits 5-12 on deko3d (dkh keeps its bits 20-31 only; bits 0-4 stay 0, so a fetch
+// through sampler index + k, k < 32, reads the same field, and tools/deko3d_glsl_opt.py's samplerk takes it from the
+// word itself for any k), its bits 24-31 on the PC (the sampler index below them). 0 (every fetch the renderer gives no
+// range, and every word before this port): nothing.
 
 // sasrt-nx (2026-10-20), renut-ultimate port 25: what the fetch constant asks beyond the host format, after filtering, as the
 // emulated GPU applies it: gamma (TextureSign 3, bits 16-19) and unsigned biased (TextureSign 2, 2x - 1, bits 13-15 for X-Z)
@@ -340,7 +488,17 @@ float4 renutSigns(float4 value, uint resourceDescriptorIndex, uint samplerDescri
             value[i] = select(((gamma >> i) & 1u) != 0u, renutPWLGammaToLinear(v),
                               select(((biased >> i) & 1u) != 0u, v * 2.0 - 1.0, v));
         }
+        // Port 569: an integer number format's exact range (see RENUT_INT_FIELD): a per-channel factor after the exponent's
+        // multiply (one rounding all the same: the power of two is exact), chosen by a select on the field, not a branch
+        // (a branch here made DXC copy the gamma code above into both arms). Field 0, which pass fetchconv makes a constant
+        // for a known fetch without a range: the select folds in the GLSL compiler and the code is the code before the port.
+        const uint intField = RENUT_INT_FIELD(samplerDescriptorIndex);
+        const float rangeLow = exp2(-float(((intField >> 4u) & 15u) + 1u));  // 2^-n
+        float4 intScale;
+        [unroll] for (uint c = 0u; c < 4u; ++c)
+            intScale[c] = select(((intField >> c) & 1u) != 0u, 1.0f - rangeLow, rangeLow);
         value *= exp2(float(exponent));
+        value = select(intField != 0u, value * intScale, value);
     }
     return value;
 }
@@ -351,13 +509,13 @@ float renutTextureScale(uint resourceDescriptorIndex)
 {
     const uint code = (resourceDescriptorIndex >> RENUT_RESOLUTION_SCALE_SHIFT) & 7u;
     // banjo-nx: select(), not a chain of ?: (a branch each; the code is the descriptor's, known only at run time).
-    return select(code == 1u, 2.0 / 3.0,
-           select(code == 2u, 1.5,
-           select(code == 3u, 2.0,
-           select(code == 4u, 3.0,
-           select(code == 5u, 4.0,
-           select(code == 6u, 6.0,
-           select(code == 7u, 4.0 / 3.0, 1.0)))))));
+    return select(code == 1u, 2.0f / 3.0f,  // port 416: float literals (2/3 and 4/3 round to the same floats)
+           select(code == 2u, 1.5f,
+           select(code == 3u, 2.0f,
+           select(code == 4u, 3.0f,
+           select(code == 5u, 4.0f,
+           select(code == 6u, 6.0f,
+           select(code == 7u, 4.0f / 3.0f, 1.0f)))))));
 }
 
 // A scaled texture's guest width and height from its host ones.
@@ -379,7 +537,7 @@ uint2 getTexture2DSize(uint resourceDescriptorIndex)
 
 float4 tfetch2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
 {
-    return renutSigns(getTexture2D(resourceDescriptorIndex).Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+    return renutSigns(getTexture2D(resourceDescriptorIndex).Sample(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         texCoord + offset / getTexture2DSize(resourceDescriptorIndex)), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
@@ -391,7 +549,7 @@ float2 getWeights2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, f
 float4 tfetch2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
 {
     Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
-    return texture.Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord + offset / getTexture2DDimensions(texture));
+    return texture.Sample(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)], texCoord + offset / getTexture2DDimensions(texture));
 }
 
 float2 getWeights2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
@@ -467,7 +625,7 @@ float4 tfetch2DBicubic(uint resourceDescriptorIndex, uint samplerDescriptorIndex
     resourceDescriptorIndex = renutDescriptor(resourceDescriptorIndex);  // renut-ultimate: the word carries flags above the slot
 #endif
     Texture2D<float4> texture = g_Texture2DDescriptorHeap[resourceDescriptorIndex];
-    SamplerState samplerState = g_SamplerDescriptorHeap[samplerDescriptorIndex];
+    SamplerState samplerState = g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)];
     uint2 dimensions = getTexture2DDimensions(texture);
     
     float x = texCoord.x * dimensions.x + offset.x;
@@ -498,9 +656,77 @@ float4 tfetch2DBicubic(uint resourceDescriptorIndex, uint samplerDescriptorIndex
 
 float4 tfetch3D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord)
 {
-    return g_Texture3DDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord);
+    return g_Texture3DDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)], texCoord);
 }
 
+#if defined(RENUT_RECOMP) && defined(RENUT_CUBE_SLOTS)
+// pgr3-nx (2026-12-02, the console's garage and races): the cube ops' directions in registers. The array below is read
+// at an index the shader computes (the fetch's texCoord.z), so the shader compiler keeps all of it in local memory: 256
+// bytes a pixel, 8 KB a warp, in 31 of PGR3's pixel shaders after port 475. The translator defines RENUT_CUBE_SLOTS (1-16)
+// only for a shader with a cube fetch whose control flow runs each cube op at most once (no loops, calls or jumps
+// back): then cube() writes slot cubeMapIndex < RENUT_CUBE_SLOTS, and a read of slot i is the array's: the direction
+// stored there, or 0 (the struct starts zeroed) for an i no op wrote. The same conversion of the index (uint of a float).
+struct CubeMapData
+{
+    float3 d0, d1, d2, d3, d4, d5, d6, d7, d8, d9, d10, d11, d12, d13, d14, d15;
+    uint cubeMapIndex;
+};
+#define RENUT_CUBE_SET(j) cubeMapData.d##j = select(index == j##u, value.xyz, cubeMapData.d##j)
+#define RENUT_CUBE_GET(j) r = select(i == j##u, cubeMapData.d##j, r)
+float3 renutCubeDirection(CubeMapData cubeMapData, float z)
+{
+    const uint i = (uint)z;
+    float3 r = float3(0.0, 0.0, 0.0);
+    RENUT_CUBE_GET(0);
+#if RENUT_CUBE_SLOTS > 1
+    RENUT_CUBE_GET(1);
+#endif
+#if RENUT_CUBE_SLOTS > 2
+    RENUT_CUBE_GET(2);
+#endif
+#if RENUT_CUBE_SLOTS > 3
+    RENUT_CUBE_GET(3);
+#endif
+#if RENUT_CUBE_SLOTS > 4
+    RENUT_CUBE_GET(4);
+#endif
+#if RENUT_CUBE_SLOTS > 5
+    RENUT_CUBE_GET(5);
+#endif
+#if RENUT_CUBE_SLOTS > 6
+    RENUT_CUBE_GET(6);
+#endif
+#if RENUT_CUBE_SLOTS > 7
+    RENUT_CUBE_GET(7);
+#endif
+#if RENUT_CUBE_SLOTS > 8
+    RENUT_CUBE_GET(8);
+#endif
+#if RENUT_CUBE_SLOTS > 9
+    RENUT_CUBE_GET(9);
+#endif
+#if RENUT_CUBE_SLOTS > 10
+    RENUT_CUBE_GET(10);
+#endif
+#if RENUT_CUBE_SLOTS > 11
+    RENUT_CUBE_GET(11);
+#endif
+#if RENUT_CUBE_SLOTS > 12
+    RENUT_CUBE_GET(12);
+#endif
+#if RENUT_CUBE_SLOTS > 13
+    RENUT_CUBE_GET(13);
+#endif
+#if RENUT_CUBE_SLOTS > 14
+    RENUT_CUBE_GET(14);
+#endif
+#if RENUT_CUBE_SLOTS > 15
+    RENUT_CUBE_GET(15);
+#endif
+    return r;
+}
+#define RENUT_CUBE_DIRECTION(data, z) renutCubeDirection(data, z)
+#else
 struct CubeMapData
 {
 	#ifdef REBLUE_RECOMP
@@ -516,14 +742,16 @@ struct CubeMapData
     #endif
     uint cubeMapIndex;
 };
+#define RENUT_CUBE_DIRECTION(data, z) (data).cubeMapDirections[z]
+#endif
 
 float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData)
 {
 #ifdef RENUT_RECOMP
-    return renutSigns(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex],
-        cubeMapData.cubeMapDirections[texCoord.z]), resourceDescriptorIndex, samplerDescriptorIndex);
+    return renutSigns(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].Sample(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        RENUT_CUBE_DIRECTION(cubeMapData, texCoord.z)), resourceDescriptorIndex, samplerDescriptorIndex);
 #else
-    return g_TextureCubeDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex], cubeMapData.cubeMapDirections[texCoord.z]);
+    return g_TextureCubeDescriptorHeap[resourceDescriptorIndex].Sample(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)], cubeMapData.cubeMapDirections[texCoord.z]);
 #endif
 }
 
@@ -532,14 +760,21 @@ float4 tfetchCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, flo
 // fetches in pixel shaders sample the register LOD.
 float4 tfetch2DLevel(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset, float lod)
 {
-    return renutSigns(getTexture2D(resourceDescriptorIndex).SampleLevel(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+    return renutSigns(getTexture2D(resourceDescriptorIndex).SampleLevel(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         texCoord + offset / getTexture2DSize(resourceDescriptorIndex), lod), resourceDescriptorIndex, samplerDescriptorIndex);
+}
+
+// Port 916 (evil_within-nx dbd9f88a): explicit-gradient fetches (useRegGradients: the gradients setGradientsH / setGradientsV stored).
+float4 tfetch2DGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset, float2 ddxVal, float2 ddyVal)
+{
+    return renutSigns(getTexture2D(resourceDescriptorIndex).SampleGrad(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        texCoord + offset / getTexture2DSize(resourceDescriptorIndex), ddxVal, ddyVal), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
 // vivapinata-nx (2026-11-03): a fetch's own LOD bias, added to the computed LOD (and to the sampler's).
 float4 tfetch2DBias(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset, float bias)
 {
-    return renutSigns(getTexture2D(resourceDescriptorIndex).SampleBias(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+    return renutSigns(getTexture2D(resourceDescriptorIndex).SampleBias(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         texCoord + offset / getTexture2DSize(resourceDescriptorIndex), bias), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
@@ -630,7 +865,7 @@ StackedCoords getStackedCoords(uint resourceDescriptorIndex, float3 texCoord, fl
 float4 tfetchStacked(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset)
 {
     Texture2DArray<float4> texture = getStackedTexture(resourceDescriptorIndex);
-    SamplerState samplerState = g_SamplerDescriptorHeap[samplerDescriptorIndex];
+    SamplerState samplerState = g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)];
     StackedCoords coords = getStackedCoords(resourceDescriptorIndex, texCoord, offset);
     return lerp(texture.Sample(samplerState, coords.coord0), texture.Sample(samplerState, coords.coord1), coords.weight);
 }
@@ -638,9 +873,28 @@ float4 tfetchStacked(uint resourceDescriptorIndex, uint samplerDescriptorIndex, 
 float4 tfetchStackedLevel(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float lod)
 {
     Texture2DArray<float4> texture = getStackedTexture(resourceDescriptorIndex);
-    SamplerState samplerState = g_SamplerDescriptorHeap[samplerDescriptorIndex];
+    SamplerState samplerState = g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)];
     StackedCoords coords = getStackedCoords(resourceDescriptorIndex, texCoord, offset);
     return lerp(texture.SampleLevel(samplerState, coords.coord0, lod), texture.SampleLevel(samplerState, coords.coord1, lod),
+        coords.weight);
+}
+
+float4 tfetchStackedGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float3 ddxVal, float3 ddyVal)
+{
+    Texture2DArray<float4> texture = getStackedTexture(resourceDescriptorIndex);
+    SamplerState samplerState = g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)];
+    StackedCoords coords = getStackedCoords(resourceDescriptorIndex, texCoord, offset);
+    return lerp(texture.SampleGrad(samplerState, coords.coord0, ddxVal.xy, ddyVal.xy),
+        texture.SampleGrad(samplerState, coords.coord1, ddxVal.xy, ddyVal.xy), coords.weight);
+}
+
+// Port 417 (sleeping-dogs-nx's Xenos LOD rules): the computed LOD plus a bias, for stacked, 3D and cube fetches too.
+float4 tfetchStackedBias(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float bias)
+{
+    Texture2DArray<float4> texture = getStackedTexture(resourceDescriptorIndex);
+    SamplerState samplerState = g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)];
+    StackedCoords coords = getStackedCoords(resourceDescriptorIndex, texCoord, offset);
+    return lerp(texture.SampleBias(samplerState, coords.coord0, bias), texture.SampleBias(samplerState, coords.coord1, bias),
         coords.weight);
 }
 
@@ -650,7 +904,7 @@ float4 tfetch3D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float
     if (isStackedTexture(resourceDescriptorIndex))
         return renutSigns(tfetchStacked(resourceDescriptorIndex, samplerDescriptorIndex, texCoord, offset), resourceDescriptorIndex,
             samplerDescriptorIndex);
-    return renutSigns(getTexture3D(resourceDescriptorIndex).Sample(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+    return renutSigns(getTexture3D(resourceDescriptorIndex).Sample(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         texCoord + offset / getTexture3DSize(resourceDescriptorIndex)), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
@@ -659,8 +913,26 @@ float4 tfetch3DLevel(uint resourceDescriptorIndex, uint samplerDescriptorIndex, 
     if (isStackedTexture(resourceDescriptorIndex))
         return renutSigns(tfetchStackedLevel(resourceDescriptorIndex, samplerDescriptorIndex, texCoord, offset, lod),
             resourceDescriptorIndex, samplerDescriptorIndex);
-    return renutSigns(getTexture3D(resourceDescriptorIndex).SampleLevel(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+    return renutSigns(getTexture3D(resourceDescriptorIndex).SampleLevel(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         texCoord + offset / getTexture3DSize(resourceDescriptorIndex), lod), resourceDescriptorIndex, samplerDescriptorIndex);
+}
+
+float4 tfetch3DGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float3 ddxVal, float3 ddyVal)
+{
+    if (isStackedTexture(resourceDescriptorIndex))
+        return renutSigns(tfetchStackedGrad(resourceDescriptorIndex, samplerDescriptorIndex, texCoord, offset, ddxVal, ddyVal),
+            resourceDescriptorIndex, samplerDescriptorIndex);
+    return renutSigns(getTexture3D(resourceDescriptorIndex).SampleGrad(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        texCoord + offset / getTexture3DSize(resourceDescriptorIndex), ddxVal, ddyVal), resourceDescriptorIndex, samplerDescriptorIndex);
+}
+
+float4 tfetch3DBias(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, float3 offset, float bias)
+{
+    if (isStackedTexture(resourceDescriptorIndex))
+        return renutSigns(tfetchStackedBias(resourceDescriptorIndex, samplerDescriptorIndex, texCoord, offset, bias),
+            resourceDescriptorIndex, samplerDescriptorIndex);
+    return renutSigns(getTexture3D(resourceDescriptorIndex).SampleBias(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        texCoord + offset / getTexture3DSize(resourceDescriptorIndex), bias), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
 // Fetches with denormalized coordinates (texCoordDenorm) address texels; sample with UVs instead.
@@ -685,7 +957,7 @@ float3 texelToUV3D(uint resourceDescriptorIndex, float3 texCoord)
 // getCompTexLOD: the LOD the hardware would select for a fetch at this coordinate (result in .x).
 float4 getCompTexLod2D(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float2 texCoord, float2 offset)
 {
-    return float4(getTexture2D(resourceDescriptorIndex).CalculateLevelOfDetailUnclamped(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+    return float4(getTexture2D(resourceDescriptorIndex).CalculateLevelOfDetailUnclamped(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         texCoord + offset / getTexture2DSize(resourceDescriptorIndex)), 0.0, 0.0, 0.0);
 }
 
@@ -695,22 +967,34 @@ float4 getCompTexLod3D(uint resourceDescriptorIndex, uint samplerDescriptorIndex
     {
         uint3 dimensions = getStackedTextureDimensions(resourceDescriptorIndex);
         return float4(getStackedTexture(resourceDescriptorIndex).CalculateLevelOfDetailUnclamped(
-            g_SamplerDescriptorHeap[samplerDescriptorIndex], texCoord.xy + offset.xy / float2(dimensions.xy)), 0.0, 0.0, 0.0);
+            g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)], texCoord.xy + offset.xy / float2(dimensions.xy)), 0.0, 0.0, 0.0);
     }
-    return float4(getTexture3D(resourceDescriptorIndex).CalculateLevelOfDetailUnclamped(g_SamplerDescriptorHeap[samplerDescriptorIndex],
+    return float4(getTexture3D(resourceDescriptorIndex).CalculateLevelOfDetailUnclamped(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
         texCoord + offset / getTexture3DSize(resourceDescriptorIndex)), 0.0, 0.0, 0.0);
 }
 
 float4 getCompTexLodCube(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData)
 {
     return float4(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].CalculateLevelOfDetailUnclamped(
-        g_SamplerDescriptorHeap[samplerDescriptorIndex], cubeMapData.cubeMapDirections[texCoord.z]), 0.0, 0.0, 0.0);
+        g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)], RENUT_CUBE_DIRECTION(cubeMapData, texCoord.z)), 0.0, 0.0, 0.0);
 }
 
 float4 tfetchCubeLevel(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData, float lod)
 {
-    return renutSigns(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].SampleLevel(g_SamplerDescriptorHeap[samplerDescriptorIndex],
-        cubeMapData.cubeMapDirections[texCoord.z], lod), resourceDescriptorIndex, samplerDescriptorIndex);
+    return renutSigns(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].SampleLevel(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        RENUT_CUBE_DIRECTION(cubeMapData, texCoord.z), lod), resourceDescriptorIndex, samplerDescriptorIndex);
+}
+
+float4 tfetchCubeGrad(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData, float3 ddxVal, float3 ddyVal)
+{
+    return renutSigns(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].SampleGrad(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        RENUT_CUBE_DIRECTION(cubeMapData, texCoord.z), ddxVal, ddyVal), resourceDescriptorIndex, samplerDescriptorIndex);
+}
+
+float4 tfetchCubeBias(uint resourceDescriptorIndex, uint samplerDescriptorIndex, float3 texCoord, inout CubeMapData cubeMapData, float bias)
+{
+    return renutSigns(g_TextureCubeDescriptorHeap[renutDescriptor(resourceDescriptorIndex)].SampleBias(g_SamplerDescriptorHeap[RENUT_SAMPLER_INDEX(samplerDescriptorIndex)],
+        RENUT_CUBE_DIRECTION(cubeMapData, texCoord.z), bias), resourceDescriptorIndex, samplerDescriptorIndex);
 }
 
 // Xenos rcpf / rsqf: infinities become 0 rather than clamping to FLT_MAX.
@@ -726,6 +1010,41 @@ float rsqf(float value)
     float result = rsqrt(value);
     return select(isinf(result), 0.0, result);
 }
+
+// Port 590 (upstream ReXGlue SDK v0.13.0 189b0f1, github.com/rexglue/rexglue-sdk, BSD-3-Clause; its rounding is Xenia
+// canary 3a44f20's): a result of EXP, LOG, LOGC, RCP, RCPC, RCPF, RSQ, RSQC, RSQF or SQRT rounded to fewer mantissa bits,
+// as the Xenos' transcendental unit is thought to give them (half up on the magnitude; infinities and NaN kept; a round
+// that would carry into the infinite exponent truncated instead). The Xenos' own precision is not known: upstream takes
+// 21 bits. Only in a package made with RENUT_TRANSCENDENTAL_BITS=N (1-22) in XenosRecomp's environment, which defines
+// RENUT_TRANSCENDENTAL_TRUNCATE_BITS (23 - N) ahead of this file and wraps those results; otherwise not compiled and
+// every shader as before. select(), not ?: (banjo-nx: no branches).
+#if defined(RENUT_TRANSCENDENTAL_TRUNCATE_BITS)
+float renutRoundMantissa(float value)
+{
+    const uint t = RENUT_TRANSCENDENTAL_TRUNCATE_BITS;
+    uint bits = asuint(value);
+    uint discarded = (1u << t) - 1u;
+    uint truncated = bits & ~discarded;
+    uint rounded = truncated + (1u << t);
+    rounded = select((rounded & 0x7F800000u) == 0x7F800000u, truncated, rounded);
+    uint result = select((bits & discarded) >= (1u << (t - 1u)), rounded, truncated);
+    return select((bits & 0x7F800000u) == 0x7F800000u, value, asfloat(result));
+}
+#endif
+
+// Port 612 (f3-nx v1.0.2, YottaImoto/F3NX; Xenia's translators): the Xenos multiplies as Shader Model 3 does, 0 times
+// anything is 0, infinity and NaN too. The translator writes renutXMul(a, b) for MUL, MAD, MULs, MUL_PREV(2) and MULsc
+// and renutXDot(a, b) for DP2ADD / DP3 / DP4 (an operand times itself stays a plain product). For deko3d they are the plain
+// product and dot: uam compiles every float multiply with Maxwell's FMZ mode (uam patch 14), the rule at no cost.
+// Elsewhere (Vulkan's SPIR-V, D3D12's DXIL: no such mode), and with RENUT_XENOS_MUL_SELECT (RENUT_RECOMP_XENOS_MUL=select),
+// a compare and a select: each product's lanes where either operand is 0 are 0.
+#if defined(BANJO_DEKO3D) && !defined(RENUT_XENOS_MUL_SELECT)
+#define renutXMul(a, b) ((a) * (b))
+#define renutXDot(a, b) dot(a, b)
+#else
+#define renutXMul(a, b) select(or((a) == 0.0, (b) == 0.0), 0.0, (a) * (b))
+#define renutXDot(a, b) dot(select(or((a) == 0.0, (b) == 0.0), 0.0, (a)), select(or((a) == 0.0, (b) == 0.0), 0.0, (b)))
+#endif
 
 // Xenos alpha test (fixed-function in the ROP): RB_COLORCONTROL ALPHA_FUNC, 0 NEVER, 1 LESS,
 // 2 EQUAL, 3 LEQUAL, 4 GREATER, 5 NOTEQUAL, 6 GEQUAL, 7 ALWAYS. The host passes 7 when the
@@ -760,9 +1079,9 @@ bool banjoAlphaFailsEarlyRt(float alpha, uint func, float reference)
 // horizontal neighbour), then of that pair along y.
 void banjoEarlyAlphaQuad(bool fails)
 {
-    const float f = select(fails, 1.0, 0.0);
+    const float f = select(fails, 1.0f, 0.0f);  // port 416: float literals
     const float dx = ddx_fine(f);
-    const float pair = select(and(f == 1.0, dx == 0.0), 1.0, 0.0);
+    const float pair = select(and(f == 1.0, dx == 0.0), 1.0f, 0.0f);
     const float dy = ddy_fine(pair);
     if (pair == 1.0 && dy == 0.0)
         discard;
@@ -802,6 +1121,12 @@ void banjoBlendSkip(float4 c)
 // target of bias 5 with an alpha scale of 1/32. The colour stays as exported in the host's float target: its blends come out
 // the same but for that scale, and what reads the target knows it.
 [[vk::constant_id(925)]] const uint g_banjoTargetBias = 0;
+// blur-nx (2026-11-17, blur_renut_target_bias_rgb; the menu backdrop): 1 scales the colour channels by the bias as well, as
+// the GPU scales everything the shader exports. Blur blurs its menu backdrop through 320x180 16_16_16_16_FLOAT targets of
+// bias 5, each pass resolved with exponent bias 11 and read by a shader that multiplies by 2^-16: on the console the three
+// cancel, here each pass came out 32 times too dark and the backdrop black. What reads a target then gets the scaled
+// colour, as on the console (the resolve applies its own exponent bias on top: blur_renut_resolve_exp_bias).
+[[vk::constant_id(927)]] const uint g_banjoTargetBiasRgb = 0;
 #endif
 // halo3-nx (2026-11-03): linear to Xenos' piecewise-linear gamma (slopes 1/4, 1/2, 1 and 2 in gamma against linear, the breaks
 // at 64, 96 and 192 of 255): the encode of a gamma target's writes, the inverse of renutPWLGammaToLinear (port 25).
@@ -813,13 +1138,25 @@ float3 renutLinearToGamma(float3 l)
 float4 banjoTrim(float4 c, uint target)
 {
 #ifdef __spirv__
+    const uint bias = (g_banjoTargetBias >> (target * 6u)) & 0x3Fu;
+    const float biasScale = bias != 0u ? pow(2.0, float(int(bias << 26u) >> 26)) : 1.0;
+    // blur-nx (2026-11-17): the colour scaled first, as the GPU does before the format's encode (constant 927 above).
+    if (bias != 0u && g_banjoTargetBiasRgb != 0u)
+        c.xyz *= biasScale;
     if (((g_banjoTargetGamma >> target) & 1u) != 0u)
         c.xyz = renutLinearToGamma(c.xyz);
-    const uint bias = (g_banjoTargetBias >> (target * 6u)) & 0x3Fu;
     // Saturated: the alpha of the formats that use a bias is unorm on the console (2 bits in 2_10_10_10_FLOAT), and a blend
     // reads what the target can hold. A shader that does not divide its alpha by the bias would blend past 1 here.
+#if defined(DMC_TARGET_WIDE_ALPHA) && DMC_TARGET_WIDE_ALPHA
+    // dmc_devil-nx (DMC-11, dmc_renut_target_wide_alpha): bits 4-7 of constant 927, the 16_16_16_16 and
+    // 16_16_16_16_FLOAT targets, whose alpha is as wide as their colour: scaled, not saturated (the resolve divides it
+    // back). Only in a package made with DMC_TARGET_WIDE_ALPHA=1 (XenosRecomp); otherwise the line below, as before.
     if (bias != 0u)
-        c.w = saturate(c.w * pow(2.0, float(int(bias << 26u) >> 26)));
+        c.w = ((g_banjoTargetBiasRgb >> (target + 4u)) & 1u) != 0u ? c.w * biasScale : saturate(c.w * biasScale);
+#else
+    if (bias != 0u)
+        c.w = saturate(c.w * biasScale);
+#endif
     const uint m = (g_banjoOutputTrim >> (target * 4u)) & 0xFu;
     const float v = g_banjoTrimPoison != 0u ? 60000.0 : 0.0;
     return select(bool4((m & 1u) != 0u, (m & 2u) != 0u, (m & 4u) != 0u, (m & 8u) != 0u), float4(v, v, v, v), c);
@@ -828,8 +1165,22 @@ float4 banjoTrim(float4 c, uint target)
 #endif
 }
 
+// culdcept-nx (2026-11-19): the alpha test at the 8-bit precision of the game's colour targets. Culdcept Saga draws its
+// models with ALPHAFUNC GREATEREQUAL and ALPHAREF 255 (threshold 1.0) and a white vertex colour: on the PC (and on any
+// GPU that interpolates perspective-correctly) the interpolated 1.0 comes out as 0.99999994 at scattered pixels, which
+// fail the test, and every model and the ground were speckled with holes (RenderDoc: those pixels "discarded" by the
+// pixel shader; the log's alpha tests: func 6 at 1.0, 1/255 and 0). The console shows no such holes. Rounding both sides
+// to the 8-bit grid (an ALPHAREF is k / 255) keeps every comparison the game makes exact at its targets' precision.
+// 0 (the base's default) is the plain float compare.
+#ifndef RENUT_ALPHA_TEST_UNORM8
+#define RENUT_ALPHA_TEST_UNORM8 0  // the base: off (a picture change: off-by-default.md section 1); culdcept-nx sets 1
+#endif
 void alphaTest(float alpha, uint func, float reference)
 {
+#if RENUT_ALPHA_TEST_UNORM8
+    alpha = round(alpha * 255.0);
+    reference = round(reference * 255.0);
+#endif
     const bool pass = select(func == 0u, false,
                       select(func == 1u, alpha < reference,
                       select(func == 2u, alpha == reference,
@@ -1114,12 +1465,25 @@ float4 vfetchBoundDecode(uint4 w, uint format, bool isSigned, bool isInteger, bo
     return result;
 }
 
+// pgr3-nx (2026-12-02, pgr3_bound_fetch_endian): the element's fetch index (x) also in its type word (bits 25-29: index
+// - 64, bit 30 set when it is there; render/draw.cpp DescribeBoundFetches): a pipeline that has the type word as a
+// constant reads the fetch's slot word at a constant place (the call site's g_VertexFetchSlot) instead of by an index
+// read from the draw's constants. The same index: x where the bit is clear.
+uint boundFetchIndex(uint4 element)
+{
+    return ((element.w >> 30u) & 1u) != 0u ? 64u + ((element.w >> 25u) & 31u) : element.x;
+}
+
 float4 vfetchBound(uint4 element, uint slot, float indexValue, bool roundIndex, bool signedRfMode, int expAdjust)
 {
     // banjo-nx: word by word (its offset and stride come from the draw's constants, not the call site).
     const int index = int(roundIndex ? floor(indexValue + 0.5) : floor(indexValue));
     const uint address = (slot & ~0x3u) + uint(index * int(element.z) + int(element.y)) * 4u;
-    const uint endian = slot & 0x3u;
+    // pgr3-nx (2026-12-02, pgr3_bound_fetch_endian): the byte order in the element's type word too (bits 22-23, bit 24
+    // set when it is there; render/draw.cpp DescribeBoundFetches, the slot's own order): a pipeline that has the type
+    // word as a constant (920-923, 980-984) then swaps each word one known way instead of all four and a pick. The same
+    // value: the slot's order (slot & 3) where the bit is clear.
+    const uint endian = ((element.w >> 24u) & 1u) != 0u ? ((element.w >> 22u) & 3u) : (slot & 0x3u);
     uint4 w;
     w.x = vfetchSwap(loadVertexFetchData(address), endian);
     w.y = vfetchSwap(loadVertexFetchData(address + 4), endian);
@@ -1453,7 +1817,57 @@ float4 tfetchTexcoord(uint swappedTexcoords, float4 value, uint semanticIndex)
 float4 cube(float4 value, inout CubeMapData cubeMapData)
 {
     uint index = cubeMapData.cubeMapIndex;
+#if defined(RENUT_RECOMP) && defined(RENUT_CUBE_SLOTS)
+    // pgr3-nx (2026-12-02): slot `index` of the registers (see CubeMapData); index < RENUT_CUBE_SLOTS here.
+    RENUT_CUBE_SET(0);
+#if RENUT_CUBE_SLOTS > 1
+    RENUT_CUBE_SET(1);
+#endif
+#if RENUT_CUBE_SLOTS > 2
+    RENUT_CUBE_SET(2);
+#endif
+#if RENUT_CUBE_SLOTS > 3
+    RENUT_CUBE_SET(3);
+#endif
+#if RENUT_CUBE_SLOTS > 4
+    RENUT_CUBE_SET(4);
+#endif
+#if RENUT_CUBE_SLOTS > 5
+    RENUT_CUBE_SET(5);
+#endif
+#if RENUT_CUBE_SLOTS > 6
+    RENUT_CUBE_SET(6);
+#endif
+#if RENUT_CUBE_SLOTS > 7
+    RENUT_CUBE_SET(7);
+#endif
+#if RENUT_CUBE_SLOTS > 8
+    RENUT_CUBE_SET(8);
+#endif
+#if RENUT_CUBE_SLOTS > 9
+    RENUT_CUBE_SET(9);
+#endif
+#if RENUT_CUBE_SLOTS > 10
+    RENUT_CUBE_SET(10);
+#endif
+#if RENUT_CUBE_SLOTS > 11
+    RENUT_CUBE_SET(11);
+#endif
+#if RENUT_CUBE_SLOTS > 12
+    RENUT_CUBE_SET(12);
+#endif
+#if RENUT_CUBE_SLOTS > 13
+    RENUT_CUBE_SET(13);
+#endif
+#if RENUT_CUBE_SLOTS > 14
+    RENUT_CUBE_SET(14);
+#endif
+#if RENUT_CUBE_SLOTS > 15
+    RENUT_CUBE_SET(15);
+#endif
+#else
     cubeMapData.cubeMapDirections[index] = value.xyz;
+#endif
     ++cubeMapData.cubeMapIndex;
 
     return float4(0.0, 0.0, 0.0, index);

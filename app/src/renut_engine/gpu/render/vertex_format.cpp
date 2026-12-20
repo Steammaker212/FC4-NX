@@ -2,8 +2,10 @@
  * @file    gpu/render/vertex_format.cpp
  */
 #include "renut_engine/gpu/render/vertex_format.h"
+#include "renut_engine/gpu/render/zero_stream_rule.h"  // port 899
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <span>
@@ -11,6 +13,8 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/ultimate.h"
+#include "renut_engine/gpu/backend/backend.h"  // pgr3-nx (2026-12-14): IsDeko3D
+#include <rex/cvar.h>
 #include "shader_common.h"
 
 #if defined(__aarch64__)
@@ -28,7 +32,7 @@ enum DeclUsage : u8 {
   BlendIndices = 2,
   Normal = 3,
   PSize = 4,
-  PointSize = 4,  // fc4-nx: XenosRecomp's name for PSIZE in RENUT_VERTEX_INPUT_LOCATIONS (shader_common.h)
+  PointSize = 4,  // mua-nx (2026-12-04): the translator's name, for shader_common.h's PSIZE rows
   TexCoord = 5,
   Tangent = 6,
   Binormal = 7,
@@ -175,6 +179,40 @@ plume::RenderFormat PassthroughFormat(const DeclType &type, const FormatInfo &in
     return F::UNKNOWN;
   default:  // 2_10_10_10 and 10/11-bit formats have no plume equivalent
     return F::UNKNOWN;
+  }
+}
+
+// pgr3-nx (2026-12-14, pgr3_packed_vertices): the Switch's GPU reads these packed formats itself, to the float DecodeComponent makes of
+// every value: a program run on the console (65,536 vertices a format: every value of every component) compared them bit for bit, 0
+// of 262,144 different for each. Every other renderer gets them expanded to four floats, which is what they were here too: PGR3's
+// world vertex was 96 bytes for the game's 28, its cars' 132 for 52, and the GPU spent a third of a frame on vertices. A packed word
+// keeps its place; what the swizzle gives for w (0 or 1) is written into its two bits. 'type' with its halves unswapped.
+REXCVAR_DEFINE_BOOL(pgr3_packed_vertices, true, "PGR3/Renderer",
+                    "deko3d: vertex elements of 10:10:10:2 bits and of 8 or 16-bit integers are given to the GPU as they are, not expanded "
+                    "to four floats (the same values: checked on the console). false: expanded, as on the other renderers")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+plume::RenderFormat PackedFormat(const DeclType &type, const FormatInfo &info, HostVertexElement &host) {
+  using F = plume::RenderFormat;
+  static const bool on = REXCVAR_GET(pgr3_packed_vertices);
+  if (!on || !IsDeko3D())
+    return F::UNKNOWN;
+  if (type.format == k2_10_10_10) {
+    if (type.is_integer || type.swizzle[0] != 0 || type.swizzle[1] != 1 || type.swizzle[2] != 2 || type.swizzle[3] < 3 ||
+        type.swizzle[3] > 5)
+      return F::UNKNOWN;
+    if (type.swizzle[3] != 3) {  // 4: 0, 5: 1 (signed: 1 of 1; unsigned: 3 of 3)
+      host.word_and = 0x3FFFFFFFu;
+      host.word_or = type.swizzle[3] == 4 ? 0u : type.is_signed ? 1u << 30 : 3u << 30;
+    }
+    return type.is_signed ? F::R10G10B10A2_SNORM_VERTEX : F::R10G10B10A2_UNORM_VERTEX;
+  }
+  if (!type.is_integer || !IsNativeSwizzle(type, info.components))
+    return F::UNKNOWN;
+  switch (type.format) {
+  case k16_16: return type.is_signed ? F::R16G16_SSCALED : F::R16G16_USCALED;
+  case k16_16_16_16: return type.is_signed ? F::R16G16B16A16_SSCALED : F::R16G16B16A16_USCALED;
+  case k8_8_8_8: return type.is_signed ? F::R8G8B8A8_SSCALED : F::R8G8B8A8_USCALED;
+  default: return F::UNKNOWN;
   }
 }
 
@@ -569,6 +607,11 @@ const char *UsageSemantic(u8 usage) {
   return usage < std::size(kUsageSemantics) ? kUsageSemantics[usage] : "TEXCOORD";
 }
 
+// deadpool-nx (deadpool_whole_sparse_streams): InputLocation for render/draw.cpp.
+bool VertexInputLocation(u8 usage, u8 usage_index, u32 &location) {
+  return InputLocation(usage, usage_index, location);
+}
+
 HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 count) {
   HostVertexLayout layout;
   for (u32 i = 0; i < count; ++i) {
@@ -601,9 +644,16 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
     DeclType copy_type = host.type;
     host.swap_halves = UnswapHalves(copy_type, info.components);
     host.host_format = PassthroughFormat(copy_type, info);
+    const bool packed = host.host_format == plume::RenderFormat::UNKNOWN;  // pgr3-nx (2026-12-14, pgr3_packed_vertices)
+    if (packed)
+      host.host_format = PackedFormat(copy_type, info, host);
     if (host.host_format == plume::RenderFormat::UNKNOWN)
       host.swap_halves = false;
-    if (host.host_format != plume::RenderFormat::UNKNOWN) {
+    if (host.host_format != plume::RenderFormat::UNKNOWN && packed) {
+      host.conversion = host.word_and != ~0u ? ElementConversion::Copy32Masked : ElementConversion::Copy32;
+      host.host_size = info.dwords * 4;
+      host.components = info.components;
+    } else if (host.host_format != plume::RenderFormat::UNKNOWN) {
       // vivapinata-nx (2026-11-03, distant creatures dark): see FiniteWords.
       host.conversion = banjo::renut_gpu::VertexFiniteOn() && copy_type.format == k32_Float ? ElementConversion::Copy32Finite
                                                                                           : ElementConversion::Copy32;
@@ -616,6 +666,10 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
       host.components = 4;
     }
     layout.streams[stream].used = true;
+    // deadpool-nx (deadpool_whole_sparse_streams): read by WholeGeometryTry only (not in the layout hash).
+    layout.streams[stream].location_mask |= 1u << host.location;
+    layout.streams[stream].guest_vertex_bytes =
+        std::max(layout.streams[stream].guest_vertex_bytes, host.guest_offset + info.dwords * 4u);
     layout.used_mask |= 1u << stream;  // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_stream_mask)
     layout.streams[stream].elements.push_back(host);
   }
@@ -634,6 +688,17 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
     s.host_stride = offset;
   }
 
+  // Port 899 (ncaa14-nx, ncaa14_deko3d_zero_stream_slot; its finding 23): deko3d has vertex buffers 0-15 only, and plume
+  // leaves an element on slot 16 a constant zero, so the missing-input stream's (0, 0, 0, 1) never reached its shaders
+  // (NCAA's facemasks: blend weights their declaration lacks, so every skinned position zero). There it takes the
+  // highest stream the layout leaves free; with all sixteen used, slot 16 as before.
+  layout.zero_slot = ZeroStreamSlotFor(layout.used_mask, IsDeko3D(), banjo::renut_gpu::Deko3DZeroStreamSlotOn(), kZeroStreamSlot);
+  if (layout.zero_slot != kZeroStreamSlot) {
+    static uint32_t logged = 0;
+    if (logged++ < 4)
+      RGPU_INFO("[renut] missing-input stream on vertex buffer {} (streams used {:04X}; ncaa14_deko3d_zero_stream_slot)",
+                layout.zero_slot, layout.used_mask);
+  }
   // D3D12 rejects a pipeline whose vertex shader reads an input the layout
   // lacks, and which inputs a shader reads is not known here, so every other
   // location reads zeros from a stride-0 stream.
@@ -653,7 +718,7 @@ HostVertexLayout BuildHostVertexLayout(const GuestVertexElement *elements, u32 c
                     [&](const plume::RenderInputElement &e) { return e.location == row.location; });
     if (!present) {
       layout.input_elements.emplace_back(UsageSemantic(row.usage), row.index, row.location,
-                                         plume::RenderFormat::R32G32B32A32_FLOAT, kZeroStreamSlot,
+                                         plume::RenderFormat::R32G32B32A32_FLOAT, layout.zero_slot,
                                          0);
     }
   }
@@ -825,6 +890,70 @@ void FiniteWords(u8 *dst, u32 dst_stride, u32 count) {
   }
 }
 
+// pgr3-nx (2026-12-14, pgr3_packed_vertices): a Copy32Masked element's words, swapped already.
+void MaskWords(u8 *dst, u32 dst_stride, u32 count, u32 word_and, u32 word_or) {
+  for (u32 i = 0; i < count; ++i, dst += dst_stride) {
+    u32 word;
+    std::memcpy(&word, dst, 4);
+    word = (word & word_and) | word_or;
+    std::memcpy(dst, &word, 4);
+  }
+}
+
+// pgr3-nx (2026-12-14, pgr3_packed_vertices): a stream laid out as the guest's whose elements are all plain or masked copies (each word
+// with its own swap, then its own masks), in one pass from guest memory into upload memory, 16 bytes at a time. False: another kind.
+bool ConvertWordsOnePass(std::span<const HostVertexElement> elements, const u8 *guest, u32 stride, u32 count, u32 endian, u8 *host) {
+#if defined(__aarch64__)
+  if (stride < 16 || stride > 128 || stride % 4)
+    return false;
+  alignas(16) u8 shuffle[128];
+  alignas(16) u32 keep[32], set[32];
+  static constexpr u8 kXor[4] = {0, 1, 3, 2};  // the byte of a word that endian mode 0-3 puts at byte b: b ^ this
+  for (u32 w = 0; w < stride / 4; ++w) {  // (a word no element names: copied as the stream's others)
+    keep[w] = ~0u;
+    set[w] = 0;
+    for (u32 b = 0; b < 4; ++b)
+      shuffle[w * 4 + b] = u8(w * 4 + (b ^ kXor[endian & 3]));
+  }
+  for (const HostVertexElement &e : elements) {
+    const u32 mode = (e.swap_halves ? endian ^ 3u : endian) & 3u;
+    for (u32 w = e.guest_offset / 4; w < (e.guest_offset + e.host_size) / 4; ++w) {
+      for (u32 b = 0; b < 4; ++b)
+        shuffle[w * 4 + b] = u8(w * 4 + (b ^ kXor[mode]));
+      if (e.conversion == ElementConversion::Copy32Masked) {
+        keep[w] = e.word_and;
+        set[w] = e.word_or;
+      }
+    }
+  }
+  // Blocks of 16 bytes, the last one ending with the vertex (it may overlap the one before: the same bytes again).
+  struct Block {
+    u32 at;
+    uint8x16_t shuffle, keep, set;
+  } blocks[8];
+  u32 n = 0;
+  for (u32 at = 0; at < stride; at += 16) {
+    Block &k = blocks[n++];
+    k.at = std::min(at, stride - 16);
+    alignas(16) u8 s[16];
+    for (u32 b = 0; b < 16; ++b)
+      s[b] = u8(shuffle[k.at + b] - k.at);
+    k.shuffle = vld1q_u8(s);
+    k.keep = vreinterpretq_u8_u32(vld1q_u32(keep + k.at / 4));
+    k.set = vreinterpretq_u8_u32(vld1q_u32(set + k.at / 4));
+  }
+  for (u32 v = 0; v < count; ++v, guest += stride, host += stride)
+    for (u32 i = 0; i < n; ++i) {
+      const Block &k = blocks[i];
+      vst1q_u8(host + k.at, vorrq_u8(vandq_u8(vqtbl1q_u8(vld1q_u8(guest + k.at), k.shuffle), k.keep), k.set));
+    }
+  return true;
+#else
+  (void)elements, (void)guest, (void)stride, (void)count, (void)endian, (void)host;
+  return false;
+#endif
+}
+
 // renut-ultimate (audit, 2026-11-07): no word FiniteWords would change in one element of 'count' guest vertices (the
 // element's first word at 'src'), read through the stream's endian mode.
 bool ElementAllFinite(const u8 *src, u32 src_stride, u32 count, u32 endian) {
@@ -851,11 +980,40 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
   const std::span<const HostVertexElement> stream_elements(elements, element_count);
   bool copy_only = true, same_layout = host_stride_in == guest_stride && guest_stride % 4 == 0;
   bool finite_elements = false;  // renut-ultimate (audit, 2026-11-07)
+  bool all_halves = element_count != 0;  // pgr4-nx (2026-12-07, A/B 487): every element a Copy32 swapping its halves
+  bool all_words = element_count != 0;   // pgr3-nx (2026-12-14): every element a plain or a masked copy
   for (const HostVertexElement &element : stream_elements) {
     const bool finite = element.conversion == ElementConversion::Copy32Finite;
     finite_elements |= finite;
     copy_only &= (element.conversion == ElementConversion::Copy32 || finite) && !element.swap_halves;
     same_layout &= element.host_offset == element.guest_offset;
+    all_halves &= element.conversion == ElementConversion::Copy32 && element.swap_halves;
+    all_words &= element.conversion == ElementConversion::Copy32 || element.conversion == ElementConversion::Copy32Masked;
+  }
+  // pgr4-nx (2026-12-07, renut_vertex_halves_one_pass, A/B 487): a stream whose elements all swap their 16-bit halves back
+  // (laid out as the guest's, with no gap a swap would touch: same_layout) is the guest's bytes under one permutation,
+  // the endian mode ^ 3 (below): one pass into upload memory, as a stream of plain copies, instead of each element
+  // through the chunk and a copy out (two passes over the bytes). The same bytes.
+  if (all_halves && same_layout && banjo::renut_gpu::VertexHalvesOnePassOn()) {
+    SwapWords(guest, host, size_t(vertex_count) * guest_stride / 4, endian ^ 3u);
+    if (banjo::renut_gpu::StoreCardsVerifyOn()) [[unlikely]] {
+      // The check: each element as the chunked pass converts it, against the one pass's bytes.
+      static std::vector<u8> scratch;
+      scratch.assign(size_t(vertex_count) * host_stride_in, 0);
+      bool same = true;
+      for (const HostVertexElement &element : stream_elements) {
+        CopyElementWords(guest + element.guest_offset, guest_stride, scratch.data() + element.host_offset,
+                         host_stride_in, vertex_count, element.host_size / 4, endian ^ 3u);
+        for (u32 v = 0; v < vertex_count && same; ++v)
+          same = std::memcmp(scratch.data() + size_t(v) * host_stride_in + element.host_offset,
+                             host + size_t(v) * host_stride_in + element.host_offset, element.host_size) == 0;
+      }
+      static uint32_t logged = 0;
+      if (!same && logged++ < 8)
+        RGPU_WARN("renut_vertex_halves_one_pass: the one pass differs from the elements' conversion (banjo_renut_store_"
+                  "cards_verify)");
+    }
+    return;
   }
   // renut-ultimate (audit, 2026-11-07): port 15's finite single floats leave the stream the one-pass swap below when none of
   // the draw's vertices has a word FiniteWords would change (the chunked path otherwise, which applies it).
@@ -870,6 +1028,9 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
   } else if (finite_elements) {
     copy_only = false;
   }
+  // pgr3-nx (2026-12-14, pgr3_packed_vertices)
+  if (all_words && same_layout && !copy_only && ConvertWordsOnePass(stream_elements, guest, guest_stride, vertex_count, endian, host))
+    return;
   // Swapping the halves after any endian swap is the endian mode ^ 3
   // (8in32 <-> 8in16, none <-> 16in32).
   constexpr u32 kSwapHalves = 3;
@@ -918,6 +1079,8 @@ void ConvertVertices(const HostVertexElement *elements, u32 element_count, u32 h
                          element.swap_halves ? endian ^ kSwapHalves : endian);
         if (element.conversion == ElementConversion::Copy32Finite)  // vivapinata-nx (2026-11-03)
           FiniteWords(dst, host_stride, count);
+        else if (element.conversion == ElementConversion::Copy32Masked)  // pgr3-nx (2026-12-14)
+          MaskWords(dst, host_stride, count, element.word_and, element.word_or);
       }
     }
     std::memcpy(host + size_t(first) * host_stride, chunk, size_t(count) * host_stride);

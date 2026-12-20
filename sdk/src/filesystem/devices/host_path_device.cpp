@@ -20,11 +20,19 @@
 #include <rex/filesystem.h>
 #include <rex/filesystem/devices/host_path_device.h>
 #include <rex/filesystem/lz4_blocks.h>  // rr6-nx (2026-11-10)
+#include <rex/filesystem/opus_pcm.h>    // rr6-nx (2026-11-21)
+#include <rex/filesystem/sfd_hevc.h>    // rr6-nx (2026-11-21)
+#include <rex/filesystem/xmo.h>         // culdcept-nx / sasrt-nx (2026-11-21)
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/string/utf8.h>
 
 REXCVAR_DECLARE(bool, vfs_redo_index);
+// deadpool-nx (v1.0.1, 25a2e309): the error_code forms (Horizon's file system throws on an I/O error, port 203).
+REXCVAR_DEFINE_BOOL(deadpool_host_path_device_no_throw, true, "Filesystem",
+                    "deadpool-nx: a host folder's device checks and makes its folder with the error_code forms, so an "
+                    "I/O error is a missing folder, not an exception. false: the throwing forms, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace rex::filesystem {
 
@@ -35,6 +43,21 @@ std::atomic<uint64_t> g_misses_in_dry{0};
 std::atomic<uint64_t> g_stats_in_sd{0};
 std::atomic<uint64_t> g_swept_in_sd{0};
 std::atomic<uint64_t> g_inputs_in_tree{0};
+
+// rr6-nx (2026-11-21): which of several files answering for the same game name wins: a re-encoded one
+// (NAME.opcm, NAME.hevc, NAME.xmo, NAME.xmop, packed or not) first, then NAME itself, then NAME.lz4b. A newer
+// install unzipped over an older one leaves the older NAME.lz4b beside the new NAME.hevc; the new one must be what
+// the game reads. Entry::GetChild takes the first child whose name matches, so a directory's children are kept in
+// this order.
+int AnswerRank(const std::string& name) {
+  std::string_view n = name;
+  const bool packed = HasLz4BlocksSuffix(n);
+  if (packed) n.remove_suffix(kLz4BlocksSuffix.size());
+  if (HasOpusPcmSuffix(n) || HasXmoSuffix(n) || HasXmopSuffix(n) || HasSfdHevcSuffix(n)) {
+    return 0;  // and NAME.hevc.lz4b, NAME.xmop.lz4b
+  }
+  return packed ? 2 : 1;
+}
 }  // namespace
 
 StatsPaths ReadStatsPaths() {
@@ -58,7 +81,20 @@ HostPathDevice::HostPathDevice(const std::string_view mount_path,
 HostPathDevice::~HostPathDevice() = default;
 
 bool HostPathDevice::Initialize() {
-  if (!std::filesystem::exists(host_path_)) {
+  static const bool no_throw = REXCVAR_GET(deadpool_host_path_device_no_throw);
+  if (no_throw) {
+    std::error_code ec;
+    if (!std::filesystem::exists(host_path_, ec) || ec) {
+      if (!read_only_) {
+        // Create the path.
+        ec.clear();
+        std::filesystem::create_directories(host_path_, ec);
+      } else {
+        REXFS_ERROR("Host path does not exist");
+        return false;
+      }
+    }
+  } else if (!std::filesystem::exists(host_path_)) {
     if (!read_only_) {
       // Create the path.
       std::filesystem::create_directories(host_path_);
@@ -187,12 +223,21 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
       const auto exact_path = current_entry->host_path() / rex::to_path(part);
       rex::filesystem::FileInfo exact_info;
       g_stats_in_sd.fetch_add(1, std::memory_order_relaxed);
-      // rr6-nx (2026-11-10): or the game's file packed as NAME.lz4b (rex/filesystem/lz4_blocks.h)
+      // rr6-nx (2026-11-21): in AnswerRank's order: NAME.opcm (rex/filesystem/opus_pcm.h, the music as Opus),
+      // NAME.hevc (rex/filesystem/sfd_hevc.h, a movie as H.265), NAME.xmo / NAME.xmop (rex/filesystem/xmo.h, XMA as
+      // Opus; sasrt-nx), each of those two also packed as .lz4b, NAME, then NAME.lz4b (2026-11-10,
+      // rex/filesystem/lz4_blocks.h, the game's file packed).
       auto found_path = exact_path;
-      bool found = rex::filesystem::GetInfo(exact_path, &exact_info);
-      if (!found) {
-        found_path += std::string(rex::filesystem::kLz4BlocksSuffix);
-        found = rex::filesystem::GetInfo(found_path, &exact_info);
+      bool found = false;
+      for (const std::string_view suffix :
+           {rex::filesystem::kOpusPcmSuffix, rex::filesystem::kSfdHevcSuffix, rex::filesystem::kPackedSfdHevcSuffix,
+            rex::filesystem::kXmopSuffix, std::string_view(".xmop.lz4b"), rex::filesystem::kXmoSuffix,
+            std::string_view(), rex::filesystem::kLz4BlocksSuffix}) {
+        found_path = exact_path;
+        found_path += std::string(suffix);
+        if ((found = rex::filesystem::GetInfo(found_path, &exact_info))) {
+          break;
+        }
       }
       if (found) {
         auto* exact_child = HostPathEntry::Create(this, current_entry, found_path, exact_info);
@@ -212,10 +257,22 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
        */
       g_swept_in_sd.fetch_add(1, std::memory_order_relaxed);
       auto child_infos = rex::filesystem::ListFiles(current_entry->host_path());
+      std::stable_sort(child_infos.begin(), child_infos.end(), [](const auto& a, const auto& b) {
+        return AnswerRank(rex::path_to_utf8(a.name)) < AnswerRank(rex::path_to_utf8(b.name));
+      });  // rr6-nx (2026-11-21): the first match is the one that answers
       auto match = std::find_if(child_infos.begin(), child_infos.end(), [&](const auto& info) {
         std::string name = rex::path_to_utf8(info.name);
         if (rex::filesystem::HasLz4BlocksSuffix(name)) {  // rr6-nx: NAME.lz4b answers for NAME
           name.resize(name.size() - rex::filesystem::kLz4BlocksSuffix.size());
+        }
+        if (rex::filesystem::HasOpusPcmSuffix(name)) {  // rr6-nx (2026-11-21): and NAME.opcm
+          name.resize(name.size() - rex::filesystem::kOpusPcmSuffix.size());
+        } else if (rex::filesystem::HasXmoSuffix(name)) {  // culdcept-nx: and NAME.xmo
+          name.resize(name.size() - rex::filesystem::kXmoSuffix.size());
+        } else if (rex::filesystem::HasXmopSuffix(name)) {  // sasrt-nx: and NAME.xmop[.lz4b]
+          name.resize(name.size() - rex::filesystem::kXmopSuffix.size());
+        } else if (rex::filesystem::HasSfdHevcSuffix(name)) {  // rr6-nx (2026-11-21): and NAME.hevc[.lz4b]
+          name.resize(name.size() - rex::filesystem::kSfdHevcSuffix.size());
         }
         return rex::string::utf8_equal_case(name, part);
       });
@@ -239,10 +296,23 @@ Entry* HostPathDevice::ResolvePath(const std::string_view path) {
 }
 
 void HostPathDevice::PopulateEntry(HostPathEntry* parent_entry) {
-  auto child_infos = rex::filesystem::ListFiles(parent_entry->host_path());
+  // Port 548 (fnxf_xiii-2, 2026-11-18, its save menu: ~185 ms to mount each save's folder of 129 files): a writable
+  // device (a save or profile container) is listed quickly (names, types and sizes in one directory read; each entry's
+  // timestamps from the disk when they are first asked for); the game's own read-only files keep the full listing (and
+  // their index).
+  const bool quick = !read_only_;
+  auto child_infos = quick ? rex::filesystem::ListFilesQuick(parent_entry->host_path())
+                           : rex::filesystem::ListFiles(parent_entry->host_path());
+  // rr6-nx (2026-11-21): children in AnswerRank's order, so Entry::GetChild finds a re-encoded file before
+  // NAME.lz4b of the same game name (the VFS index keeps this order).
+  std::stable_sort(child_infos.begin(), child_infos.end(), [](const auto& a, const auto& b) {
+    return AnswerRank(rex::path_to_utf8(a.name)) < AnswerRank(rex::path_to_utf8(b.name));
+  });
   for (auto& child_info : child_infos) {
     auto child = HostPathEntry::Create(this, parent_entry,
                                        parent_entry->host_path() / child_info.name, child_info);
+    if (quick && child && !child_info.write_timestamp)
+      child->MarkTimesPending();  // port 548: no times in a quick listing
     parent_entry->children_.push_back(std::unique_ptr<Entry>(child));
     g_inputs_in_tree.fetch_add(1, std::memory_order_relaxed);
 

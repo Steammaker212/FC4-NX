@@ -17,6 +17,12 @@ takes the old path, a compare or two later. The list therefore only has to be go
   python tools/indirect_promotions.py --census out/pc/indirect_census.txt --gen app/generated/default
                                       [--out app/indirect_promotions.txt] [--min-share 0.02] [--min-single 99.5]
 Several --census files are added up (attract loop, a stage, a two-player race ...).
+
+renut-ultimate (2026-12-11, port 716; game-code ideas 74 / 112 / 128): --merge OLD_LIST for a census of a build that
+already has OLD_LIST's promotions. Its guards catch their targets before the census counts, so such a census sees only
+the misses: every promotion of OLD_LIST stays, a site the census shows gets its chosen targets after its own (three at
+most: tools/indirect_calls.py reads three), and a site only the census shows is added. --out may be OLD_LIST itself.
+For a refill use --min-single 90 (two or three targets at a 90 % bar), as the batch did.
 """
 import argparse
 import os
@@ -37,6 +43,7 @@ def main():
     ap.add_argument('--min-next', type=float, default=5.0, help='percent of the site a second or third target needs')
     ap.add_argument('--min-dominant', type=float, default=70.0,
                     help='percent of the site one target needs to be guarded alone when the others are many')
+    ap.add_argument('--merge', help='an existing list this census refills (port 716): its promotions all stay')
     a = ap.parse_args()
     defined = set()
     for f in os.listdir(a.gen):
@@ -106,6 +113,34 @@ def main():
              '# <function> <site> <target> [<target2> [<target3>]]   # calls in the census, share the guards catch']
     for calls, (function, site), chosen, caught in sorted(rows, key=lambda r: r[1]):
         lines.append('%s %d %s   # %d, %.2f %%' % (function, site, ' '.join(chosen), calls, 100.0 * caught / calls))
+    if a.merge:  # port 716: the old list kept, the census's targets chained after a site's own
+        old = {}
+        for line in open(a.merge, encoding='utf-8'):
+            body, _, note = line.partition('#')
+            p = body.split()
+            if len(p) >= 3 and not line.startswith('#'):
+                old[(p[0].upper(), int(p[1]))] = ([t.upper() for t in p[2:]], note.strip())
+        new = {key: chosen for _, key, chosen, _ in rows}
+        added_targets = added_sites = 0
+        out = [l for l in open(a.merge, encoding='utf-8').read().split('\n') if l.startswith('#')]
+        out.append('# Refilled by tools/indirect_promotions.py --merge from %s: the old promotions kept, the census\'s '
+                   'targets chained after a site\'s own (three at most).' % ', '.join(os.path.basename(c) for c in a.census))
+        body_lines = []
+        for key in sorted(set(old) | set(new)):
+            targets, note = list(old[key][0]) if key in old else [], old[key][1] if key in old else ''
+            for t in new.get(key, ()):
+                if t not in targets and len(targets) < 3:
+                    targets.append(t)
+                    if key in old:
+                        added_targets += 1
+            if key not in old:
+                added_sites += 1
+                note = 'census %s' % ', '.join(os.path.basename(c) for c in a.census)
+            body_lines.append('%s %d %s   # %s' % (key[0], key[1], ' '.join(targets), note))
+        open(a.out, 'w', encoding='utf-8', newline='\n').write('\n'.join(out + body_lines) + '\n')
+        print('indirect_promotions --merge: %d old sites, %d targets added to them, %d new sites -> %s'
+              % (len(old), added_targets, added_sites, a.out))
+        return
     open(a.out, 'w', encoding='utf-8', newline='\n').write('\n'.join(lines) + '\n')
     print('indirect_promotions: %d sites and %d calls in the census; %d sites always or nearly always go to one target '
           '(%.1f %% of the calls); promoted %d sites (%d with two or three targets, %d with a dominant one) whose '

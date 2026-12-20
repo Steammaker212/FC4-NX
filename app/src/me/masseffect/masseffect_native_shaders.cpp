@@ -7,6 +7,7 @@
 #include "masseffect_shader_library.h"
 #include "../me_shader_identity.h"
 
+#include <rex/cvar.h>  // port 477
 #include <rex/logging.h>
 
 #include <algorithm>
@@ -32,6 +33,16 @@
 #define XXH_FORCE_MEMORY_ACCESS 0
 #define XXH_INLINE_ALL
 #include <xxhash.h>
+
+// Port 477 (2026-12-01; the idea from Thorhax's usf4-nx, usf4_cpu_constants_exact_extent, its commit 15e8e6c, measured
+// on the console: VS constants 1.0 -> 0.56-0.65 us a draw, ~85 % of USF4's draws copied the whole 4 KB bank). See
+// UsesRelativeConstants.
+REXCVAR_DEFINE_BOOL(me_constants_exact_extent, true, "Renderer",
+                    "Native renderer: a shader with a constant array or matrix uploads its float constants up to "
+                    "its last declared register when no ALU instruction reads a constant relatively (it then reads "
+                    "only inside its declared registers). The same values read. false = all 256 registers for any "
+                    "array, as before. Read at start")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace masseffect::native {
 namespace {
@@ -255,6 +266,33 @@ bool AluReadsR0(const std::vector<uint32_t>& w) {
           const uint32_t reg = (w2 >> (k * 8)) & 0x3F;          // src3, src2, src1 register
           if (is_register && reg == 0) return true;
         }
+      }
+    }
+  }
+  return false;
+}
+
+// Port 477: whether any ALU instruction of the exec clauses addresses a constant relatively (dword 1 bit 31
+// const0Relative, bit 30 const1Relative, and bit 29 constAddressRegisterRelative, which picks the address register for
+// them: XenosRecomp shader_code.h AluInstruction). Only such a read goes past an array's declared registers (the
+// translator clamps it to register 255). The bits are taken on every ALU instruction, whatever its operands, so a doubt
+// counts as relative.
+bool UsesRelativeConstants(const std::vector<uint32_t>& w) {
+  uint32_t end = uint32_t(w.size() / 3);
+  for (uint32_t par = 0; par < end && par * 3 + 2 < w.size(); ++par) {
+    const uint64_t cf[2] = {uint64_t(w[par * 3]) | (uint64_t(w[par * 3 + 1] & 0xFFFF) << 32),
+                            uint64_t(w[par * 3 + 1] >> 16) | (uint64_t(w[par * 3 + 2]) << 16)};
+    for (uint64_t c : cf) {
+      const uint32_t opcode = uint32_t(c >> 44) & 0xF;
+      if (!((opcode >= 1 && opcode <= 6) || opcode == 13 || opcode == 14)) continue;
+      const uint32_t address = uint32_t(c) & 0xFFF, count = uint32_t(c >> 12) & 0x7;
+      const uint32_t sequence = uint32_t(c >> 16) & 0xFFF;
+      if (address != 0) end = std::min(end, address);
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t index = address + i;
+        if ((sequence >> (i * 2)) & 0x1) continue;  // a fetch
+        if (size_t(index) * 3 + 2 >= w.size()) return true;  // outside the microcode: a doubt
+        if (w[size_t(index) * 3 + 1] & 0xE0000000u) return true;
       }
     }
   }
@@ -503,7 +541,9 @@ const char* Read(const masseffect::native::Shader& shader, ShaderEntry& e) {
   // Float registers the SPIR-V reads: the highest in the table, or up to the end of the
   // buffer if there is an array with relative indexing (XenosRecomp shader_recompiler.cpp:
   // 1172-1183: tailCount = 256 in VS and 224 in PS).
-  uint32_t registers_float = 0;
+  // Port 477 (me_constants_exact_extent): without a relative read, an array is read only inside its own registers, so
+  // the extent is the end of the last one declared.
+  uint32_t registers_float = 0, registers_declared = 0;
   for (uint32_t i = 0; i < constants; ++i) {
     const size_t p = base + info + size_t(i) * 20;
     if (c.U16(p + 4) == 2) {  // RegisterSet::Float4
@@ -511,7 +551,12 @@ const char* Read(const masseffect::native::Shader& shader, ShaderEntry& e) {
       const uint32_t how_many = c.U16(p + 8);
       registers_float = std::max(registers_float, how_many > 1 ? 256u
                                                               : index + 1);
+      registers_declared = std::max(registers_declared, index + std::max<uint32_t>(how_many, 1));
     }
+  }
+  static const bool exact_extent = REXCVAR_GET(me_constants_exact_extent);
+  if (exact_extent && registers_float > registers_declared && !UsesRelativeConstants(e.microcode)) {
+    registers_float = registers_declared;
   }
   e.constants_bytes = std::min<uint32_t>(std::max<uint32_t>(registers_float, 1), 256) * 16;
   // banjo_gpu_literals_cbuf: the literal registers it may read from the constant buffer are uploaded too.

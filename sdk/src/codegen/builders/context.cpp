@@ -39,6 +39,18 @@ const RecompilerConfig& BuilderContext::config() const {
   return emitCtx.config;
 }
 
+// renut-ultimate (2026-11-16, port 144; tw2de_nx's): exact_fp, exact_fp_functions, exact_fp_log, fp_origin_log.
+bool BuilderContext::exact_fp() const {
+  const auto& c = config();
+  return c.exactFp || (!c.exactFpFunctions.empty() && c.exactFpFunctions.count(fn.base()) != 0);
+}
+bool BuilderContext::exact_fp_log() const {
+  return config().exactFpLog && !exact_fp();
+}
+bool BuilderContext::fp_origin_log() const {
+  return config().fpOriginLog;
+}
+
 const FunctionGraph& BuilderContext::graph() const {
   return emitCtx.graph;
 }
@@ -435,7 +447,7 @@ void BuilderContext::emit_conditional_branch(bool not_, std::string_view cond) {
 
   // Use classifyTarget for consistent branch classification
   // false = branch instruction (not a call), so own-base means loop back
-  auto kind = graph().classifyTarget(target, base, false);
+  auto kind = graph().classifyTarget(target, base, false, &fn);
 
   switch (kind) {
     case TargetKind::InternalLabel:
@@ -1037,6 +1049,17 @@ void BuilderContext::emit_mid_asm_hook() {
     else if (midAsmHook->second.jumpAddress != 0)
       println("\tgoto loc_{:X};", midAsmHook->second.jumpAddress);
   }
+
+  // Port 583 (upstream ReXGlue SDK v0.13.0 43c2983, github.com/rexglue/rexglue-sdk, BSD-3-Clause): the hook may change the
+  // floating-point mode, so the mode the generator tracks is forgotten and the next FP or VMX instruction sets it again.
+  // Before, code after a hook kept the mode from before it. REXGLUE_CODEGEN_MIDASM_KEEP_CSR=1 in the environment: as
+  // before. A project with mid-function hooks runs code generation again (upstream's migration note).
+  static const bool keep_csr = [] {
+    const char *v = std::getenv("REXGLUE_CODEGEN_MIDASM_KEEP_CSR");
+    return v && v[0] == '1';
+  }();
+  if (!keep_csr)
+    csrState = CSRState::Unknown;
 }
 
 //=============================================================================

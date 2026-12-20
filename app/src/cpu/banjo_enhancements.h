@@ -27,6 +27,7 @@ void LogEnhancements();
 // (banjo_codegen_checks.cpp; nothing on the Switch). Init: once, from ApplyMasterSwitches. Report: with every 10 s
 // report of the renderer.
 void CodegenChecksInit();
+void LateFormsTell();  // banjo_hot_guest.cpp, in a RENUT_LATE_FORMS_CHECK build only
 void CodegenChecksReport(int seconds);
 
 // Runs every helper that has a form for one processor only (the conversions to integer, the divisions, the float

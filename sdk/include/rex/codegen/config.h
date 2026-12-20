@@ -137,6 +137,14 @@ struct RecompilerConfig {
   // also CORRECTS the AArch64 build: simde's portable conversion rounds with C round() (halves away from zero),
   // the Xbox 360 and the x86 build round in the current mode (halves to even).
   bool fctiInline = false;
+  // Port 467 (2026-12-01; upstream ReXGlue SDK v0.12, BSD-3-Clause, its c9f19382fd and 02a002f819): two exact fixes, on.
+  //   fctid_2p63_exact    fctid / fctidz without fcti_inline: exactly 2^63 gives INT64_MAX, as on the 360 (the test
+  //                       was `> double(LLONG_MAX)`, which is 2^63 itself, so x86's conversion gave INT64_MIN there).
+  //                       fcti_inline's helpers did already.
+  //   shift_carry_exact   srad / sraw: a shift of 64 (32) or more takes every bit out, and XER[CA] is the sign; the
+  //                       clamp to 63 (31) gave CA 0 for INT64_MIN (INT32_MIN), whose only set bit stayed in.
+  bool fctid2p63Exact = true;
+  bool shiftCarryExact = true;
   // sa2-nx (second CPU round): a float copied through a register (lfs / lfsx, then stfs / stfsx of the same
   // register: structure and matrix copies) needs no flush mode. The load keeps its bits in a local of that register
   // (fb0..fb31) and gives the register its value through rex::ppc::SingleToDoublePure (integer arithmetic for a
@@ -176,6 +184,11 @@ struct RecompilerConfig {
   // select for the signed overflow case, without a branch. Same results on every platform. A divisor the compiler
   // knows keeps the C expression (it turns that into a multiplication).
   bool divInline = false;
+  // tekken6-nx: jump_table_reject_earlier_target. A detected table whose entries, after a run of targets inside the
+  // function, reach an address before the function's start is rejected as a whole (the bctr dispatches through CTR).
+  // Off (the base's rule): the run before that entry is kept as the table, and the later selectors fall into the
+  // default trap. Tekken 6's tables that end in an earlier function need it on.
+  bool jumpTableRejectEarlierTarget = false;
   // futari-nx (2026-10-26; port 55, from feedingfrenzy2-nx's SDK): VMX float results as the Xbox 360 gives them,
   // where the code generator wrote x86's (simde emulates x86 on AArch64 too, so the PC and the Switch builds agreed
   // with each other and not with the 360). Each its own key, so one can be put back. The helpers are in
@@ -195,6 +208,55 @@ struct RecompilerConfig {
   bool vmxExpteRange = false;
   bool vmxCmpbNan = false;
   bool vmxDotOverflowQnan = false;
+  // renut-ultimate (2026-11-16, port 144; tw2de_nx's fixes, found with Xenia's hardware-recorded instruction tests).
+  // Each its own key, all off by default (the user: "make sure its off by default"): the generated code is what it was.
+  //   vcmpbfp_cr6_exact      vcmpbfp.: CR6 is only "eq" (every element within its bounds); the mask test also set "lt"
+  //                          when every element was out of bounds (the hardware gives CR6 = 0 there).
+  //   vupkd3d_exact          vupkd3d128: NORMPACKED64 (4:20:20:20) from the guest's low doubleword with its 3.0 / 1.0
+  //                          biases (it read the high one, dropped the bias and shifted an int32 by more than 31); the
+  //                          most negative field a quiet NaN in NORMSHORT2, NORMSHORT4 and NORMPACKED32's y and z too,
+  //                          as Xenia's x64 unpack (from nx-mod/rexglue-sdk-nx).
+  //   fpscr_moves_exact      mtfsf's field mask in the PowerPC's order (FM 0x80 is field 0, FPSCR 0xF0000000: it was
+  //                          reversed, so `mtfsf 1` did not set the rounding mode), mffs's upper word 0xFFF80000, and
+  //                          builders for mtfsfi, mtfsb0, mtfsb1 and mcrfs (REX_UNIMPLEMENTED traps without).
+  //   extra_instructions     builders for the instructions with none (builders/extra.cpp, instruction_dispatch.cpp:
+  //                          vaddcuw ... vpkpx, lmw, ldbrx, stdbrx, rotld, mcrxr, mfvscr, mtvscr, isync, icbi, mtmsr,
+  //                          lvsl128 / lvsr128, the LRU-hint vector loads and stores, and every OE form).
+  bool vcmpbfpCr6Exact = false;
+  bool vupkd3dExact = false;
+  // pgr3-nx (2026-12-02): vupkd3d_packed64_exact   vupkd3d128 type 6 (NORMPACKED64) alone in vupkd3d_exact's form (the
+  // guest's low doubleword, the 3.0 / 1.0 biases), the other types as they are (their default forms and
+  // tools/vupkd3d_neon.py's NEON form). Project Gotham Racing 3's animation keys (sub_8225F8A8) are NORMPACKED64: with
+  // the default form every animated translation decoded as garbage (a zero field as -768), the drivers' skeletons
+  // blew apart and the cockpit camera, at the driver's head, went under the road. Off by default in pgr3-nx; on in the base
+  // since port 794 (the exact form; a game without type 6, as Beautiful Katamari, gets the same code).
+  bool vupkd3dPacked64Exact = true;
+  bool fpscrMovesExact = false;
+  bool extraInstructions = false;
+  // renut-ultimate (2026-11-16, port 144; tw2de_nx's, ON by default at the user's word: "port the speed ups as on by
+  // default"): spin_hint_yield: the Xenon's spin-wait hints (db16cyc, or r1,r1,r1) call rex_spin_hint
+  // (rex/ppc/context.h), which yields the core (the base's MaybeYield, with its backoff); they were nothing. false in
+  // the game's codegen toml: nothing, as before.
+  bool spinHintYield = true;
+  // renut-ultimate (2026-11-16, port 144; tw2de_nx's, off by default): the console's own results where the host's
+  // differ (rex/ppc/vmx_est360.h). vmx_360_estimates: vrefp, vrsqrtefp, vexptefp, vlogefp, fres and frsqrte from
+  // the hardware's tables (Xenia's and xenia-edge's; the default is the exact division, square root, polynomial and
+  // log2f; port 72's NEON estimates replace those, not these). vmx_dot_360: vmsum3fp128 / vmsum4fp128 with the
+  // console's rounding (float64 sums truncated to single), slower than the float32 dot product.
+  bool vmx360Estimates = false;
+  bool vmxDot360 = false;
+  // renut-ultimate (2026-11-16, port 144; tw2de_nx's of 2026-11-01, off by default): exact_fp: the FPU and vector float
+  // results the Xbox 360 gives where the host's differ (rex/ppc/fpu_exact.h: the NaN of the first NaN operand in the
+  // 360's order, quieted, QNaN 0x7FF8... for an invalid operation, the single-precision instructions with a double
+  // denormal operand). A game's code with valid inputs never sees a difference; each helper adds a test of the result.
+  // exact_fp_functions = [addr, ...]: exact_fp in these functions only. exact_fp_log (diagnostic): the host's result
+  // kept, and every instruction exact_fp would change reported once with its function (the line to copy into
+  // exact_fp_functions). fp_origin_log (diagnostic): every float instruction that makes a NaN or an infinity out of
+  // finite operands reported, with the guest's callers (sdk/src/core/ppc_exact_log.cpp).
+  bool exactFp = false;
+  std::unordered_set<uint32_t> exactFpFunctions;
+  bool exactFpLog = false;
+  bool fpOriginLog = false;
   std::unordered_set<uint32_t> lrKeepReturns;
   bool ctrAsLocalVariable = false;
   bool xerAsLocalVariable = false;

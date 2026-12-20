@@ -288,12 +288,22 @@ class Event : public WaitHandle {
   // the nonsignaled state after releasing the appropriate number of waiting
   // threads.
   virtual void Pulse() = 0;
+
+  // tekken6-nx (2026-11-21, thread_pulse_latch_names): a pulse that finds nobody waiting is remembered (a counter)
+  // and taken by the next wait on the event, which returns at once. `hook` (may be null) is called outside the
+  // event's lock with kind 0 (a pulse was latched) or 1 (a wait consumed one) and that kind's running total.
+  // The ultimate rebase: on the Switch's address-wait events with thread_event_pulse_exact (PulseExact).
+  using PulseLatchHook = void (*)(const char* name, int kind, uint64_t total);
+  virtual void EnablePulseLatch(const char* name, PulseLatchHook hook) {}
 };
 
 // Models a Win32-like semaphore object.
 // https://msdn.microsoft.com/en-us/library/windows/desktop/ms682438(v=vs.85).aspx
 class Semaphore : public WaitHandle {
  public:
+  // Game-code batch 4, idea 255: the count's word when waits and releases may change it without the mutex (Switch with
+  // thread_semaphore_fast), else null.
+  virtual class SemaphoreWord* fast_word() { return nullptr; }
   // Creates a new semaphore object.
   // The initial_count must be greater than or equal to zero and less than or
   // equal to maximum_count. The state of a semaphore is signaled when its count
