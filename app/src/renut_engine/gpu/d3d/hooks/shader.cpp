@@ -14,16 +14,10 @@
  */
 #include <algorithm>
 #include <bit>
-#include <rex/latched_switch.h>  // port 459
-#include <atomic>
-#include "renut_engine/gpu/backend/latched_switch.h"  // ssasr-nx (2026-11-27, loads batch L107)
 #include <cstring>
 #include <deque>
-#include <map>  // S4ep2-XBLA-nx: DeclarationWithShaderInputsLocked
 #include <memory>
 #include <mutex>
-#include <shared_mutex>  // blur-nx (2026-11-13, #13's fix)
-#include <tuple>  // S4ep2-XBLA-nx: DeclarationWithShaderInputsLocked
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -40,20 +34,6 @@
 #include "renut_engine/gpu/log.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/guest/resources.h"
-
-// renut-ultimate (2026-11-20, port 196): TFU-nx's (via S4ep1-nx, github.com/FurryLilManChild/S4ep1-nx, GPL-3.0).
-// Port 415 (Fable 2 NX): a declaration record's guest-visible fields (guest/resources.h VertexDeclarationRecord).
-REXCVAR_DEFINE_BOOL(renut_declaration_guest_fields, true, "Renut",
-                    "A vertex declaration made by CreateVertexDeclaration shows the guest its element count (+24) and "
-                    "elements (+52) as the original D3D object does (Fable 2 NX: its declaration builder wrote past its "
-                    "table from Renut's host fields). false: those words stay 0")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-
-REXCVAR_DEFINE_BOOL(banjo_renut_shader_get_function, false, "Banjo/Enhancements",
-                    "Keep each shader's container (its virtual and physical parts) when it is made, for "
-                    "D3D{Vertex,Pixel}Shader_GetFunction_hook (a game that reads its shaders' microcode back, as "
-                    "TFU-nx's does). On only in a port that binds those hooks; off, nothing is kept");
-#include "renut_engine/gpu/lean_mutex.h"  // blur-nx (2026-11-17, audit #8)
 #include "renut_engine/gpu/render/pipeline.h"
 #include "renut_engine/gpu/render/shader_library.h"
 #include "renut_engine/gpu/backend/video.h"
@@ -72,18 +52,6 @@ REXCVAR_DEFINE_BOOL(banjo_renut_shared_host_shaders, true, "Banjo/Enhancements",
                     "and parsed its GLSL on the render thread, kept its own copy of it and compiled its own variants). "
                     "false: one host shader an object, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(blur_renut_bindings_lockfree, true, "Banjo/Enhancements",
-                    "blur-nx (2026-11-17, the 24-hour run): every draw's recorded bind (banjo_renut_recorded_binds: "
-                    "LastBindingOf, on each recorded op and each queued draw) and the render thread's bind of it read "
-                    "from tables written under the binds' lock, not under the lock (the frame jobs waited 12 % of their "
-                    "racing time on a lock inside NewOp: this one, ~25,000 times a second). Off: the lock every time")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(blur_renut_in_place_memo, true, "Banjo/Enhancements",
-                    "blur-nx (2026-11-17, the 24-hour run): the narrowed captures' shader lookups (InPlaceShaderEntry, "
-                    "two a Begin*Vertices draw) answered from a small per-thread memo while no shader was registered or "
-                    "destroyed since, instead of a shared lock each (Game Master spent 1.2 % of its racing time in that "
-                    "lock's unlock). Off: the lock every time, as before")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_recorded_binds, true, "Banjo/Renut",
                     "halo3-nx (2026-11-03, from sasrt-nx's sasrt_renut_recorded_binds): each draw keeps the "
                     "D3DVertexShader_Bind its shader had when the game made the draw. Halo 3 records its draws at load, "
@@ -97,11 +65,6 @@ REXCVAR_DEFINE_BOOL(banjo_renut_adopt_guest_shaders, true, "Banjo/Renut",
                     "shader 42EA3AC0 (type 6, one reference) dropped, 1-7 every 10 s in gameplay: single black frames "
                     "with the HUD drawn");
 
-// renut-ultimate (2026-12-18, A/B 705): read by backend/queued.cpp (RefreshDrawHot).
-REXCVAR_DEFINE_BOOL(renut_binding_probes_relaxed, true, "Renut",
-                    "Renut's renderer: the vertex shader binding table's probes as plain loads with one acquire fence "
-                    "after them. Exact. In-run A/B 705")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 namespace {
 
 // banjo-nx (2026-10-23, batch 6, banjo_renut_shader_reuse): host shaders of destroyed shader records, by their cache
@@ -335,68 +298,6 @@ void PrefetchShaderBehind(u32 shader_va) {
   }
 }
 
-// blur-nx (2026-11-13, #13's fix, banjo_renut_deferred_narrow): g_guest_shaders as the game threads changed it (every
-// shader of Blur's is an in-place one: a narrowed capture looked in the record registry alone, and none was narrowed).
-// The render thread's item for the same change is queued first (RegisterGuestShader, D3DResource_Destroy_hook).
-namespace {
-struct InPlaceShader {
-  RecordKind kind;
-  const ShaderCacheEntry *entry;
-};
-LeanSharedMutex g_in_place_mutex;  // blur-nx (2026-11-17, audit #8, blur_renut_lean_rwlock): was std::shared_mutex
-std::unordered_map<u32, InPlaceShader> g_in_place;
-// blur-nx (2026-11-17, blur_renut_in_place_memo): bumped under the lock at every change of g_in_place; a thread's memo
-// answers while the generation it was made at is still the current one: the map then gives the same answer. A change
-// made on another thread at the same moment is ordered with the lookup by nothing, with or without the lock (the
-// header's comment: the change's render-thread item is queued before it), so the memo answers as the lock would have.
-std::atomic<uint64_t> g_in_place_generation{1};
-struct InPlaceMemo {
-  uint64_t generation = 0;
-  u32 shader_va = 0;
-  RecordKind kind{};
-  bool found = false;
-  const ShaderCacheEntry *entry = nullptr;
-};
-constexpr u32 kInPlaceMemoSlots = 16;
-thread_local InPlaceMemo t_in_place_memo[kInPlaceMemoSlots];
-}  // namespace
-
-bool InPlaceShaderEntry(u32 shader_va, RecordKind kind, const ShaderCacheEntry **entry) {
-  static std::atomic<int8_t> memo_on_latch{0};  // port 459: latched without a guard
-  const bool memo_on = ::rex::LatchedFlag(memo_on_latch, [&] { return bool(REXCVAR_GET(blur_renut_in_place_memo)); });
-  uint64_t generation = 0;
-  InPlaceMemo *memo = nullptr;
-  if (memo_on) {
-    generation = g_in_place_generation.load(std::memory_order_acquire);
-    memo = &t_in_place_memo[(shader_va * 2654435761u) >> 28];
-    if (memo->generation == generation && memo->shader_va == shader_va && memo->kind == kind) {
-      if (memo->found)
-        *entry = memo->entry;
-      return memo->found;
-    }
-  }
-  std::shared_lock lock(g_in_place_mutex);
-  const auto it = g_in_place.find(shader_va);
-  const bool found = it != g_in_place.end() && it->second.kind == kind;
-  if (found)
-    *entry = it->second.entry;
-  if (memo)
-    *memo = {generation, shader_va, kind, found, found ? it->second.entry : nullptr};
-  return found;
-}
-
-void ForgetInPlaceShader(u32 shader_va) {
-  std::unique_lock lock(g_in_place_mutex);
-  g_in_place.erase(shader_va);
-  g_in_place_generation.fetch_add(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
-}
-
-void NoteInPlaceShader(u32 shader_va, RecordKind kind, const ShaderCacheEntry *entry) {
-  std::unique_lock lock(g_in_place_mutex);
-  g_in_place[shader_va] = {kind, entry};
-  g_in_place_generation.fetch_add(1, std::memory_order_acq_rel);  // blur-nx (2026-11-17)
-}
-
 ShaderRecord *FindShaderLocked(u32 shader_va, RecordKind kind) {
   if (!shader_va)
     return nullptr;
@@ -504,69 +405,6 @@ const VertexDeclarationRecord *ShaderFetchDeclarationLocked(ShaderRecord &vs) {
   return vs.fetch_declaration.get();
 }
 
-// S4ep2-XBLA-nx (github.com/FurryLilManChild/S4ep2-XBLA-nx, GPL-3.0, 0.5.0; its 850eb991 "Fix attempt: vertex shader
-// inputs the device's declaration lacks come from the shader's own vfetch"): on the Xenos each vfetch carries its own
-// stream, offset and format, so an input the device's declaration has no element for still reads memory; here it got
-// the input layout's default. Its own run: no "[s4 inputs]" line ever (the draws' declarations all had the element the
-// suspect lacked), so it never fired there: an accuracy option, off by default. Off: the device's declaration as before.
-REXCVAR_DEFINE_BOOL(s4ep2_merge_shader_inputs, false, "Banjo/Renut",
-                    "From S4ep2-XBLA-nx: a vertex shader input the device's declaration has no element for (same usage "
-                    "and index) reads from the stream, offset and format the shader's own vfetch gives, as on the "
-                    "console. false: the input layout's default for it, as before. Read at start")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-
-const VertexDeclarationRecord *DeclarationWithShaderInputsLocked(const VertexDeclarationRecord *declaration,
-                                                                 ShaderRecord &vs) {
-  if (!declaration || !vs.entry || !vs.entry->vertexInputCount)
-    return declaration;
-  struct Key {
-    const void *decl;
-    uint64_t decl_hash;
-    const void *shader;
-    uint64_t shader_hash;
-    bool operator<(const Key &o) const {
-      return std::tie(decl, decl_hash, shader, shader_hash) < std::tie(o.decl, o.decl_hash, o.shader, o.shader_hash);
-    }
-  };
-  // null: nothing missing, the device's own. The records live for the run (the pointers the draws keep stay valid).
-  static std::map<Key, std::unique_ptr<VertexDeclarationRecord>> merged;
-  static uint64_t made = 0, logged = 0;
-  const Key key{declaration, declaration->layout_hash, &vs, vs.hash};
-  if (auto it = merged.find(key); it != merged.end())
-    return it->second ? it->second.get() : declaration;
-  const VertexDeclarationRecord *fetch = ShaderFetchDeclarationLocked(vs);
-  std::unique_ptr<VertexDeclarationRecord> out;
-  std::string added;
-  if (fetch) {
-    for (const GuestVertexElement &e : fetch->elements) {
-      bool have = false;
-      for (const GuestVertexElement &d : declaration->elements)
-        have = have || (d.Usage == e.Usage && d.UsageIndex == e.UsageIndex);
-      if (have)
-        continue;
-      if (!out) {
-        out = std::make_unique<VertexDeclarationRecord>();
-        out->x360 = declaration->x360;
-        out->self_va = declaration->self_va;
-        out->elements = declaration->elements;
-      }
-      out->elements.push_back(e);
-      added += fmt::format(" {}.{} (stream {} +{}, type {:06X})", e.Usage, e.UsageIndex, u32(e.Stream), u32(e.Offset),
-                           u32(e.Type));
-    }
-  }
-  if (out) {
-    BuildDeclarationLayout(*out);
-    ++made;
-    if (logged++ < 24)
-      RGPU_INFO("[renut] declaration {:08X} + vertex shader {:016X}: added from the shader's vfetch:{} ({} so far; "
-                "s4ep2_merge_shader_inputs)", declaration->self_va, vs.hash, added, made);
-  }
-  const VertexDeclarationRecord *result = out ? out.get() : declaration;
-  merged.emplace(key, std::move(out));
-  return result;
-}
-
 plume::RenderShader *GetHostShader(ShaderRecord *shader) {
   if (!shader || !shader->entry)
     return nullptr;
@@ -632,11 +470,6 @@ void DestroyShaderRecord(ShaderRecord *shader) {
 }
 
 // halo3-nx (2026-11-03, banjo_renut_recorded_binds): a shader's binds, each kept once, by id (index + 1).
-// ssasr-nx (2026-11-27, batch 5 H9): raised whenever a shader's last binding may have changed (NoteLastBindingFast),
-// so the draw hook can keep the answer of LastBindingOf for the vertex shader of the draw before
-// (backend/queued.cpp).
-std::atomic<uint32_t> g_last_binding_gen{0};
-
 namespace {
 struct RecordedBinding {
   u32 shader_va = 0;
@@ -648,44 +481,6 @@ std::deque<RecordedBinding> g_bindings;
 std::unordered_map<u32, std::vector<u32>> g_shader_bindings;
 std::unordered_map<u32, u32> g_last_binding;
 
-// blur-nx (2026-11-17, blur_renut_bindings_lockfree): g_last_binding as an open-addressed table (a shader's address in
-// the high half of an entry, its last bind's id in the low half, one 64-bit word: never torn) and g_bindings' elements
-// by id, both written under g_bindings_mutex (the map and the deque stay the truth) and read without it. Entries are
-// only added or overwritten, never removed (the map is never erased), so a reader's probe ends at the shader's entry or
-// at an empty one. Release stores, acquire loads: a bind's id seen in the table has its element in g_binding_ptrs.
-// A full table (or an id past the pointer table) sends the readers back to the lock, as before.
-constexpr u32 kLastBindingSlots = 1u << 14;
-std::atomic<uint64_t> g_last_binding_fast[kLastBindingSlots];
-std::atomic<bool> g_last_binding_fast_full{false};
-constexpr u32 kBindingPtrs = 1u << 16;
-std::atomic<const RecordedBinding *> g_binding_ptrs[kBindingPtrs];
-
-bool BindingsLockFree() {
-  static std::atomic<int8_t> on{0};  // ssasr-nx (2026-11-27, loads batch L107)
-  return LatchedSwitch(on, [] { return bool(REXCVAR_GET(blur_renut_bindings_lockfree)); });
-}
-
-// Under g_bindings_mutex.
-void NoteLastBindingFast(u32 shader_va, u32 id) {
-  if (g_last_binding_fast_full.load(std::memory_order_relaxed)) {
-    g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();  // ssasr-nx (batch 5 H9): the map changed
-    return;
-  }
-  const uint64_t entry = (uint64_t(shader_va) << 32) | id;
-  for (u32 i = 0, slot = (shader_va * 2654435761u) >> 18; i < kLastBindingSlots; ++i, slot = (slot + 1) & (kLastBindingSlots - 1)) {
-    const uint64_t e = g_last_binding_fast[slot].load(std::memory_order_relaxed);
-    if (e == 0 || u32(e >> 32) == shader_va) {
-      if (e != entry) {
-        g_last_binding_fast[slot].store(entry, std::memory_order_release);
-        g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();  // ssasr-nx (batch 5 H9)
-      }
-      return;
-    }
-  }
-  g_last_binding_fast_full.store(true, std::memory_order_release);
-  g_last_binding_gen.fetch_add(1, std::memory_order_release), NoteDrawBindingsChanged();  // ssasr-nx (batch 5 H9)
-}
-
 u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, const u32 (&strides)[d3d::kMaxStreams]) {
   std::lock_guard lock(g_bindings_mutex);
   std::vector<u32> &ids = g_shader_bindings[shader_va];
@@ -696,7 +491,6 @@ u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, con
         std::memcmp(b.declaration->elements.data(), declaration.elements.data(),
                     declaration.elements.size() * sizeof(GuestVertexElement)) == 0) {
       g_last_binding[shader_va] = id;
-      NoteLastBindingFast(shader_va, id);  // blur-nx (2026-11-17)
       return id;
     }
   }
@@ -705,11 +499,8 @@ u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, con
   b.declaration = std::make_shared<VertexDeclarationRecord>(declaration);
   std::memcpy(b.strides, strides, sizeof(strides));
   const u32 id = u32(g_bindings.size());
-  if (id < kBindingPtrs)
-    g_binding_ptrs[id].store(&b, std::memory_order_release);  // blur-nx (2026-11-17): before the id is published
   ids.push_back(id);
   g_last_binding[shader_va] = id;
-  NoteLastBindingFast(shader_va, id);  // blur-nx (2026-11-17)
   static uint32_t rebinds = 0;
   if (ids.size() > 1 && (++rebinds <= 16 || rebinds % 1000 == 0))
     RGPU_INFO("Vertex shader {:08X} bound with layout {} of its own (declaration {:08X}, stride {}; {} such binds so far)",
@@ -718,56 +509,18 @@ u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, con
 }
 }  // namespace
 
-u32 LastBindingOfImpl(u32 shader_va, bool relaxed, int8_t known, bool id_only);
-u32 LastBindingOf(u32 shader_va) { return LastBindingOfImpl(shader_va, false, -1, false); }
-u32 LastBindingOfProbes(u32 shader_va, bool relaxed, int8_t known, bool id_only) {
-  return LastBindingOfImpl(shader_va, relaxed, known, id_only);
-}
-bool RecordedBindsOnLatched() {
-  static std::atomic<int8_t> on_latched{0};  // ssasr-nx (loads batch L107): its guard was 4 samples in loadsA
-  return LatchedSwitch(on_latched, [] { return bool(REXCVAR_GET(banjo_renut_recorded_binds)); });
-}
-int8_t BindingSwitchesNow() { return int8_t((RecordedBindsOnLatched() ? 1 : 0) | (BindingsLockFree() ? 2 : 0)); }
-u32 LastBindingOfImpl(u32 shader_va, bool relaxed, int8_t known, bool id_only) {
-  // renut-ultimate (2026-12-18, A/B 724): the two switches as the caller read them once a frame ('known'), else here.
-  const bool on = known >= 0 ? (known & 1) != 0 : RecordedBindsOnLatched();
+u32 LastBindingOf(u32 shader_va) {
+  static const bool on = REXCVAR_GET(banjo_renut_recorded_binds);
   if (!on || !shader_va)
     return 0;
-  // blur-nx (2026-11-17, blur_renut_bindings_lockfree): the table's answer, the map's as of the read.
-  // renut-ultimate (2026-12-18, Katamari's draw thread: LastBindingOf's samples half on these acquire loads;
-  // renut_binding_probes_relaxed, A/B 705; 'relaxed' from QueueDraw, LastBindingOfProbes): the probes as plain loads, one
-  // acquire fence after them. Each entry is stored with release after its binding exists (NoteLastBindingFast); a fence
-  // after relaxed loads orders what follows as their acquire loads would have. The answer is the same entry.
-  const std::memory_order probe = relaxed ? std::memory_order_relaxed : std::memory_order_acquire;
-  const bool fence_after = relaxed && !id_only;  // (a caller keeping the id alone needs no order after the probes)
-  if ((known >= 0 ? (known & 2) != 0 : BindingsLockFree()) && !g_last_binding_fast_full.load(probe)) {
-    for (u32 i = 0, slot = (shader_va * 2654435761u) >> 18; i < kLastBindingSlots;
-         ++i, slot = (slot + 1) & (kLastBindingSlots - 1)) {
-      const uint64_t e = g_last_binding_fast[slot].load(probe);
-      if (e == 0) {
-        if (fence_after)
-          std::atomic_thread_fence(std::memory_order_acquire);
-        return 0;
-      }
-      if (u32(e >> 32) == shader_va) {
-        if (fence_after)
-          std::atomic_thread_fence(std::memory_order_acquire);
-        return u32(e);
-      }
-    }
-  }
-  if (relaxed)
-    std::atomic_thread_fence(std::memory_order_acquire);
   std::lock_guard lock(g_bindings_mutex);
   const auto it = g_last_binding.find(shader_va);
   return it != g_last_binding.end() ? it->second : 0;
 }
 
 void ApplyBindingLocked(u32 id) {
-  const RecordedBinding *b = nullptr;
-  if (BindingsLockFree() && id < kBindingPtrs)  // blur-nx (2026-11-17): stored before the id was handed out
-    b = g_binding_ptrs[id].load(std::memory_order_acquire);
-  if (!b) {
+  const RecordedBinding *b;
+  {
     std::lock_guard lock(g_bindings_mutex);
     b = &g_bindings[id - 1];  // (a deque: its elements stay where they are)
   }
@@ -846,8 +599,7 @@ u32 Fetch3DMask(const u8 *container) {
 // renut-ultimate: a 0x11 container only (a 0x0E one's header is laid out otherwise: no export mode read there).
 bool ContainerIsExportOnly(const uint8_t *container) {
   const auto *header = reinterpret_cast<const d3d::ShaderContainer *>(container);
-  // culdcept-nx: version 0x10 too (XDK 2.0.3424: the same shader info as 0x11).
-  if ((u32(header->flags) & 0xFFFFFF00u) != 0x102A1100u && (u32(header->flags) & 0xFFFFFF00u) != 0x102A1000u)
+  if ((u32(header->flags) & 0xFFFFFF00u) != 0x102A1100u)
     return false;
   const u32 word_offset = u32(header->shaderOffset) + 8;
   if (word_offset + 4 > u32(header->virtualSize))
@@ -862,9 +614,7 @@ u32 CreateShaderRecord(const be_u32 *function, bool pixel) {
   const auto *header = reinterpret_cast<const d3d::ShaderContainer *>(container);
   // kameo-nx (2026-11-02, from feedingfrenzy-nx): version 0x0E too (XDK 2135 and 2571); the translator reads it through
   // XenosRecomp/container_0e.h, and only the sizes are read here.
-  // culdcept-nx (2026-11-19): version 0x10 too (XDK 2.0.3424's run-time compiler; XenosRecomp/container_10.h).
-  if ((u32(header->flags) & 0xFFFFFF00u) != 0x102A1100u && (u32(header->flags) & 0xFFFFFF00u) != 0x102A0E00u &&
-      (u32(header->flags) & 0xFFFFFF00u) != 0x102A1000u) {
+  if ((u32(header->flags) & 0xFFFFFF00u) != 0x102A1100u && (u32(header->flags) & 0xFFFFFF00u) != 0x102A0E00u) {
     RGPU_ERROR("Create{}Shader: not a shader container (flags {:08X})", pixel ? "Pixel" : "Vertex",
                u32(header->flags));
     return 0;
@@ -879,14 +629,9 @@ u32 CreateShaderRecord(const be_u32 *function, bool pixel) {
   shader->x360.resource.ReferenceCount = 1u;
 
   shader->hash = HashShaderContainer(container);
-  // Port 196 (TFU-nx's): kept for GetFunction (below), with banjo_renut_shader_get_function.
-  static const bool keep_container = REXCVAR_GET(banjo_renut_shader_get_function);
-  if (keep_container)
-    shader->container.assign(container, container + u32(header->virtualSize) + u32(header->physicalSize));
   shader->entry = FindShaderEntry(shader->hash);
   shader->fetch_3d_mask = Fetch3DMask(container);  // kameo-nx (2026-11-03)
   shader->export_only = !pixel && ContainerIsExportOnly(container);  // vivapinata-nx (2026-11-03)
-  shader->fetch_filters = ScanFetchFilters(container);  // port 145 (tw2de_nx's, 2026-10-31)
   if (!shader->entry)
     CaptureMissingShader(container, pixel, shader->hash);
   NoteShaderSortKey(shader->self_va, shader->hash, ShaderSortableByHash(shader->hash, shader->entry, pixel));  // 2026-10-27
@@ -975,8 +720,7 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
   const u32 flags = header->flags;
   const u32 virtual_size = header->virtualSize;
   const u32 physical_size = header->physicalSize;
-  if (((flags & 0xFFFFFF00u) != 0x102A1100u && (flags & 0xFFFFFF00u) != 0x102A0E00u &&
-       (flags & 0xFFFFFF00u) != 0x102A1000u) || ((flags & 1) != 0) == pixel ||  // kameo-nx; culdcept-nx: 0x10
+  if (((flags & 0xFFFFFF00u) != 0x102A1100u && (flags & 0xFFFFFF00u) != 0x102A0E00u) || ((flags & 1) != 0) == pixel ||  // kameo-nx
       virtual_size < sizeof(d3d::ShaderContainer) || virtual_size > 0x10000 ||
       physical_size == 0 || physical_size > 0x100000) {
     RGPU_ERROR("XGRegister{}Shader {:08X}: no shader container at {:08X} (flags {:08X})",
@@ -997,9 +741,8 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
 
   // In order with the draws that use it (render thread).
   const uint64_t unbound = pixel ? 0 : UnboundShaderHash(container.data());  // fc4-nx (2026-11-16, hw38)
-  const FetchFilterOverrides fetch_filters = ScanFetchFilters(container.data());  // port 145 (tw2de_nx's)
   render_thread::Queue([shader_va, pixel, hash, kind, fetch_3d_mask = Fetch3DMask(container.data()), export_only,
-                        unbound, fetch_filters] {
+                        unbound] {
     NoteUnboundShader(unbound, hash);  // fc4-nx (2026-11-16, hw38)
     auto &shader = g_guest_shaders[shader_va];
     if (shader && shader->hash == hash && shader->kind == kind)
@@ -1019,10 +762,8 @@ void RegisterGuestShader(u32 shader_va, u32 physical_va, bool pixel) {
     shader->entry = FindShaderEntry(hash);
     shader->fetch_3d_mask = fetch_3d_mask;  // kameo-nx (2026-11-03)
     shader->export_only = export_only;  // vivapinata-nx (2026-11-03)
-    shader->fetch_filters = fetch_filters;  // port 145
     PipelineShaderLoaded(shader->entry);
   });
-  NoteInPlaceShader(shader_va, kind, sort_entry);  // blur-nx (2026-11-13, #13's fix): after the item above is queued
 }
 
 namespace {
@@ -1180,23 +921,6 @@ u32 D3DDevice_CreateVertexDeclaration_hook(rex::MappedPtr<GuestVertexElement> el
   for (u32 i = 0; i < 64 && u32(element[i].Type) != kDeclTypeUnused; ++i)
     declaration->elements.push_back(element[i]);
   BuildDeclarationLayout(*declaration);
-  // Port 415 (renut_declaration_guest_fields): the original's guest-visible fields (VertexDeclarationRecord::guest_count).
-  static const bool guest_fields = REXCVAR_GET(renut_declaration_guest_fields);
-  if (guest_fields) {
-    const u32 count = u32(declaration->elements.size());  // at most 64 (the loop above)
-    u32 max_stream = 0;
-    std::memset(declaration->guest_streams, 0, sizeof(declaration->guest_streams));
-    for (u32 i = 0; i < count; ++i) {
-      const u32 stream = declaration->elements[i].Stream;
-      max_stream = std::max(max_stream, stream);
-      if (stream < 16)
-        declaration->guest_streams[stream] = 0xFF;
-      declaration->guest_elements[i] = declaration->elements[i];
-    }
-    declaration->guest_count = count;
-    declaration->guest_max_stream = max_stream;
-    declaration->guest_48 = 0u;
-  }
   return declaration->self_va;
 }
 
@@ -1227,79 +951,6 @@ void D3DVertexShader_Bind_hook(u32 shader_va, u32 declaration_va, mapped_u32 str
   }
   const u32 binding = InternBinding(shader_va, *declaration, strides);
   render_thread::Queue([binding] { ApplyBindingLocked(binding); });
-}
-
-// Port 173 (from rehatched-nx, its commit 9d93d896): D3DVertexShader_Bind in the first release's form, (pShader, Flags,
-// pDecl, pStreamStrides, Index), at XDK 2.0.9407 and 11164 (rehatched-nx's sub_82280DE8 reads the declaration's highest
-// stream at r5 + 28 and the strides from r6). Unhooked, the game's own Bind read a declaration record of
-// CreateVertexDeclaration's hook as its own and ran off the stack. Not bound here (Katamari's XDK has the three-argument
-// form above); a port at such an XDK binds it at its address in place of D3DVertexShader_Bind_hook:
-//   BANJO_RENUT_HOOK(sub_<its address>, D3DVertexShader_Bind_flags_hook);
-[[maybe_unused]] void D3DVertexShader_Bind_flags_hook(u32 shader_va, u32 /*flags*/, u32 declaration_va,
-                                                      mapped_u32 stream_strides, u32 /*index*/) {
-  D3DVertexShader_Bind_hook(shader_va, declaration_va, stream_strides);
-}
-
-// Port 196 (TFU-nx's of 2026-11-11, via S4ep1-nx): void D3D{Vertex,Pixel}Shader_GetFunction(shader, void *pData,
-// UINT *pSizeOfData). The Force Unleashed reads shader microcode back right after creating it. The originals read the
-// guest object's layout (the container copy at +0x368 / +0x28, the physical part's pointer at +0x20 / +0x18), which a
-// Renut record does not have: TFU's first Renut boot's memcpy ran 3.7 GB off the end of .data. With pData null the size
-// goes to *pSizeOfData; otherwise the container is copied to pData. Not bound here (Katamari does not link them); a port
-// whose game calls them binds both at their addresses with banjo_renut_shader_get_function on:
-//   BANJO_RENUT_HOOK(sub_<its address>, D3DVertexShader_GetFunction_hook);
-// A shader object the game laid out itself (XGRegister*Shader) has no record: then RenutShaderGetFunction returns false
-// and the port calls the original it imports (TFU-nx's GuestVertexShaderGetFunction).
-[[maybe_unused]] bool RenutShaderGetFunction(u32 shader_va, u32 data, u32 size_out, bool pixel) {
-  auto *record = FindRecord<ShaderRecord>(shader_va, pixel ? RecordKind::PixelShader : RecordKind::VertexShader);
-  if (!record || record->container.empty())
-    return false;
-  const u32 size = u32(record->container.size());
-  if (!data) {
-    if (auto *out = GuestPtr<be_u32>(size_out))
-      *out = size;
-    return true;
-  }
-  if (u8 *to = GuestPtr<u8>(data))
-    std::memcpy(to, record->container.data(), size);
-  return true;
-}
-[[maybe_unused]] void D3DVertexShader_GetFunction_hook(u32 shader, u32 data, u32 size_out) {
-  RenutShaderGetFunction(shader, data, size_out, false);
-}
-[[maybe_unused]] void D3DPixelShader_GetFunction_hook(u32 shader, u32 data, u32 size_out) {
-  RenutShaderGetFunction(shader, data, size_out, true);
-}
-
-// Port 173 (from rehatched-nx, its commit 4b3295a9: Angry Birds' crash at the end of level 1): void
-// D3DVertexDeclaration_GetDeclaration(D3DVertexDeclaration*, D3DVERTEXELEMENT9 *pElements, UINT *pNumElements). The XDK's
-// copies min(count, *pNumElements) elements from the declaration (its count at +24, its elements at +52), adds
-// D3DDECL_END when there is room and stores count + 1. Renut's declarations are records whose guest block holds no
-// elements: unhooked, a game that asks for a declaration's elements (Angry Birds' mesh code) got an array of zeros with
-// no end marker, and its search for a usage ran off the stack. This answers from the record as the XDK does, with
-// D3DDECL_END built here (Stream 0xFF, Type D3DDECLTYPE_UNUSED). Not bound here (Katamari does not call it); a port whose
-// game does binds it at its address:
-//   BANJO_RENUT_HOOK(sub_<its address>, D3DVertexDeclaration_GetDeclaration_hook);
-[[maybe_unused]] void D3DVertexDeclaration_GetDeclaration_hook(u32 declaration_va, u32 elements_va, u32 count_va) {
-  auto *count_word = GuestPtr<be_u32>(count_va);
-  const auto *declaration = FindRecord<VertexDeclarationRecord>(declaration_va, RecordKind::VertexDeclaration);
-  if (!count_word || !declaration)
-    return;
-  const u32 have = u32(declaration->elements.size());
-  const u32 room = u32(*count_word);
-  *count_word = have + 1;
-  auto *out = elements_va ? GuestPtr<GuestVertexElement>(elements_va) : nullptr;
-  if (!out)
-    return;
-  const u32 copied = std::min(have, room);
-  for (u32 i = 0; i < copied; ++i)
-    out[i] = declaration->elements[i];
-  if (room > have) {
-    GuestVertexElement end{};
-    end.Stream = u16(0xFF);
-    end.Offset = u16(0);
-    end.Type = kDeclTypeUnused;
-    out[have] = end;
-  }
 }
 
 } // namespace

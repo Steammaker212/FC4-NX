@@ -306,11 +306,11 @@ bool ColorToDepthDueLocked(HostSurface *depth) {
 // fc4-nx (2026-11-16, hw37, banjo_renut_color_to_depth_copy)
 bool RestoreCopyOn() {
   static const bool on = REXCVAR_GET(banjo_renut_color_to_depth_copy);
-  return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 906;
+  return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 236;
 }
 bool RestoreSkipOn() {
   static const bool on = REXCVAR_GET(banjo_renut_restore_skip_draw);
-  return on && RestoreCopyOn() && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 908;
+  return on && RestoreCopyOn() && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 238;
 }
 namespace {
 bool RestorePs(uint64_t hash) {

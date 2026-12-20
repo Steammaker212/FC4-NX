@@ -58,7 +58,6 @@ const uint8_t Target::operationSrcNr[] =
    3,                      // SHFL
    1,                      // VOTE
    1,                      // BUFQ
-   3,                      // H2 (pgr4-nx patch 1)
    0
 };
 
@@ -137,8 +136,6 @@ const OpClass Target::operationClass[] =
    OPCLASS_OTHER,
    // BUFQ
    OPCLASS_OTHER,
-   // H2 (pgr4-nx patch 1)
-   OPCLASS_ARITH,
    OPCLASS_PSEUDO // LAST
 };
 

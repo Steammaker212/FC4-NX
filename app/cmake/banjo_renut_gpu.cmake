@@ -48,15 +48,9 @@ if(REXGLUE_PLATFORM_SWITCH)
     set(PLUME_DEKO3D ON CACHE BOOL "deko3d back end (Switch)" FORCE)
     # The host shaders' deko3d blobs (gpu.cmake renut_host_shader) need the PC tools tools/deko3d_build_tools.sh builds.
     set(BANJO_DEKO3D_HOST_SHADERS ON)
-    # Port 956 (hydro-thunder-nx 92606f50): the PC tools carry .exe only on a Windows host (a Linux host builds them without).
-    if(CMAKE_HOST_WIN32)
-        set(_banjo_host_exe ".exe")
-    else()
-        set(_banjo_host_exe "")
-    endif()
-    set(BANJO_DEKO3D_SPIRV_CROSS "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/spirv-cross-build/spirv-cross${_banjo_host_exe}" CACHE FILEPATH
+    set(BANJO_DEKO3D_SPIRV_CROSS "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/spirv-cross-build/spirv-cross.exe" CACHE FILEPATH
         "SPIRV-Cross for the deko3d host shaders (tools/deko3d_build_tools.sh)")
-    set(BANJO_DEKO3D_UAM "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/uam-build/uam${_banjo_host_exe}" CACHE FILEPATH
+    set(BANJO_DEKO3D_UAM "${CMAKE_SOURCE_DIR}/../out/deko3d_tools/uam-build/uam.exe" CACHE FILEPATH
         "uam (thirdparty/uam built for the PC) for the deko3d host shaders (tools/deko3d_build_tools.sh)")
     foreach(_banjo_tool BANJO_DEKO3D_SPIRV_CROSS BANJO_DEKO3D_UAM)
         if(NOT EXISTS "${${_banjo_tool}}")
@@ -84,9 +78,7 @@ if(REXGLUE_PLATFORM_SWITCH)
                                 "tools/renut_switch_shader_cache.py (Renut's XenosRecomp runs on the host)")
         endif()
         target_sources(${TARGET} PRIVATE "${BANJO_RENUT_SHADER_CACHE_CPP}")
-        # Port 981: its .incbin names the SPIR-V blob relative to app/ (tools/renut_switch_shader_cache.py).
-        set_source_files_properties("${BANJO_RENUT_SHADER_CACHE_CPP}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON
-                                    COMPILE_OPTIONS "-Wa,-I${CMAKE_SOURCE_DIR}")
+        set_source_files_properties("${BANJO_RENUT_SHADER_CACHE_CPP}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     endfunction()
 endif()
 
@@ -97,7 +89,6 @@ add_library(banjo_renut_gpu OBJECT
     "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/banjo_renut_tuning.cpp"
     "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/ultimate.cpp"  # renut-ultimate: the ported fixes' switches
     "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/sasrt_gpu_round.cpp"  # sasrt-nx's GPU rounds (2026-11-08, night)
-    "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/ssasr_host50.cpp"  # ssasr-nx (2026-11-26, batch 4): the game thread's host code
     "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/banjo_renut_checks.cpp"
     "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/banjo_renut_record.cpp"
     # banjo-nx (2026-10-19, latency batch 3): the display's refresh for the frame limiter (it reads the presents' fences)
@@ -115,9 +106,7 @@ if(REXGLUE_PLATFORM_SWITCH)
     target_sources(banjo_renut_gpu PRIVATE "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/banjo_renut_deko3d.cpp")
     if(EXISTS "${BANJO_DEKO3D_GLSL_CPP}")
         target_sources(banjo_renut_gpu PRIVATE "${BANJO_DEKO3D_GLSL_CPP}")
-        # Port 981: its .incbin names deko3d_glsl.bin relative to app/ (tools/deko3d_shader_package.py).
-        set_source_files_properties("${BANJO_DEKO3D_GLSL_CPP}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON
-                                    COMPILE_OPTIONS "-Wa,-I${CMAKE_SOURCE_DIR}")
+        set_source_files_properties("${BANJO_DEKO3D_GLSL_CPP}" PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
     elseif(BANJO_RENUT_RELEASE_SHADERS)
         message(STATUS "banjo: no GLSL package in the NRO (BANJO_RENUT_RELEASE_SHADERS): deko3d_glsl.bin beside it")
     else()
@@ -137,37 +126,7 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
     set_property(SOURCE
         "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/render/draw.cpp"
         "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/guest/command_buffers.cpp"
-        # banjo-nx (2026-11-20, sasrt-nx's render-thread round 2 #10): the switches' accessors the draw path calls
-        # (ultimate.cpp: 51 statics, each a key's value; banjo_renut_tuning.cpp: the same, its A/B list under
-        # std::call_once; render_thread.cpp: one constant-initialised atomic).
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/ultimate.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/banjo_renut_tuning.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/backend/render_thread.cpp"
         TARGET_DIRECTORY banjo_renut_gpu APPEND PROPERTY COMPILE_OPTIONS "-fno-threadsafe-statics")
-# renut-ultimate: ssasr-nx's batch 4 #18 as an option, OFF: it checked its own copies of these files, and the base's
-# have function-local statics from other ports since. A port that checks its statics turns it on.
-option(SSASR_NO_THREADSAFE_STATICS_MORE "Ten more of the game thread's renderer files without thread-safe statics" OFF)
-if(SSASR_NO_THREADSAFE_STATICS_MORE)
-    # Port 411 (itc-nx d1948526): set_property, as the block above: set_source_files_properties takes no APPEND PROPERTY
-    # form, so turning the option on failed at configure.
-    set_property(SOURCE
-        # ssasr-nx (2026-11-26, batch 4 #18, the user: "Do all 50 in current batch please"): the game thread's per-draw
-        # files too (the delta chain, the setters and their hooks, the callbacks, the stack headers, the gamma note):
-        # their function-local statics are a key's value (the same whichever thread sets it), a log count, or
-        # constant-initialised (std::array, std::vector, std::once_flag); none has a constructor that could run twice.
-        # (hooks/resource.cpp stays out: its Edram static has one.)
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/backend/queued.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/backend/present.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/d3d/d3d_native_state.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/d3d/hooks/state.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/d3d/hooks/shader.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/d3d/hooks/draw.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/d3d/hooks/device.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/guest/callbacks.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/render/surfaces.cpp"
-        "${CMAKE_SOURCE_DIR}/src/renut_engine/gpu/ssasr_host50.cpp"
-        TARGET_DIRECTORY banjo_renut_gpu APPEND PROPERTY COMPILE_OPTIONS "-fno-threadsafe-statics")
-endif()
 endif()
 # banjo-nx (2026-10-28): BANJO_SWITCH_RENDERER_LINES also gives Renut's hot render-thread files line tables (-g1), so a
 # console profile's samples name source lines (rt_breakdown.py). night_gpu4's ELF had none for them (every sample ":?").
@@ -189,18 +148,6 @@ target_link_libraries(renut PRIVATE banjo_renut_gpu)
 target_compile_definitions(renut PRIVATE BANJO_RENUT_RENDERER=1)
 # katamari-nx (2026-10-30): Renut's hooks at Beautiful Katamari's functions (tools/renut_hook_remap_katamari.py,
 # docs/katamari-notes.md) are registered in this build; OFF compiles them unregistered (banjo_renut_select.h).
-# Port 746: a diagnostic build whose keys renut_hooks_off / renut_hooks_only switch single hooks off.
-option(RENUT_HOOK_BISECT "Renut's hooks can be switched off one by one by key (a porting diagnostic)" OFF)
-if(RENUT_HOOK_BISECT)
-    target_compile_definitions(banjo_renut_gpu PRIVATE RENUT_HOOK_BISECT)
-    target_compile_definitions(renut PRIVATE RENUT_HOOK_BISECT)
-endif()
-# Port 745: the draws in a submit run (6 or 14; renut_engine/gpu/backend/render_thread.cpp).
-set(RENUT_SUBMIT_RUN_DRAWS 6 CACHE STRING "Staged draws in one submit run: 6 or 14")
-set_property(CACHE RENUT_SUBMIT_RUN_DRAWS PROPERTY STRINGS 6 14)
-if(NOT RENUT_SUBMIT_RUN_DRAWS STREQUAL "6")
-    target_compile_definitions(banjo_renut_gpu PRIVATE RENUT_SUBMIT_RUN_DRAWS=${RENUT_SUBMIT_RUN_DRAWS})
-endif()
 option(KATAMARI_RENUT_HOOKS "Register Renut's hooks at Beautiful Katamari's functions" ON)
 if(KATAMARI_RENUT_HOOKS)
     target_compile_definitions(banjo_renut_gpu PRIVATE KATAMARI_RENUT_HOOKS=1)

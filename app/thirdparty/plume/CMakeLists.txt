@@ -112,9 +112,9 @@ if(PLUME_D3D12_AGILITY_SDK_ENABLED)
 endif()
 
 if(PLUME_PLATFORM_SWITCH)
-    # renut-ultimate (2026-11-20, port 194; TFU-nx's): the driver must exist only when it is linked (PLUME_SWITCH_NVK_LINK,
-    # set by the parent before this file: banjo_renut_gpu.cmake); the deko3d-only build has none.
-    if((NOT DEFINED PLUME_SWITCH_NVK_LINK OR PLUME_SWITCH_NVK_LINK) AND NOT EXISTS "${PLUME_SWITCH_NVK_LIBRARY}")
+    # fc4-nx (2026-11-09): only a build that links NVK needs its library; the deko3d-only build (PLUME_SWITCH_NVK_LINK
+    # OFF) takes the Vulkan headers from PLUME_SWITCH_NVK_ROOT/include alone (tools/fc4_build_switch.bat).
+    if(PLUME_SWITCH_NVK_LINK AND NOT EXISTS "${PLUME_SWITCH_NVK_LIBRARY}")
         message(FATAL_ERROR "PLUME_SWITCH_NVK_LIBRARY does not exist: ${PLUME_SWITCH_NVK_LIBRARY}")
     endif()
     target_compile_definitions(plume PUBLIC
@@ -173,15 +173,8 @@ if(PLUME_PLATFORM_SWITCH)
         "-Wl,--end-group"
     )
     else()
-        # Port 194 (TFU-nx's): libzstd only when the switch-zstd portlib is installed (Renut decompresses with its own
-        # copy, renut_zstd; nothing else needs it without the NVK driver).
-        if(EXISTS "${PLUME_SWITCH_PORTLIBS_ROOT}/portlibs/switch/lib/libzstd.a")
-            target_link_libraries(plume PUBLIC zstd)
-        endif()
-        # Port 901 (ncaa14-nx, 2026-12-08): libz the same way (only when the switch-zlib portlib is installed).
-        if(EXISTS "${PLUME_SWITCH_PORTLIBS_ROOT}/portlibs/switch/lib/libz.a")
-            target_link_libraries(plume PUBLIC z)
-        endif()
+        # fc4-nx: zstd/zlib were only for the NVK driver (plume itself uses neither; devkitPro's switch-zstd/zlib
+        # are not installed here).
         target_link_libraries(plume PUBLIC nx)
     endif()
 
@@ -202,10 +195,6 @@ if(PLUME_PLATFORM_SWITCH)
             "${CMAKE_CURRENT_SOURCE_DIR}/plume_deko3d.cpp"
             "${CMAKE_CURRENT_SOURCE_DIR}/plume_deko3d_commands.cpp")
         target_compile_definitions(plume PUBLIC PLUME_DEKO3D=1)
-        # blur-nx (2026-11-18, the map-load crashes): libnx's gpfifo kickoff ioctl wrapped, so nvservices' refusals
-        # of a GPU submission are logged and the submission sent again in parts (plume_deko3d.cpp,
-        # __wrap_nvioctlChannel_KickoffPb).
-        target_link_options(plume INTERFACE "LINKER:--wrap=nvioctlChannel_KickoffPb")
         # uam's Mesa (19) and the static NVK's (a newer Mesa) define functions of the same names with other signatures
         # (ralloc, the linear allocator, hash tables): the linker gave uam's preprocessor NVK's linear_alloc_child, which
         # returned null (banjo-nx's first emulator runs, 2026-10-17). uam is linked into one object whose strong symbols

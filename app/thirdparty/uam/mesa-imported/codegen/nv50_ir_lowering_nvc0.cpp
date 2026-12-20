@@ -967,8 +967,7 @@ NVC0LoweringPass::handleTEX(TexInstruction *i)
    /* Only normalize in the non-explicit derivatives case. For explicit
     * derivatives, this is handled in handleManualTXD.
     */
-   static const bool noCubeNorm = getenv("UAM_NO_CUBE_NORM") != NULL;  // pgr3-nx (the PC tool): what the GPU does without it
-   if (i->tex.target.isCube() && i->dPdx[0].get() == NULL && !noCubeNorm) {
+   if (i->tex.target.isCube() && i->dPdx[0].get() == NULL) {
       Value *src[3], *val;
       int c;
       for (c = 0; c < 3; ++c)

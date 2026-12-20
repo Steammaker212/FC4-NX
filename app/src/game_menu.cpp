@@ -29,11 +29,6 @@
 #include "game_menu_fonts.h"
 #include "renut_engine/gpu/banjo_renut_tuning.h"  // port 540: MsaaPerMode / SmaaPerMode
 #include "game_menu_text.h"  // blur-nx (2026-11-18): the menu's text in the Xbox 360's twelve languages
-#if BANJO_RENUT_RENDERER
-namespace renut::gpu {
-std::string OverlayDiag();  // port 436 (Theft4-NX's U21): overlay/overlay_drawer.cpp, the presents that drew the menus
-}  // namespace renut::gpu
-#endif
 
 #include <rex/system/flags.h>              // rex::system::EffectiveLanguage
 #include <rex/system/util/xdbf_utils.h>    // the game's own languages (its XDBF)  // blur-nx (2026-11-18): Dear ImGui's misc/fonts, embedded by CMake (app/CMakeLists.txt)
@@ -672,8 +667,9 @@ std::vector<Setting> MakeSettings(const std::string& file) {
   // are: they write the keys that are read).
   {
     const ModeText& mode = kModeText[g_lang >= 0 && g_lang < kMenuLanguages ? g_lang : 0];
-    SplitRow(s, "banjo_renut_smaa", banjo::renut_gpu::SmaaPerMode(), mode);
-    SplitRow(s, "msaa_level", banjo::renut_gpu::MsaaPerMode(), mode);
+    // fc4-nx (2026-12-20): hw50's renderer has no per-mode MSAA / SMAA keys; the rows above rule.
+    SplitRow(s, "banjo_renut_smaa", false, mode);
+    SplitRow(s, "msaa_level", false, mode);
   }
   // blur-nx (2026-11-18, the user: "make 4 core mode an option ... on by default and a warning that it is highly
   // reccomended to be left on").
@@ -1170,11 +1166,7 @@ void GameMenuDialog::OnDraw(ImGuiIO& io) {
   // Port 436 (2026-11-30; Theft4-NX's U21): proof in the log that the menu is drawn and presented, not only open (its
   // first frame and its 120th), with the overlay's counts.
   if (++draws_since_open_ == 1 || draws_since_open_ == 120) {
-#if BANJO_RENUT_RENDERER
-    const std::string overlay = renut::gpu::OverlayDiag();
-#else
-    const std::string overlay = "not Renut's renderer";
-#endif
+    const std::string overlay = "n/a";  // fc4-nx (2026-12-20): hw50's renderer has no OverlayDiag
     REXLOG_INFO("game menu: frame {} drawn ({:.0f}x{:.0f}); the overlay so far: {}", draws_since_open_, io.DisplaySize.x,
                 io.DisplaySize.y, overlay);
   }

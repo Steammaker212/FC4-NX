@@ -40,18 +40,6 @@ void NotifyCallbacksReached();
 // off; the same value whichever thread sets it): an inline read instead of a call with a static's guard.
 extern std::atomic<int> g_hook_fast_paths;
 bool HookFastPathsInit();
-// renut-ultimate (2026-12-18, A/B 716): the callbacks waiting (g_waiting's count, kept under the callbacks' lock and
-// read without it), for a hook that does RunReadyCallbacks' own first look itself.
-// renut-ultimate (2026-12-18): one line with the first waiting callback's number (A/B 702), so that a hook's look at
-// both reads one line.
-struct alignas(64) CallbackLine {
-  std::atomic<size_t> waiting{0};
-  std::atomic<uint64_t> front_seq{UINT64_MAX};
-};
-extern CallbackLine g_callback_line;
-[[gnu::always_inline]] inline bool CallbacksWaitingNone() {
-  return g_callback_line.waiting.load(std::memory_order_relaxed) == 0;
-}
 inline bool HookFastPathsOn() {
   const int v = g_hook_fast_paths.load(std::memory_order_relaxed);
   return v ? v > 0 : HookFastPathsInit();

@@ -199,12 +199,3 @@ void PoolNote(int i, const char *what, u32 a) {
 BANJO_RENUT_HOOK_RAW(sub_827B34F0) { PoolNote(0, "gpu-done callback", ctx.r3.u32); __imp__sub_827B34F0(ctx, base); }
 BANJO_RENUT_HOOK_RAW(sub_827BA778) { PoolNote(1, "allocator drain", ctx.r3.u32); __imp__sub_827BA778(ctx, base); }
 BANJO_RENUT_HOOK_RAW(sub_827B8570) { PoolNote(2, "returned", ctx.r3.u32); __imp__sub_827B8570(ctx, base); }
-
-// fc4-nx (2026-12-20, the ultimate sync): d3d/hooks/state.cpp's occlusion query state, which FC4 does not build (its
-// d3d layer is sa2-nx's). No game query is ever open here, so the renderer's own passes have nothing to be kept out of.
-namespace renut::gpu::native {
-bool g_occlusion_query_open = false;
-float g_occlusion_draw_ratio = 0.0f;  // written by draw.cpp only inside a query: never, here
-void OcclusionExcludeBeginLocked() {}
-void OcclusionExcludeEndLocked() {}
-}  // namespace renut::gpu::native

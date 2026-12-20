@@ -554,7 +554,7 @@ set(RENUT_SOURCES
     src/katamari_keys.cpp
     src/game_menu.cpp  # blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R on the Switch, F8 on the PC)
     src/gamer_picture.cpp  # pokersmash-nx (2026-11-25): the gamer picture from a Switch user's icon (keys off here)
-    src/shader_prep_screen.cpp  # S4ep2-XBLA-nx: the "Preparing shaders" screen (s4ep2_prepare_shaders_list)
+    # src/shader_prep_screen.cpp: fc4-nx (2026-12-20) left out with hw50's renderer (needs the base's deko3d ShaderPrep)
     src/blur_small_alloc.cpp  # blur-nx (2026-11-17, #220; port 151): small C++ allocations per thread (Switch; 32 MB)
     # katamari-nx (2026-10-31): DLC packages in the "dlc" folder next to the NRO installed at start (reNut upstream's).
     src/renut_engine/dlc_install.cpp
@@ -681,7 +681,8 @@ endif()
 # subset, as blacklight_reswitch and celosia-nx carry it) and blacklight_reswitch's frame generator at Renut's present
 # (src/renut_engine/gpu/backend/lsfg_present.cpp). The shader cache is made from the player's own Lossless.dll on their
 # PC and lives only on their SD (<the port's folder>/lsfg/Cache, the web installer's): never in this tree.
-if(BANJO_RENUT_RENDERER AND PLUME_DEKO3D)
+# fc4-nx (2026-12-20): only with a renderer that has LSFG's present (FC4 keeps hw50's renderer, which has none).
+if(BANJO_RENUT_RENDERER AND PLUME_DEKO3D AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/renut_engine/gpu/backend/lsfg_present.cpp")
     set(_lsfg_dir "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/lsfg-deko3d")
     add_library(lsfg_deko3d STATIC
         "${_lsfg_dir}/src/binding.cpp" "${_lsfg_dir}/src/cache_format.cpp" "${_lsfg_dir}/src/cache_load.cpp"

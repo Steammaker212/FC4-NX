@@ -2727,35 +2727,7 @@ namespace plume {
         assert(fence != nullptr);
 
         D3D12CommandFence *interfaceFence = static_cast<D3D12CommandFence *>(fence);
-#if defined(PLUME_D3D12_FENCE_WAIT_BY_EVENT)  // port 427's kill switch: the event alone, as before
         WaitForSingleObjectEx(interfaceFence->fenceEvent, INFINITE, FALSE);
-#else
-        // Port 427 (2026-11-30; Theft4-NX's fix of 2026-11-13, its 4c0eb6c): wait for the fence's last signal by its
-        // value. The event is auto-reset and set once per signal (executeCommandLists' SetEventOnCompletion): a fence
-        // signalled twice before its wait leaves one set state for two values, and the next wait never returned with the
-        // GPU idle (GTA IV on this base, PC: 3 of 6 boots stopped with the UI thread here, in Video::PresentOverlayOnly ->
-        // WaitSlotLocked, holding the video mutex). fenceValue is the next value to signal; never signalled, the target
-        // is 0 and this returns at once.
-        const UINT64 target = interfaceFence->fenceValue - 1;
-        while (interfaceFence->d3d->GetCompletedValue() < target) {
-            interfaceFence->d3d->SetEventOnCompletion(target, interfaceFence->fenceEvent);
-            if (interfaceFence->d3d->GetCompletedValue() >= target) {
-                break;
-            }
-            if (WaitForSingleObjectEx(interfaceFence->fenceEvent, 3000, FALSE) == WAIT_TIMEOUT) {
-                // A wait of more than 3 s is a GPU that stopped: said once per fence, with the device's state.
-                static thread_local const void *reported = nullptr;
-                if (reported != interfaceFence) {
-                    reported = interfaceFence;
-                    fprintf(stderr, "waitForCommandFence: fence %p at %llu, waiting for %llu for 3 s; device removed "
-                                    "reason 0x%lX\n", (void *)interfaceFence,
-                            (unsigned long long)interfaceFence->d3d->GetCompletedValue(), (unsigned long long)target,
-                            (long)device->d3d->GetDeviceRemovedReason());
-                    fflush(stderr);
-                }
-            }
-        }
-#endif
     }
 
     // D3D12Buffer
@@ -3125,11 +3097,6 @@ namespace plume {
         assert(desc.pipelineLayout != nullptr);
 
         topology = toD3D12(desc.primitiveTopology);
-        // Port 413 (2026-11-30; tekken6-nx v1.0.1's fix of 2026-11-25, github.com/xsaja/tekken6-nx 6b29114e): the
-        // reference checkStencilRef sets with OMSetStencilRef. It was never assigned, so every stencil draw on D3D12 (the
-        // PC's default backend) used reference 0: Tekken 6's velocity pass (REPLACE with reference 1) left the stencil
-        // at 0 and its motion blur's passes (NOTEQUAL 0) drew nothing. Vulkan and deko3d already take it.
-        stencilRef = desc.stencilReference;
 
         const D3D12PipelineLayout *pipelineLayout = static_cast<const D3D12PipelineLayout *>(desc.pipelineLayout);
         const D3D12Shader *vertexShader = static_cast<const D3D12Shader *>(desc.vertexShader);

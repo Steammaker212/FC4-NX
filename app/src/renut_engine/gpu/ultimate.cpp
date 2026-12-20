@@ -2,7 +2,6 @@
 #include "renut_engine/gpu/ultimate.h"
 #include "renut_engine/gpu/sasrt_gpu_round.h"  // sasrt-nx's GPU rounds (port 49): PlainFetchesOn reads item 2
 
-#include <mutex>
 #include <rex/cvar.h>
 
 // rr6-nx (2026-11-05, 44466322; proved on the console: 3,179,991 -> 3,413,348 samples passed in a frame against the
@@ -132,13 +131,6 @@ REXCVAR_DEFINE_BOOL(banjo_renut_vertex_finite, true, "Banjo/Enhancements",
                     "finite value: on the Xenos 0 times anything is 0, so they make no NaN there. Off, as Renut had it "
                     "(Viva Pinata's distant creatures draw dark)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// pgr4-nx (2026-12-07): see VertexHalvesOnePassOn.
-REXCVAR_DEFINE_BOOL(renut_vertex_halves_one_pass, true, "Renut",
-                    "Renut's renderer: a vertex stream whose elements are all copied with their 16-bit halves swapped "
-                    "back (and laid out as the guest's) converts in one pass straight into upload memory, as a stream "
-                    "of plain copies does, instead of element by element through a chunk and a copy out. The same "
-                    "bytes (the endian mode ^ 3). false: the chunked pass")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // vivapinata-nx (2026-11-04, e242c74b).
 REXCVAR_DEFINE_BOOL(vivapinata_edram_clear_overlap, true, "Banjo/Enhancements",
@@ -162,14 +154,6 @@ REXCVAR_DEFINE_BOOL(keflings_renut_missing_input_w1, true, "Banjo/Enhancements",
                     "declare). Off: zeros, as Renut had it")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-// Port 899 (ncaa14-nx, 2026-12-09, finding 23).
-REXCVAR_DEFINE_BOOL(ncaa14_deko3d_zero_stream_slot, true, "Banjo/Renut",
-                    "deko3d renderer: the missing-input stream (keflings_renut_missing_input_w1's (0, 0, 0, 1)) on the "
-                    "highest of vertex buffers 0-15 its layout leaves free, instead of slot 16, which deko3d does not "
-                    "have: its elements were left a constant zero there (NCAA's facemasks, skinned by blend weights "
-                    "their declaration lacks, collapsed). Off: slot 16, as before")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-
 // halo3-nx (2026-11-02, ca6c7fc8).
 REXCVAR_DEFINE_BOOL(halo3_renut_loop_constants, true, "Banjo/Enhancements",
                     "From halo3-nx: the device's loop constants (i0-i31) reach the shaders (shared constants 1360-1487), "
@@ -178,36 +162,6 @@ REXCVAR_DEFINE_BOOL(halo3_renut_loop_constants, true, "Banjo/Enhancements",
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // rr6-nx (2026-11-03, 45bbd0e09c) and vivapinata-nx (f346dd4963), for every vertex shader here.
-// ilomilo-nx (2026-11-25): the host geometry shaders without the clip distance where the vertex shader writes none.
-REXCVAR_DEFINE_BOOL(ilomilo_renut_gs_no_clip, true, "Banjo/Enhancements",
-                    "From ilomilo-nx: rectangle lists and point sprites drawn by a draw whose vertex shader writes no "
-                    "clip distance (sasrt_gpu_clip_spec: no user clip plane set) go through geometry shaders that write "
-                    "none either (rectangle_list_noclip_gs, point_sprite_noclip_gs). The usual ones passed the vertex "
-                    "shader's unwritten output on as their clip distance: the console's clip slot is off for those "
-                    "draws (plume_deko3d noUserClip) and ignores it, but Ryujinx clips with what the last stage writes "
-                    "and cut ilomilo's depth-of-field rectangles into wedges (the tiles' clear colours in the picture). "
-                    "Same pixels on the console, fewer outputs a vertex. Off: the usual geometry shaders for every draw")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// ilomilo-nx (2026-11-25; renut-ultimate port 289): PA_CL_CLIP_CNTL's clip_disable honoured (render/draw.cpp
-// MakeKey, render/pipeline.cpp), and depth clamping for rectangle lists. Both tried for ilomilo's wedges in Ryujinx
-// (port 284 was the cause); neither changed its picture. Off: every draw clipped, as before.
-REXCVAR_DEFINE_BOOL(ilomilo_renut_clip_disable, false, "Banjo/Enhancements",
-                    "From ilomilo-nx: a draw whose PA_CL_CLIP_CNTL has clip_disable (bit 16) set is not clipped at the "
-                    "near and far planes: its depth is clamped instead, as the Xenos does not clip it. Off (the "
-                    "default): every draw clipped, as before")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-REXCVAR_DEFINE_BOOL(ilomilo_renut_rect_depth_clamp, false, "Banjo/Enhancements",
-                    "From ilomilo-nx: rectangle lists (the Xenos' screen-space rectangles) clamp depth instead of being "
-                    "clipped at the near and far planes; a rectangle inside the depth range gives the same pixels "
-                    "either way. Off (the default): clipped as every other draw")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// blur-nx 1.0.2 (2026-11-26, GitHub issue #9; renut-ultimate port 329): the XMA frame cache under the memory governor.
-REXCVAR_DEFINE_BOOL(blur_xma_cache_governor, true, "Banjo/Enhancements",
-                    "From blur-nx: while the memory governor (sasrt_memory_governor) sees memory low, the XMA frame "
-                    "cache (banjo_xma_frame_cache_mb) is held at half its size and evicted down to it at once, a quarter "
-                    "while critical, and whole again with twice the low marks free (Blur's 384 MB cache filled the heap "
-                    "the GPU region needed over a session of races). Off: the cvar's size always, as before")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(rr6_user_clip_plane, true, "Banjo/Enhancements",
                     "From rr6-nx and vivapinata-nx: the game's user clip plane 0 (SetClipPlane, PA_CL_CLIP_CNTL bit 0) reaches the "
                     "vertex shaders, as the GPU clips with it (Ridge Racer 6's car reflections, Viva Pinata's water). Every vertex "
@@ -231,28 +185,12 @@ REXCVAR_DEFINE_BOOL(sasrt_renut_texture_int_format, true, "Banjo/Enhancements",
                     "reads a 16- or 8-bit normalized texture as its integers (0..65535, 0..255), as the hardware does "
                     "(Sonic Transformed's lighting volumes). Off: normalized")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// Port 569 (2026-12-06; the exact form of fnv-nx's integer texture scale; render/texture_int_rule.h).
-REXCVAR_DEFINE_BOOL(renut_texture_int_exact, true, "Banjo/Enhancements",
-                    "A texture fetch whose fetch constant asks for the integer number format reads the stored integers "
-                    "exactly (0-255, 0-65535, -127..127), in every dimension, as the 360 does: formats whose components "
-                    "have one width, on the format's own UNORM / SNORM view (others read normalized). Needs a shader "
-                    "package made with port 569 for the exact 2^n - 1 (an older one reads 2^n). false: "
-                    "sasrt_renut_texture_int_format's form (3D, cube and stacked fetches times 2^n; 2D normalized)")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // halo3-nx (2026-11-03, 094a0011).
 REXCVAR_DEFINE_BOOL(halo3_renut_target_gamma_bias, true, "Banjo/Enhancements",
                     "From halo3-nx: a colour target of the guest's gamma format has its writes gamma-encoded (Xenos' piecewise-"
                     "linear curve), and a target's colour exponent bias scales the alpha written, as the GPU does (Vulkan and "
                     "deko3d; Halo 3's menu was nearly transparent without the bias). Off: written as the host format takes them")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// blur-nx (2026-11-17, the menu backdrop): with halo3_renut_target_gamma_bias, the colour channels scaled by the target's
-// colour exponent bias as well (shader_common.h banjoTrim, constant 927; render/pipeline.cpp).
-REXCVAR_DEFINE_BOOL(blur_renut_target_bias_rgb, true, "Banjo/Enhancements",
-                    "A colour target's exponent bias (RB_COLOR_INFO) scales the colour a pixel shader writes as well as its "
-                    "alpha, as the GPU scales all of it (Vulkan and deko3d; needs halo3_renut_target_gamma_bias). Blur's menu "
-                    "backdrop was black without it: its blur passes draw into targets of bias 5. Off: the alpha alone, as "
-                    "halo3-nx did")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 // sasrt-nx (2026-10-20).
@@ -264,39 +202,9 @@ REXCVAR_DEFINE_BOOL(sasrt_renut_fixed16_clamp, true, "Banjo/Enhancements",
                     "From sasrt-nx: a resolve of a 16-bit fixed-point target (held as FP16) clamps to -32..32, the range the "
                     "console stores (unclamped, Sonic Transformed's highlights fed the bloom and exposure: pale and hazy)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// Port 938 (mua2-nx d16a208d, 2026-12-13, the user's shadow speckle on car hoods; captures 2026-12-13_2100): MUA2's variance shadow
-// maps are k_16_16 targets of exp bias 5 (depth in R, depth squared in G, up to 32). FP16 keeps 11 bits there (a step of
-// 1/64 above 16, the console's is 1/1024), so depth squared minus depth squared is noise on surfaces near their caster.
-// OFF here (mua2-nx has it on): twice the memory and bandwidth of FP16 for every game's k_16_16 and k_16_16_16_16 targets.
-REXCVAR_DEFINE_BOOL(mua2_fixed16_fp32, false, "Banjo/Enhancements",
-                    "mua2-nx: with sasrt_renut_fixed16_float, Xenos' 16-bit fixed-point targets (and the textures resolved "
-                    "from them) as FP32 rather than FP16: every console value (steps of 1/1024 in -32..32) held, not "
-                    "rounded to 11 bits (MUA2's variance shadow maps: speckled shadows on car hoods). Near-exact: a "
-                    "little finer than the console, which rounds each write to its grid. Twice the memory of FP16. "
-                    "false: FP16, as before. Read at start")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// Port 939 (mua2-nx d16a208d, 2026-12-14, the busiest fight's GPU: 33 to 36 ms a frame, the shadow targets' resolves 3.5 to 3.9 ms with
-// FP32 against 1.8 with FP16): the same 16-bit fixed-point targets held as SNORM16, each value divided by 32 (the console's
-// -32..32 in -1..1, a step of 32/32767 where the console's is 32/32768), so half the memory traffic of FP32 at the
-// console's precision. The draw's colour exponent bias goes in less 5 (constant 925), a clear's colour divided by 32,
-// a resolve copies the target as it is into a destination of its format, and a fetch of that destination takes
-// 5 + the resolve's exponent bias more in its exponent (the shaders' per-binding exponent word): the shader reads
-// what it read from FP32. A resolve into a destination of another format scales by 2^(bias + 5) instead. k_16_16
-// only: a biased draw's alpha is saturated (shader_common.h banjoTrim) and an unbiased one's is not, so the four-channel
-// k_16_16_16_16 stays FP16 (or FP32 with mua2_fixed16_fp32). OFF here (mua2-nx has it on).
-REXCVAR_DEFINE_BOOL(mua2_fixed16_snorm, false, "Banjo/Enhancements",
-                    "mua2-nx: with sasrt_renut_fixed16_float, Xenos' two-channel 16-bit fixed-point targets (k_16_16) and "
-                    "the textures resolved from them as SNORM16 holding the value / 32 rather than FP16 or FP32: the console's precision "
-                    "(steps of 32/32767 where the console's are 1/1024) at half FP32's memory traffic (MUA2's shadow maps). "
-                    "Near-exact. Takes the place of mua2_fixed16_fp32 for k_16_16 when on. false: as before. Read at start")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
-// sasrt-nx (2026-10-20). renut-ultimate (2026-11-20, port 202): OFF by default under the rule of 2026-11-11
-// (docs/off-by-default.md section 1). S4ep1-nx (github.com/FurryLilManChild/S4ep1-nx, GPL-3.0, its 36c65f40) found it
-// draws Sonic 4's title sky white: its reflection pass draws a resolved depth back as colour into EDRAM the main pass's
-// depth target shares, and taken as the depth every sky and island draw above the horizon failed; its PC A/B with it
-// off gives the console's picture. Katamari never reaches it. sasrt-nx, which it was made for, sets it in its toml.
-REXCVAR_DEFINE_BOOL(sasrt_renut_depth_restore, false, "Banjo/Enhancements",
+// sasrt-nx (2026-10-20).
+REXCVAR_DEFINE_BOOL(sasrt_renut_depth_restore, true, "Banjo/Enhancements",
                     "From sasrt-nx: the EDRAM depth restore: a depth target bound over the EDRAM a 32-bit colour target wrote "
                     "since takes its words as its depth, as on the console, where they are one memory (a game drawing a "
                     "resolved depth back as colour to restore it). Off: the depth target keeps its own")
@@ -465,24 +373,10 @@ REXCVAR_DEFINE_BOOL(dishonored_renut_clamp_7e3, true, "Banjo/Enhancements",
                     "highlights far above the range (a washed-out frame). Needs the shader package with the clamp7e3 pass "
                     "(constant 990). Blending past the range is not clamped. Off: the output as the shader computes it")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-// dmc_devil-nx (517b4928, DMC-11, "Lilith DOF blowout"; its notes: banjoTrim "clamped alpha to 0..1 even on wide-alpha
-// float/HDR EDRAM formats 5 and 7 (color_exp_bias != 0)"). A colour target of RB_COLOR_INFO format 16_16_16_16 (5) or
-// 16_16_16_16_FLOAT (7) holds an alpha wider than 0..1, which the GPU scales by the exponent bias like the colour; the
-// shader's saturate (banjoTrim, shader_common.h) cut UE3's half-resolution depth-of-field weights (biased, divided back
-// by the resolve) to 1. render/draw.cpp SasrtSpecWordsOf: sasrt_words[7] bits 24-27 for such written targets;
-// render/pipeline.cpp: constant 927 bits 4-7; banjoTrim leaves those targets' alpha unclamped only in a GLSL package made
-// with DMC_TARGET_WIDE_ALPHA=1 in the translator's environment (XenosRecomp). deko3d only. A picture change: off.
-REXCVAR_DEFINE_BOOL(dmc_renut_target_wide_alpha, false, "Banjo/Renut",
-                    "From dmc_devil-nx: a pixel shader drawing into a 16_16_16_16 or 16_16_16_16_FLOAT target with a "
-                    "colour exponent bias keeps its biased alpha unclamped (the console stores it in the target's wide "
-                    "alpha) instead of saturating it to 1. Needs the GLSL package made with DMC_TARGET_WIDE_ALPHA=1 and "
-                    "blur_renut_target_bias_rgb. New pipeline variants (rebuild the DKSH cache). false: as before. "
-                    "Read at start")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 namespace banjo::renut_gpu {
 int Deko3DUserClipEnable() { return REXCVAR_GET(banjo_deko3d_user_clip_enable); }
-bool ConstNanFlushOnRead() {
+bool ConstNanFlushOn() {
   static const bool on = REXCVAR_GET(banjo_renut_const_nan_flush);
   return on;
 }
@@ -498,7 +392,7 @@ bool FetchOwnerSameDataOn() {
   static const bool on = REXCVAR_GET(renut_fetch_owner_same_data);
   return on;
 }
-bool TextureScaleSizeCheckOnRead() {
+bool TextureScaleSizeCheckOn() {
   static const bool on = REXCVAR_GET(sasrt_texture_scale_size_check);
   return on;
 }
@@ -506,7 +400,7 @@ bool ResolveClearsBothOn() {
   static const bool on = REXCVAR_GET(banjo_renut_resolve_clears_both);
   return on;
 }
-bool Fetch3DOn2DOnRead() {
+bool Fetch3DOn2DOn() {
   static const bool on = REXCVAR_GET(banjo_renut_fetch3d_on_2d);
   return on;
 }
@@ -550,14 +444,6 @@ bool VertexFiniteOn() {
   static const bool on = REXCVAR_GET(banjo_renut_vertex_finite);
   return on;
 }
-extern int g_ab_off_plain;  // banjo_renut_tuning.h's (the in-run A/B's word)
-// pgr4-nx (2026-12-07, the census for phase 7: Ryujinx's menus convert ~80 % of their dynamic vertex bytes through one
-// layout whose every element swaps its 16-bit halves): ConvertVertices' one pass for a stream whose elements all swap
-// their halves (render/vertex_format.cpp). In-run A/B target 487.
-bool VertexHalvesOnePassOn() {
-  static const bool on = REXCVAR_GET(renut_vertex_halves_one_pass);
-  return on && g_ab_off_plain != 487;  // A/B 487
-}
 bool EdramClearOverlapOn() {
   static const bool on = REXCVAR_GET(vivapinata_edram_clear_overlap);
   return on;
@@ -570,32 +456,12 @@ bool MissingInputW1On() {
   static const bool on = REXCVAR_GET(keflings_renut_missing_input_w1);
   return on;
 }
-bool Deko3DZeroStreamSlotOn() {
-  static const bool on = REXCVAR_GET(ncaa14_deko3d_zero_stream_slot);
-  return on;
-}
-bool LoopConstantsOn_slow_() {  // pgr4-nx (2026-12-09, the inlining pass): LoopConstantsOn inline in ultimate.h
+bool LoopConstantsOn() {
   static const bool on = REXCVAR_GET(halo3_renut_loop_constants);
-  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsLoopConstantsOn, on);
+  return on;
 }
-bool UserClipPlaneOn_slow_() {  // pgr4-nx (2026-12-09): the hot part in ultimate.h
+bool UserClipPlaneOn() {
   static const bool on = REXCVAR_GET(rr6_user_clip_plane);
-  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsUserClipPlane, on);
-}
-bool XmaCacheGovernorOn() {
-  static const bool on = REXCVAR_GET(blur_xma_cache_governor);
-  return on;
-}
-bool IlomiloClipDisableOn_slow_() {  // pgr4-nx (2026-12-09, the inlining pass): the hot part in ultimate.h
-  static const bool on = REXCVAR_GET(ilomilo_renut_clip_disable);
-  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsIlomiloClipDisable, on);
-}
-bool IlomiloRectDepthClampOn() {
-  static const bool on = REXCVAR_GET(ilomilo_renut_rect_depth_clamp);
-  return on;
-}
-bool IlomiloGsNoClipOn() {
-  static const bool on = REXCVAR_GET(ilomilo_renut_gs_no_clip);
   return on;
 }
 bool TextureSignsOn() {
@@ -610,42 +476,21 @@ bool TextureIntFormatOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_texture_int_format);
   return on;
 }
-bool TextureIntExactOn() {
-  static const bool on = REXCVAR_GET(renut_texture_int_exact);
-  return on;
-}
-bool TargetGammaBiasOnRead() {
+bool TargetGammaBiasOn() {
   static const bool on = REXCVAR_GET(halo3_renut_target_gamma_bias);
-  return on;
-}
-bool TargetBiasRgbOn() {  // blur-nx (2026-11-17)
-  static const bool on = REXCVAR_GET(halo3_renut_target_gamma_bias) && REXCVAR_GET(blur_renut_target_bias_rgb);
   return on;
 }
 bool Fixed16FloatOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_fixed16_float);
   return on;
 }
-bool Fixed16SnormOn() {
-  static const bool on = REXCVAR_GET(mua2_fixed16_snorm);
-  return on && Fixed16FloatOn();
-}
-bool Fixed16Fp32On() {
-  static const bool on = REXCVAR_GET(mua2_fixed16_fp32);
-  return on && Fixed16FloatOn();
-}
 bool Fixed16ClampOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_fixed16_clamp);
   return on && Fixed16FloatOn();
 }
-bool g_depth_restore_on = false;
-bool g_ultimate_latched = false;
-void LatchUltimate() {
-  static std::once_flag once;
-  std::call_once(once, [] {
-    g_depth_restore_on = REXCVAR_GET(sasrt_renut_depth_restore);
-    g_ultimate_latched = true;
-  });
+bool DepthRestoreOn() {
+  static const bool on = REXCVAR_GET(sasrt_renut_depth_restore);
+  return on;
 }
 bool ReverseDepthRemapOn() {
   static const bool on = REXCVAR_GET(sasrt_renut_reverse_depth_remap);
@@ -730,37 +575,8 @@ bool VertexReadableCheckOn() {
   static const bool on = REXCVAR_GET(dishonored_renut_vertex_readable_check);
   return on;
 }
-bool Clamp7e3On_slow_() {  // pgr4-nx (2026-12-09, the inlining pass): the hot part in ultimate.h
+bool Clamp7e3On() {
   static const bool on = REXCVAR_GET(dishonored_renut_clamp_7e3);
-  return ::banjo::renut_gpu::DrawSwitchFill(::banjo::renut_gpu::kDsClamp7e3, on);
-}
-bool DmcWideAlphaOnRead() {  // dmc_devil-nx: only with the bias on the colour too (constant 927 is pushed only then)
-  static const bool on = REXCVAR_GET(dmc_renut_target_wide_alpha) && TargetBiasRgbOn();
   return on;
-}
-
-// pgr4-nx (2026-12-05): ultimate.h's inline switches, latched once.
-UltLatched g_ult;
-// Port 960 (renut-ultimate, 2026-12-19; Table Tennis's console finding): the Switch exception handler commits guest
-// physical memory on its first touch inside the guest window too (sdk/src/core/commit_first_touch_rule.h): before it,
-// such a touch was fatal on the console (Table Tennis 4 s in, a stray read through the heap's 0xCD fill). The
-// handler's switch is on from the start; this key can only turn it off, from the render thread's start.
-REXCVAR_DEFINE_BOOL(switch_commit_on_first_touch, true, "Kernel",
-                    "Switch: the first touch of guest physical memory not committed yet commits it (a 4 MB chunk) and "
-                    "retries, inside the guest window too, as xmemory.cpp meant. false: such a touch is fatal, as before")
-    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
-#if defined(__SWITCH__)
-extern "C" uint32_t g_rex_commit_first_touch;  // sdk/src/core/exception_handler_switch.cpp
-#endif
-void LatchUltimateSwitches() {
-#if defined(__SWITCH__)
-  g_rex_commit_first_touch = REXCVAR_GET(switch_commit_on_first_touch) ? 1u : 0u;  // port 960
-#endif
-  g_ult.const_nan_flush = ConstNanFlushOnRead();
-  g_ult.texture_scale_size_check = TextureScaleSizeCheckOnRead();
-  g_ult.fetch3d_on_2d = Fetch3DOn2DOnRead();
-  g_ult.target_gamma_bias = TargetGammaBiasOnRead();
-  g_ult.dmc_wide_alpha = DmcWideAlphaOnRead();
-  g_ult.ready = true;
 }
 }  // namespace banjo::renut_gpu

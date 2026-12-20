@@ -31,30 +31,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-# Port 981 (rr6-nx's sync, 2026-12-19): the .incbin path relative to app/ (the build gives the assembler -I <app>, in
-# app/cmake/banjo_renut_gpu.cmake), so a Switch build on another machine finds the package; before, the absolute path of
-# the machine that made it (D:/...) broke a build on the second PC. RENUT_INCBIN_RELATIVE=0: absolute, as before; a path on
-# another drive than app/ stays absolute.
-def incbin_path(path, root=ROOT):
-    path = os.path.abspath(path)
-    if os.environ.get('RENUT_INCBIN_RELATIVE', '1') != '0':
-        try:
-            rel = os.path.relpath(path, os.path.join(root, 'app'))
-        except ValueError:
-            rel = None
-        if rel and not os.path.isabs(rel):
-            return rel.replace('\\', '/')
-    return path.replace('\\', '/')
-
-
-ZSTD = os.environ.get('ZSTD') or (r'C:\devkitPro\msys2\usr\bin\zstd.exe' if os.name == 'nt' else 'zstd')  # port 637: zstd on the PATH elsewhere; port 837 (chaves-kart-nx's setup): ZSTD names another one
-# dmc_devil-nx (4858b474, Phase 3: its 35,734-shader package): the zstd runs of 300 files each, up to 8 at a time instead
-# of one after another. Each file is compressed alone with the same dictionary into a file of its own, so every frame,
-# and the package, is the same. DMC_PACKAGE_PARALLEL=0: one run at a time, as before. (The port's in-memory `zstandard`
-# path, with a dictionary trained on a sample of the shaders, is left out: another dictionary, so another package.)
-PARALLEL = os.environ.get('DMC_PACKAGE_PARALLEL', '1') != '0'
+ZSTD = r'C:\devkitPro\msys2\usr\bin\zstd.exe'
 
 
 def fwd(p):
@@ -114,19 +91,9 @@ def main():
             subprocess.run([ZSTD, '--train', '-q', f'--maxdict={maxdict}', '-o', dict_path, '-r',
                             fwd(os.path.relpath(a.glsl))], check=True)
             os.makedirs(zdir, exist_ok=True)
-            if PARALLEL:  # dmc_devil-nx
-                import concurrent.futures
-
-                def zbatch(chunk):
-                    subprocess.run([ZSTD, f'-{a.level}', '-q', '-f', '-D', dict_path, '--output-dir-flat', zdir] +
-                                   chunk, check=True)
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
-                    list(ex.map(zbatch, [files[i:i + 300] for i in range(0, len(files), 300)]))
-            else:
-                for i in range(0, len(files), 300):
-                    subprocess.run([ZSTD, f'-{a.level}', '-q', '-f', '-D', dict_path, '--output-dir-flat', zdir] +
-                                   files[i:i + 300], check=True)
+            for i in range(0, len(files), 300):
+                subprocess.run([ZSTD, f'-{a.level}', '-q', '-f', '-D', dict_path, '--output-dir-flat', zdir] +
+                               files[i:i + 300], check=True)
             dictionary = open(dict_path, 'rb').read()
         entries = []
         data = bytearray()
@@ -158,7 +125,7 @@ def main():
     bin_path = os.path.join(a.out, 'deko3d_glsl.bin')
     open(bin_path + '.tmp', 'wb').write(out)
     os.replace(bin_path + '.tmp', bin_path)
-    incbin = incbin_path(bin_path)
+    incbin = fwd(os.path.abspath(bin_path))
     digest = hashlib.sha256(out).hexdigest()[:16]
     cpp = ('// banjo-nx (deko3d renderer): the game shaders\' uam GLSL (tools/deko3d_shader_package.py), embedded by the\n'
            f'// assembler. sha-256 {digest}, {len(out)} bytes, {len(entries)} shaders. Game data: build tree and NRO only.\n'

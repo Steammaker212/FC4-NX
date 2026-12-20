@@ -176,27 +176,6 @@ namespace plume {
         // sasrt-nx (2026-11-11, port 75; its formats batch, rows 7, 66, 73, 95, 96: renut_format_7e3_rg11b10): 11:11:10
         // unsigned float, no alpha (deko3d RG11B10, Vulkan B10G11R11_UFLOAT_PACK32, D3D12 R11G11B10_FLOAT).
         R11G11B10_FLOAT,
-        // renut-ultimate (2026-11-16, port 145; tw2de_nx's of 2026-10-25): the Xenos 5:6:5, 1:5:5:5 and 4:4:4:4 in the
-        // GPU's own 16-bit formats (the same bit layout, the first component in the lowest bits; deko3d RGB565_Unorm,
-        // RGB5A1_Unorm, RGBA4_Unorm: Maxwell B5G6R5, A1B5G5R5, A4B4G4R4 with the identity swizzle). deko3d only
-        // (banjo_deko3d_native_16bit; the other back ends never get them).
-        R5G6B5_UNORM,
-        R5G5B5A1_UNORM,
-        R4G4B4A4_UNORM,
-        // dmc_devil-nx (DMC-15, renut's dmc_renut_hw_srgb_rgba8): sRGB views of RGBA8 / BGRA8 images. deko3d only (the
-        // other back ends never get them); after the others, so no earlier value moves.
-        R8G8B8A8_UNORM_SRGB,
-        B8G8R8A8_UNORM_SRGB,
-        // pgr3-nx (2026-12-14, pgr3_packed_vertices): vertex elements only, deko3d only (the other back ends never get them):
-        // the first component in the lowest bits; *SCALED: integers read as floats.
-        R10G10B10A2_SNORM_VERTEX,
-        R10G10B10A2_UNORM_VERTEX,
-        R16G16B16A16_SSCALED,
-        R16G16B16A16_USCALED,
-        R16G16_SSCALED,
-        R16G16_USCALED,
-        R8G8B8A8_SSCALED,
-        R8G8B8A8_USCALED,
         MAX
     };
 
@@ -484,10 +463,7 @@ namespace plume {
             DEPTH_TARGET = 1U << 1,
             STORAGE = 1U << 2,
             UNORDERED_ACCESS = 1U << 3,
-            CUBE = 1U << 4,
-            // pgr4-nx (2026-12-11, blacklight_reswitch's LSFG): deko3d: a render target without the hardware
-            // compression colour targets get (an image the copy and 2D engines read as plain texels). Others: ignored.
-            NO_COMPRESSION = 1U << 5
+            CUBE = 1U << 4
         };
     };
 
@@ -575,8 +551,6 @@ namespace plume {
         case RenderFormat::R32G32B32_SINT:
             return 12;
         case RenderFormat::R16G16B16A16_TYPELESS:
-        case RenderFormat::R16G16B16A16_SSCALED:  // pgr3-nx (2026-12-14)
-        case RenderFormat::R16G16B16A16_USCALED:
         case RenderFormat::R16G16B16A16_FLOAT:
         case RenderFormat::R16G16B16A16_UNORM:
         case RenderFormat::R16G16B16A16_UINT:
@@ -590,18 +564,10 @@ namespace plume {
             return 8;
         case RenderFormat::R8G8B8A8_TYPELESS:
         case RenderFormat::R8G8B8A8_UNORM:
-        case RenderFormat::R8G8B8A8_UNORM_SRGB:  // dmc_devil-nx
         case RenderFormat::R8G8B8A8_UINT:
         case RenderFormat::R8G8B8A8_SNORM:
         case RenderFormat::R8G8B8A8_SINT:
         case RenderFormat::B8G8R8A8_UNORM:
-        case RenderFormat::B8G8R8A8_UNORM_SRGB:  // dmc_devil-nx
-        case RenderFormat::R10G10B10A2_SNORM_VERTEX:  // pgr3-nx (2026-12-14)
-        case RenderFormat::R10G10B10A2_UNORM_VERTEX:
-        case RenderFormat::R16G16_SSCALED:
-        case RenderFormat::R16G16_USCALED:
-        case RenderFormat::R8G8B8A8_SSCALED:
-        case RenderFormat::R8G8B8A8_USCALED:
         case RenderFormat::R16G16_TYPELESS:
         case RenderFormat::R16G16_FLOAT:
         case RenderFormat::R16G16_UNORM:
@@ -618,10 +584,6 @@ namespace plume {
         case RenderFormat::R10G10B10A2_UNORM:
         case RenderFormat::R11G11B10_FLOAT:
             return 4;
-        case RenderFormat::R5G6B5_UNORM:  // port 145 (tw2de_nx's)
-        case RenderFormat::R5G5B5A1_UNORM:
-        case RenderFormat::R4G4B4A4_UNORM:
-            return 2;
         case RenderFormat::R8G8_TYPELESS:
         case RenderFormat::R8G8_UNORM:
         case RenderFormat::R8G8_UINT:
@@ -690,12 +652,10 @@ namespace plume {
         case RenderFormat::R32G32_SINT:
         case RenderFormat::R8G8B8A8_TYPELESS:
         case RenderFormat::R8G8B8A8_UNORM:
-        case RenderFormat::R8G8B8A8_UNORM_SRGB:  // dmc_devil-nx
         case RenderFormat::R8G8B8A8_UINT:
         case RenderFormat::R8G8B8A8_SNORM:
         case RenderFormat::R8G8B8A8_SINT:
         case RenderFormat::B8G8R8A8_UNORM:
-        case RenderFormat::B8G8R8A8_UNORM_SRGB:  // dmc_devil-nx
         case RenderFormat::R16G16_TYPELESS:
         case RenderFormat::R16G16_FLOAT:
         case RenderFormat::R16G16_UNORM:
@@ -709,9 +669,6 @@ namespace plume {
         // sasrt-nx (2026-11-11, port 75; its formats batch, rows 6, 8, 10, 74, 93 and 7, 66, 73, 95, 96)
         case RenderFormat::R10G10B10A2_UNORM:
         case RenderFormat::R11G11B10_FLOAT:
-        case RenderFormat::R5G6B5_UNORM:  // port 145 (tw2de_nx's)
-        case RenderFormat::R5G5B5A1_UNORM:
-        case RenderFormat::R4G4B4A4_UNORM:
         case RenderFormat::R32_FLOAT:
         case RenderFormat::R32_UINT:
         case RenderFormat::R32_SINT:

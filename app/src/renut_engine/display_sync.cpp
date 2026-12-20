@@ -600,7 +600,7 @@ bool TimedCapsOn() {
 std::atomic<uint64_t> g_late_snaps_avoided{0};
 bool NoLateSnapOn() {
   static const bool on = REXCVAR_GET(banjo_display_sync_no_late_snap);
-  return on && banjo::renut_gpu::g_ab_off_plain != 205;  // A/B 205 (banjo-nx's 322, port 188): the off half as before
+  return on;  // fc4-nx (2026-12-20): hw50's renderer has no A/B 205 (the base's g_ab_off_plain)
 }
 uint64_t LateSnapsAvoided() { return g_late_snaps_avoided.load(std::memory_order_relaxed); }
 
