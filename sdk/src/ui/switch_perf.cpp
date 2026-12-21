@@ -965,29 +965,31 @@ void ReportUnguarded(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounte
   {
     static bool started = false;
     static bool has_clkrst = false;
-    static ClkrstSession sessions[3]{};
     static u64 cores_mask = 0;
     if (!started) {
       started = true;
       if (R_FAILED(svcGetInfo(&cores_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0))) {
         cores_mask = 0;
       }
-      if (R_SUCCEEDED(clkrstInitialize())) {
-        static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
-        has_clkrst = true;
-        for (unsigned i = 0; i < 3; ++i) {
-          if (R_FAILED(clkrstOpenSession(&sessions[i], modules[i], 3))) {
-            has_clkrst = false;
-          }
-        }
-      }
     }
     u32 hz[3] = {0, 0, 0};
-    if (has_clkrst) {
+    if (R_SUCCEEDED(clkrstInitialize())) {
+      static const PcvModuleId modules[3] = {PcvModuleId_CpuBus, PcvModuleId_GPU, PcvModuleId_EMC};
+      has_clkrst = true;
       for (unsigned i = 0; i < 3; ++i) {
-        clkrstGetClockRate(&sessions[i], &hz[i]);
+        static ClkrstSession session{};
+        if (R_SUCCEEDED(clkrstOpenSession(&session, modules[i], 3)) {
+          clkrstGetClockRate(&session, &hz[i]);
+          clkrstCloseSession(&session);
+        }
+        else {
+          has_clkrst = false;
+          break;
+        }
       }
+      clkrstExit();
     }
+    else has_clkrst = false;
     unsigned cores = 0;
     for (unsigned i = 0; i < 64; ++i) {
       cores += unsigned((cores_mask >> i) & 1);
@@ -996,20 +998,21 @@ void ReportUnguarded(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounte
     // 70 degrees and Erista gets there before Mariko: without this, "it is slow" cannot be told apart
     // from "it is hot". On the OLED model the board sensor reads wrong, because it sits next to the
     // charging IC.
-    static bool ts_started = false;
     static bool has_ts = false;
-    static TsSession ts_soc{}, ts_board{};
-    if (!ts_started) {
-      ts_started = true;
-      if (R_SUCCEEDED(tsInitialize())) {
-        has_ts = R_SUCCEEDED(tsOpenSession(&ts_soc, TsDeviceCode_LocationExternal)) &&
-                 R_SUCCEEDED(tsOpenSession(&ts_board, TsDeviceCode_LocationInternal));
-      }
-    }
+    static TsSession ts{};
     float degrees_soc = 0.0f, degrees_board = 0.0f;
-    if (has_ts) {
-      tsSessionGetTemperature(&ts_soc, &degrees_soc);
-      tsSessionGetTemperature(&ts_board, &degrees_board);
+    if (R_SUCCEEDED(tsInitialize())) {
+      if (R_SUCCEEDED(tsOpenSession(&ts, TsDeviceCode_LocationExternal))) {
+        tsSessionGetTemperature(&ts, &degrees_soc);
+        tsSessionClose(&ts);
+        if (R_SUCCEEDED(tsOpenSession(&ts, TsDeviceCode_LocationInternal))) {
+          tsSessionGetTemperature(&ts, &degrees_board);
+          tsSessionClose(&ts);
+          has_ts = true;
+        }
+        else has_ts = false;
+      }
+      else has_ts = false;
     }
     std::fprintf(f,
                  "     clocks: CPU %.1f MHz, GPU %.1f MHz, memory %.1f MHz%s | process cores %u "
