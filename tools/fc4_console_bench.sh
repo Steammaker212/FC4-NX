@@ -10,8 +10,16 @@ OUT=out/switch_runs/bench/$LABEL
 SW="C:/Python315/python.exe -I ../_tools/nx-autodev-0.9.0/src/nx-autodev-0.9.0/tools/swkit.py --console fc4"
 mkdir -p "$OUT"
 p() { $SW press "$@" >/dev/null; }
-close_game() { p HOME; sleep 2; p X; sleep 1.5; p A; sleep 3; }
+newest_crash() { $SW crashes --newest 1 | grep -o '"name": "[^"]*"'; }
+# After a crash the error dialog is up (the title still reported): A is its OK. HOME, X, A there would start the
+# game again from the HOME tile, and the new session would overwrite the crashed one's logs.
+close_game() {
+  if [ "$(newest_crash)" != "$CRASH0" ]; then p A; sleep 3; CRASHED=1
+  elif $SW info | grep -q '"title_id"'; then p HOME; sleep 2; p X; sleep 1.5; p A; sleep 3; fi
+}
+CRASH0=$(newest_crash)
 close_game
+CRASH0=$(newest_crash)
 $SW put "$TOML" switch/fc4-nx/katamari.toml >/dev/null
 cp "$TOML" "$OUT/katamari.toml"
 sh tools/fc4_console_launch.sh "$OUT" >/dev/null
@@ -20,8 +28,9 @@ sleep 50; $SW shot "$OUT/g0.jpg" >/dev/null   # in the world
 sleep 20; $SW shot "$OUT/g1.jpg" >/dev/null
 for i in 1 2 3 4 5 6; do $SW stick RIGHT 20000 0 --ms 4000 >/dev/null; done
 $SW shot "$OUT/g2.jpg" >/dev/null
-close_game
-for f in fc4.log logs/rex/rex_profile.log logs/rex/rex_stderr.log; do
+CRASHED=0; close_game
+[ $CRASHED = 1 ] && { echo "CRASHED"; $SW crashes --newest 1 --fetch "$OUT" >/dev/null; }
+for f in fc4.log deko3d.log logs/rex/rex_profile.log logs/rex/rex_stderr.log; do
   $SW get "switch/fc4-nx/$f" "$OUT/$(basename $f)" >/dev/null || true
 done
 echo "== $LABEL"
