@@ -80,6 +80,27 @@ REXCVAR_DEFINE_BOOL(banjo_wait_absolute_timeouts, false, "Kernel",
                     "A guest wait with an absolute timeout waits until that time by the guest clock (off: it times out "
                     "at once, as before)");
 
+// fc4-nx (2026-12-21): Far Cry 4's main thread polls its locks (a wait with a zero timeout, then the full wait):
+// 8 % of its time at CPU 1428 was the yield after a poll that found nothing, and on Horizon that yield hands the core
+// to the other game thread there until it blocks. A lone poll returns at once; a poll again within 50 us of the last
+// one (a polling loop) still yields, so a loop never keeps the core from the thread it waits for.
+REXCVAR_DEFINE_BOOL(wait_lone_poll_no_yield, false, "Kernel",
+                    "A single-object poll (zero timeout) that finds nothing yields only when it repeats within 50 us "
+                    "(a polling loop); a lone poll returns at once. Off: every poll that finds nothing yields, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+namespace {
+bool PollYields() {
+  static const bool lone_no_yield = REXCVAR_GET(wait_lone_poll_no_yield);
+  if (!lone_no_yield)
+    return true;
+  thread_local std::chrono::steady_clock::time_point previous{};
+  const auto now = std::chrono::steady_clock::now();
+  const bool loop = now - previous < std::chrono::microseconds(50);
+  previous = now;
+  return loop;
+}
+}  // namespace
+
 // Port 167 (from fnxf_xiii, its notes of 2026-10-22 and 10-25): wait_registry.h WaitGuestCallers.
 void rex::system::waitreg::WaitGuestCallers(uint32_t out[5]) {
   for (int i = 0; i < 5; ++i)
@@ -327,7 +348,8 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
       return X_STATUS_USER_APC;
     case rex::thread::WaitResult::kTimeout:
       if (poll) REX_SYS_CENSUS(rex::syscount::kCensusWaitPollTimeout, 1);
-      rex::thread::MaybeYield();
+      if (!poll || PollYields())  // fc4-nx: wait_lone_poll_no_yield
+        rex::thread::MaybeYield();
       return X_STATUS_TIMEOUT;
     default:
     case rex::thread::WaitResult::kAbandoned:
