@@ -978,7 +978,7 @@ void ReportUnguarded(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounte
       has_clkrst = true;
       for (unsigned i = 0; i < 3; ++i) {
         static ClkrstSession session{};
-        if (R_SUCCEEDED(clkrstOpenSession(&session, modules[i], 3)) {
+        if (R_SUCCEEDED(clkrstOpenSession(&session, modules[i], 3))) {  // fc4-nx: the base's ')' was missing
           clkrstGetClockRate(&session, &hz[i]);
           clkrstCloseSession(&session);
         }
@@ -1013,6 +1013,7 @@ void ReportUnguarded(u64 elapsed_ticks, u64 tick_freq, u64 counters_last[kCounte
         else has_ts = false;
       }
       else has_ts = false;
+      tsExit();  // fc4-nx: the service too, as clkrstExit above (each tsInitialize adds a reference)
     }
     std::fprintf(f,
                  "     clocks: CPU %.1f MHz, GPU %.1f MHz, memory %.1f MHz%s | process cores %u "
