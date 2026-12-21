@@ -54,6 +54,18 @@ REXCVAR_DEFINE_INT32(sa2_diag_swap_hold_every_s, 0, "SA2/Diagnostics",
 
 // The native renderer's relaxed vsync key (src/me/me_native_system.cpp), the player's setting.
 extern ::sa2::enh::Enhancement g_vsync_relaxed;
+// fc4-nx (2026-12-21, the console bench): FC4 has no sa2 enhancement toggle (fc4_sa2_shim.h, always off), so a frame a
+// little late (over 33 ms at the game's interval TWO) waited for the next 60 Hz refresh: 50 ms, a 20 fps frame. At
+// CPU 1785 / GPU 768 the game plateaued at 23-26 fps with the GPU and CPU clocks no longer mattering. On: a late
+// frame goes at once (relaxed vsync); the display still flips at its refresh. FC4's speed follows its own clock.
+REXCVAR_DEFINE_BOOL(fc4_vsync_relaxed, true, "SA2",
+                    "A frame later than the game's presentation interval is released at once instead of at the next 60 Hz "
+                    "refresh (relaxed vsync: e.g. 25 fps instead of a fall to 20). false: fixed vsync, as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+static bool VsyncRelaxed() {
+  static const bool on = g_vsync_relaxed.active || REXCVAR_GET(fc4_vsync_relaxed);
+  return on;
+}
 
 namespace sa2::renut {
 
@@ -181,7 +193,7 @@ void PaceSwap(uint32_t device_va) {
   // this clock's 60 Hz grid, which drifts against the display's. A late frame goes at once (as relaxed vsync); fixed
   // vsync (sa2_vsync_relaxed off) and an unknown refresh (the PC, the first frames) keep the grid below.
   ::banjo::display_sync::Start();
-  if (g_started && refreshes && g_vsync_relaxed.active) {
+  if (g_started && refreshes && VsyncRelaxed()) {
     const auto period = kRefresh * refreshes;
     const uint64_t now_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count());
     const uint64_t period_ns = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(period).count());
@@ -220,7 +232,7 @@ void PaceSwap(uint32_t device_va) {
     NoteRelease(now, Clock::now(), false);
     return;
   }
-  if (g_vsync_relaxed.active) {
+  if (VsyncRelaxed()) {
     // Late: at once. A little late (under half a refresh: the host's scheduling), the grid is kept; more, the next
     // frame is due a period after this one.
     g_due = now - g_due < kRefresh / 2 ? g_due + period : now + period;
