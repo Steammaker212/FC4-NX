@@ -605,11 +605,22 @@ void InitLogging(const LogConfig& config) {
                                            static_cast<size_t>(REXCVAR_GET(log_file_writer_buffer_kb)) * 1024);
       sink = g_file_writer;
     }
-    if (!sink)
-      sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(resolved_path, max_size, max_files, false);
-    sink->set_level(spdlog::level::trace);
-    sink->set_pattern(config.file_pattern);
-    g_file_sink = sink;
+    // fc4-nx (2026-12-21): a log file that cannot be opened (the console's next launch while the crashed process still
+    // held it) made spdlog throw, and that first exception's unwind through the 200 MB image never finished: a black
+    // screen at start. Probed without exceptions first; the game then runs without the file log.
+    if (!sink) {
+      if (std::FILE* probe = std::fopen(resolved_path.c_str(), "ab")) {
+        std::fclose(probe);
+        sink = std::make_shared<spdlog::sinks::rotating_file_sink_mt>(resolved_path, max_size, max_files, false);
+      } else {
+        std::fprintf(stderr, "[log] cannot open %s: running without the file log\n", resolved_path.c_str());
+      }
+    }
+    if (sink) {
+      sink->set_level(spdlog::level::trace);
+      sink->set_pattern(config.file_pattern);
+      g_file_sink = sink;
+    }
   }
 
   g_extra_sinks = config.extra_sinks;
