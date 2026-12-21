@@ -245,7 +245,9 @@ public:
         if (banjo::EnhancementActive(banjo::EnhancementGroup::kNonCpu, REXCVAR_GET(banjo_gpu_boost))) {
             // fc4-nx (2026-11-12, hw27): with fc4_clock_mem_mhz above the handheld 1331 the memory may rise: hw27's
             // watchdog lowered sys-clk's 1600 three times before giving up.
-            RexSwitchApmAllowRam1600(REXCVAR_GET(fc4_clock_mem_mhz) > 1331);
+            // 2026-12-20: 0 (stock, the player's own sys-clk decides) too: the watchdog lowered a memory clock the
+            // player raised in sys-clk's overlay.
+            RexSwitchApmAllowRam1600(REXCVAR_GET(fc4_clock_mem_mhz) == 0 || REXCVAR_GET(fc4_clock_mem_mhz) > 1331);
             RexSwitchApmRequestGpuMhz(460);
             // Port 395 (Gears-NX, 2026-11-27): on a thread of its own (switch_apm_on_thread): its StillMemoryDuring poll
             // held the start about 1.5 s before the window was made. Joined at OnShutdown (std::thread::detach throws
