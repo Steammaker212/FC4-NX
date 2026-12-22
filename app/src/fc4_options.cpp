@@ -50,7 +50,7 @@ namespace fc4 {
 namespace {
 
 constexpr uint32_t kFirstId = 900;         // our rows' ids; the game's end at 99
-constexpr const char* kTileName = "SWITCH NX SETTINGS";
+constexpr const char* kTileName = "FAR CRY 4 NX";
 
 bool IsCredit(const Option& o) { return !*o.key; }
 
@@ -149,7 +149,7 @@ const std::vector<Option>& Options() {
       {"input_stick_deadzone", "Stick Dead Zone", "Raise it if a stick drifts.",
        {{"DEFAULT", "0"}, {"5 %", "5"}, {"10 %", "10"}, {"15 %", "15"}, {"20 %", "20"}}, 0},
       {"", "Port By",  // (two names: the screen shows no list of one)
-       "Far Cry 4 for Nintendo Switch by Steammaker212 (Discord: Steam_DuB). Built on reNut Ultimate by "
+       "Far Cry 4 NX, the Nintendo Switch port, by Steammaker212 (Discord: Steam_DuB). Built on reNut Ultimate by "
        "ChanseyIsTheBest, reNut's renderer by masterspike52 and ReXGlue by Tom Clay.",
        {{"Steam_DuB", ""}, {"Steammaker212", ""}}, 0},
   };

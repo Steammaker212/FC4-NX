@@ -95,6 +95,7 @@ int g_attempts = 0;
 bool g_applied = false;             // we are forcing the clocks of a mode that is not the real one
 bool g_applied_docked = false;   // and in which direction (true docked, false handheld)
 bool g_set[kModules] = {false, false, false};  // which modules WE have changed
+uint32_t g_before[kModules] = {0, 0, 0};  // fc4-nx (2026-12-22): the player's own overrides then, put back on release
 std::atomic<int> g_enabled{0};  // off by default: this raises the clocks, which must be requested explicitly
 
 Result RequestProfiles(uint64_t tid, ProfilesList* output) {
@@ -175,6 +176,21 @@ void DumpContext() {
 Result PutOverride(uint32_t shader_module, uint32_t hz) {
   const ArgsOverride args{shader_module, hz};
   return serviceDispatchIn(&g_service, kOrderOverride, args);
+}
+
+/*
+ * fc4-nx (2026-12-22): a module's override as it is now (the overlay's "temporary overrides"), 0 for none. sys-clk's
+ * SysClkContext, API 4: enabled u8, title u64 at 8, profile at 16, then per module the clock chosen (20), the real one (32)
+ * and the override (44).
+ */
+uint32_t OverrideNow(unsigned module) {
+  uint32_t version = 0;
+  unsigned char context[56] = {};
+  if (R_FAILED(RequestVersionApi(&version)) || version != 4 || R_FAILED(RequestContextFor<56>(context)))
+    return 0;
+  uint32_t hz = 0;
+  std::memcpy(&hz, context + 44 + 4 * module, sizeof(hz));
+  return hz >= 100000000u && hz <= 4000000000u ? hz : 0;
 }
 
 /*
@@ -354,7 +370,7 @@ void Drop() {
   for (unsigned m = 0; m < kModules; ++m) {
     // Only what we set is released: a clock forced by hand from the overlay is not cleared.
     if (g_set[m]) {
-      PutOverride(m, 0);
+      PutOverride(m, g_before[m]);
       g_set[m] = false;
       any = true;
     }
@@ -426,19 +442,23 @@ void Force(uint32_t cpu_mhz, uint32_t gpu_mhz, uint32_t mem_mhz) {
   Result rc[kModules] = {0, 0, 0};
   for (unsigned m = 0; m < kModules; ++m) {
     if (hz[m]) {
+      if (!g_set[m]) {
+        g_before[m] = OverrideNow(m);
+      }
       rc[m] = PutOverride(m, hz[m]);
       if (R_SUCCEEDED(rc[m])) {
         g_set[m] = true;
       }
     } else if (g_set[m]) {
-      rc[m] = PutOverride(m, 0);
+      rc[m] = PutOverride(m, g_before[m]);
       g_set[m] = false;
     }
   }
   std::fprintf(stderr,
                "[clocks] fc4_clock_*: CPU %u MHz (0x%X), GPU %u MHz (0x%X), memory %u MHz (0x%X) held by sys-clk until "
-               "exit (0 = the system's)\n",
-               cpu_mhz, unsigned(rc[0]), gpu_mhz, unsigned(rc[1]), mem_mhz, unsigned(rc[2]));
+               "exit (0 = the system's); overrides before: %u / %u / %u kHz\n",
+               cpu_mhz, unsigned(rc[0]), gpu_mhz, unsigned(rc[1]), mem_mhz, unsigned(rc[2]), g_before[0] / 1000u,
+               g_before[1] / 1000u, g_before[2] / 1000u);
 }
 
 }  // namespace rex::ui::switch_sysclk

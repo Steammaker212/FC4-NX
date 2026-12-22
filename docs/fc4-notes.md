@@ -1933,6 +1933,23 @@ the default settings on the base on as they are tuned for accuracy and performan
   (more than twice the header's size is refused). kViewShapeMask is without the scale now. Checked: six heights from the
   pause menu, eight views each.
 
+## The logo videos at the start (2026-12-22, app/src/fc4_boot.cpp)
+- Stock 1020 / 460.8 / 1331, fps per 10 s: 20.6 / 28.8 / 24.6 before, 29.7 / 30.0 / 29.6 now (development build, log_level
+  "warn"; with "info" the first logo loses about 2, the log is written by the game's own threads).
+- The frame job (a "Core_0" worker) waits for the renderer's job (a "Core_1" worker, sub_828ACDE8). That one decoded the
+  Bink 2 picture (up to 27 ms) and resolved the materials that load in the same seconds.
+- Bink: the .bik files are KB2, 2 slices at 720p. sub_840BF350(bink, flags) decodes slices [flags & 15, + flags >> 4 & 15),
+  0x100 begins the frame (sub_840BF1D0), 0x200 ends it; the claim counter is at bink + 320, the slices' number at + 324.
+  fc4_bink_helpers threads take slices. When a frame is late the game decodes two pictures in it, so it fell behind fast.
+- Material parameters: sub_827BD528 looked for every parameter in all 177 shader parameter layouts (list at 8423AFD8):
+  168,000 calls of 18 us in 8 s. One index (fc4_parameter_index) finds them; checked on the console against the search:
+  163,840 calls, 436,018 found, none different. It serves the materials that stream in during play too.
+- GDB cannot watch the start: the runtime maps guest memory from its fault handler and the stub stops at every fault for
+  ever. The port's sampler (switch_profile_stacks) and prototype_kernel_wait_census do; put the keys above the toml's
+  first [table].
+- fc4_clock_*_mhz = 1020 / 460 / 1331 holds stock clocks for a bench whatever the player's overlay says; the overrides
+  found are put back on release.
+
 ## Village at stock clocks (2026-12-22; CPU 1020, GPU 460, memory 1331)
 - PGO + LTO trained on the user's own play: 17.6 and 17.8 fps, the build before 17.8. No gain.
 - The threads of cores 0-2 use 281 % of 300 %: about 157 ms of CPU a frame there, 30 fps allows 100.
