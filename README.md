@@ -1,6 +1,24 @@
-<p align="center"><img src="app/icon/icon.png" width="128" alt=""></p>
+<p align="center">
+  <img src="docs/art/banner.jpg" alt="Far Cry 4 NX" width="100%">
+</p>
 
-# fc4-nx
+<h1 align="center">Far Cry 4 NX</h1>
+
+<p align="center">
+  <b>Far Cry 4 running natively on the Nintendo Switch.</b><br>
+  <a href="#how-to-install-switch">Install</a> ·
+  <a href="#status">Status</a> ·
+  <a href="#settings">Settings</a> ·
+  <a href="#building">Building</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
+
+| | |
+|:---:|:---:|
+| ![The first village](docs/art/shot-village.jpg) | ![On the road](docs/art/shot-road.jpg) |
+| ![Driving](docs/art/shot-driving.jpg) | ![The port's page in the game's own menu](docs/art/shot-menu.jpg) |
+
+<p align="center"><sub>Captured on a Switch in handheld mode.</sub></p>
 
 A native Nintendo Switch port of the Xbox 360 version of **Far Cry 4** (title `555308CA`). Not an emulator: the
 PowerPC code of `game.xex` is translated to C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk) and compiled for
@@ -13,8 +31,8 @@ own copy of the game.
 **In-game on the console, work in progress.** Runs on an Atmosphère Switch as a homebrew NRO and on PC (Windows,
 D3D12).
 
-- The 3D image renders at 540p handheld / 648p docked, upscaled with an FSR 1-style filter, with the HUD at 720p.
-- Gameplay runs at roughly 15-20 fps; a stable 30 is the goal.
+- The 3D image renders at 720p, handheld and docked, or lower if you choose so in the game's menu.
+- At the Switch's stock clocks gameplay runs at about 16 to 22 fps, menus and videos at 30. A stable 30 is the goal.
 - Known problems: dark water surfaces, frame rate below 30.
 
 [docs/fc4-notes.md](docs/fc4-notes.md) has what has been found and decided (newest sections at the end); its
@@ -51,6 +69,11 @@ sdmc:/switch/fc4-nx/
   deko3d_shaders.bin    compiled shaders (written while you play)
 ```
 
+## Settings
+The pause menu and the title's Game Profile page have a tile of their own, **FAR CRY 4 NX**: 3D resolution (540p to 720p),
+upscaling, field of view, anti-aliasing, shadows, frame rate limit and counter, swapped A/B and X/Y, gyro aiming with its
+sensitivity, and an optional clock boost (needs sys-clk). They are saved in `katamari.toml`.
+
 ## Building
 
 [docs/building.md](docs/building.md): the game, code generation, the PC build, the shaders, the Switch build and a
@@ -76,3 +99,6 @@ Credits: ReXGlue (Tom Clay, on Xenia's work), reNut's renderer (masterspike52; r
 these ports), [katamari-nx](https://github.com/ChanseyIsTheBest/katamari-nx) (this port started from its files),
 renut-nx, sa2-nx (ChanseyIsTheBest), nfsmw-nx (StevensND), NetherSX2_nx, plume, deko3d and uam (fincs), devkitPro and
 libnx. Far Cry is a trademark of Ubisoft; no affiliation with Ubisoft, Microsoft or Nintendo.
+
+The banner (`docs/art/`) is made from Ubisoft's Far Cry 4 artwork and logo. That artwork and the game shown in the
+screenshots belong to Ubisoft and are not covered by this repository's licence.
