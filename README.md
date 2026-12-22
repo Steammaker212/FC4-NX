@@ -1,4 +1,16 @@
-# fc4-nx — Far Cry 4 (Xbox 360) on the Nintendo Switch (work in progress)
+<p align="center">
+  <img src="docs/art/banner.jpg" alt="Far Cry 4 NX" width="100%">
+</p>
+
+<h1 align="center">Far Cry 4 NX</h1>
+
+<p align="center"><b>Far Cry 4 (Xbox 360) running natively on the Nintendo Switch. Work in progress.</b></p>
+
+| | |
+|:---:|:---:|
+| ![The first village](docs/art/shot-village.jpg) | ![On the road](docs/art/shot-road.jpg) |
+
+<p align="center"><sub>Captured on a Switch in handheld mode, development build.</sub></p>
 
 A static recompilation port of the Xbox 360 version of **Far Cry 4** (title `555308CA`) to the Switch, drawing with
 deko3d. Not an emulator: the PowerPC code of `game.xex` is translated to C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk)
@@ -43,3 +55,6 @@ ports), katamari-nx, renut-nx, sa2-nx (ChanseyIsTheBest), nfsmw-nx (StevensND), 
 (fincs), devkitPro and libnx. GPL-3.0 like the ports it builds on; the SDK keeps BSD-3-Clause
 ([THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)). Far Cry is a trademark of Ubisoft; no affiliation with Ubisoft,
 Microsoft or Nintendo.
+
+The banner (`docs/art/`) is made from Ubisoft's Far Cry 4 artwork and logo. That artwork and the game shown in the
+screenshots belong to Ubisoft and are not covered by this repository's licence.
