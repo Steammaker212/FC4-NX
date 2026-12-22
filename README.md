@@ -25,6 +25,21 @@ has been found and decided (newest sections at the end), and its "Feasibility" s
 Started from [katamari-nx](https://github.com/ChanseyIsTheBest/katamari-nx) (files, not history), with the method of
 [renut-nx](https://github.com/ChanseyIsTheBest/renut-nx)'s `docs/` and [sa2-nx](https://github.com/ChanseyIsTheBest/sa2-nx).
 
+## Made by
+<table>
+<tr>
+<td align="center" width="170">
+<a href="https://github.com/Steammaker212"><img src="https://github.com/Steammaker212.png?size=240" width="120" alt="Steammaker212"></a><br>
+<b><a href="https://github.com/Steammaker212">Steammaker212</a></b>
+</td>
+<td>
+<b>Creator and maintainer of Far Cry 4 NX.</b><br>
+Started the port, runs and tests it on real hardware, and decides where it goes.<br><br>
+Discord: <a href="https://discord.com/users/607507348323434496"><b>Steam_DuB</b></a>
+</td>
+</tr>
+</table>
+
 ## You need
 
 Your own Far Cry 4 disc image. Nothing from the game is in this repository; `app/assets` points at your extracted copy
