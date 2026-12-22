@@ -588,6 +588,22 @@ RenderScale ResolutionScale() {
   return g_resolution_scale;
 }
 
+// Whole host pixels at every 16:9 size the game uses.
+static int32_t SnapHeight(int32_t want) { return std::clamp((std::clamp(want, 360, 1080) + 4) / 9 * 9, 360, 1080); }
+
+// fc4-nx (2026-12-22): a fixed height is the key's as it is now, not as it was at start, so the game menu changes the 3D
+// resolution of the running game (CodeForHeightLocked takes any height, as dynamic resolution's steps do).
+static int32_t LiveHeight(bool docked, int32_t want) {
+  static int32_t last[2] = {0, 0};
+  const int32_t h = SnapHeight(want);
+  if (last[docked] != h) {
+    if (last[docked])
+      RGPU_INFO("[renut] 3D height, {} mode: {} lines (was {})", docked ? "docked" : "handheld", h, last[docked]);
+    last[docked] = h;
+  }
+  return h;
+}
+
 void LatchResolutionScaleLocked() {
   LatchGraphicsOptionsLocked();
   const std::string resolution = REXCVAR_GET(renut_resolution);
@@ -629,7 +645,7 @@ void LatchResolutionScaleLocked() {
       bool dynamic[2];  // banjo-nx (2026-10-28): banjo_renut_dynamic_resolution's range for [handheld, docked]
     } heights = [] {
       auto pick = [](int32_t want, const char *name) {
-        const int32_t h = std::clamp((std::clamp(want, 360, 1080) + 4) / 9 * 9, 360, 1080);
+        const int32_t h = SnapHeight(want);
         if (h != want)
           RGPU_INFO("banjo_renut_render_height_{} = {}: {} (a multiple of 9 from 360 to 1080)", name, want, h);
         return h;
@@ -720,7 +736,7 @@ void LatchResolutionScaleLocked() {
     }
     ++g_latches;
     const int32_t chosen = count ? g_dynamic_steps[mode][std::clamp(g_dynamic_step.load(), 0, count - 1)]
-                                 : (docked ? heights.docked : heights.handheld);
+                                 : LiveHeight(docked, render);
 #if defined(PLUME_DEKO3D)
     render_scale = CodeForHeightLocked(chosen);  // banjo-nx (2026-10-28, night_gpu5): the steps take turns on codes 4 and 6
 #else
@@ -729,7 +745,6 @@ void LatchResolutionScaleLocked() {
                    : chosen == 1080 ? RenderScale{2}
                                     : RenderScale{docked ? RenderScale::kDockedCode : RenderScale::kHandheldCode};
 #endif
-    (void)render;
     g_frames_without_composite = g_composite_seen ? 0 : std::min(g_frames_without_composite + 1, kMenuFrames);
     g_composite_seen = false;
     ui = display_scale;
@@ -1900,6 +1915,22 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
   } else if (!slot) {
     slot = std::make_unique<HostSurface>();
     slot->guest_va = surface_va;
+  }
+  // fc4-nx (2026-12-22): the size this view has grown to at the other scales, too. FC4 binds headers smaller than what it
+  // draws; the target of a 3D resolution changed in play started at the header's size again and nothing grew it (the
+  // whole picture but its top 32 lines black).
+  for (uint64_t code = 0; code < RenderScale::kCount; ++code) {
+    const auto twin = g_targets.find((key & ~(uint64_t(7) << 29)) | code << 29);
+    if (code != scale.code && twin != g_targets.end() && twin->second && twin->second->texture &&
+        (twin->second->width > min_width || twin->second->height > min_height)) {
+      static uint32_t logged = 0;
+      if (logged++ < 32)
+        RGPU_INFO("[renut] target of surface {:08X} at {:.3g}x: {}x{} made {}x{}, as at {:.3g}x", surface_va,
+                  scale.Factor(), min_width, min_height, std::max(min_width, twin->second->width),
+                  std::max(min_height, twin->second->height), twin->second->scale.Factor());
+      min_width = std::max(min_width, twin->second->width);
+      min_height = std::max(min_height, twin->second->height);
+    }
   }
   ++g_surface_epoch;
   slot->tiled = tiled;

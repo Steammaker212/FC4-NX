@@ -173,6 +173,16 @@ REXCVAR_DEFINE_BOOL(input_right_stick_throttle, false, "Input",
 // renut-ultimate (2026-11-20, port 195): S4ep1-nx's of 2026-11-15 (github.com/FurryLilManChild/S4ep1-nx, GPL-3.0). The
 // driver passes the sticks through raw and the game applies its own dead zone; this adds one on top for worn sticks that
 // drift. Radial, rescaled so full tilt stays full. Read live. 0 (the default): the game's own only, as before.
+// fc4-nx (2026-12-22, the user's request): after the maps, so they hold for any map. Applied at once.
+REXCVAR_DEFINE_BOOL(input_swap_ab, false, "Input", "The Xbox A and B buttons exchanged");
+REXCVAR_DEFINE_BOOL(input_swap_xy, false, "Input", "The Xbox X and Y buttons exchanged");
+REXCVAR_DEFINE_INT32(input_gyro_aim, 0, "Input",
+                     "Player 1's motion sensor turns the view, as the right stick does: 0 off, 1 while the left trigger is "
+                     "held (aiming), 2 always. A pair of Joy-Cons uses the right one. Applied at once")
+    .range(0, 2);
+REXCVAR_DEFINE_INT32(input_gyro_sensitivity, 5, "Input",
+                     "input_gyro_aim: 1 to 10. The whole right stick is reached at 1.2 / this many turns a second")
+    .range(1, 10);
 REXCVAR_DEFINE_INT32(input_stick_deadzone, 0, "Input",
                      "The Switch's controllers: an extra stick dead zone in percent of full tilt (0 = none, the "
                      "game's own only; 10 or 20 for drifting sticks). Radial, rescaled so full tilt stays full")
@@ -495,6 +505,74 @@ enum class RepeatState {
 
 int16_t ClampStickAxis(s32 value) {
   return static_cast<int16_t>(std::clamp<s32>(value, INT16_MIN, INT16_MAX));
+}
+
+// fc4-nx (2026-12-22, input_gyro_aim): the motion sensor's turn as a push of the right stick, in the stick's units.
+// Turning is around the vertical, whatever the grip (the accelerometer gives it), looking up and down around the
+// controller's own left-right axis. The push starts past the game's dead zone, so a small turn is not lost in it.
+bool GyroStick(HidNpadIdType id, uint32_t styles, bool wanted, float& out_x, float& out_y) {
+  static HidSixAxisSensorHandle handle;
+  static HidNpadIdType started_id;
+  static uint32_t started_style = 0;  // 0: no sensor runs
+  uint32_t style = 0;
+  for (uint32_t s : {uint32_t(HidNpadStyleTag_NpadHandheld), uint32_t(HidNpadStyleTag_NpadFullKey),
+                     uint32_t(HidNpadStyleTag_NpadJoyDual)})
+    if (!style && (styles & s))
+      style = s;
+  if (!style)
+    return false;
+  const bool on = REXCVAR_GET(input_gyro_aim) != 0;
+  if (started_style && (!on || started_style != style || started_id != id)) {
+    if (on && started_id != id && !wanted)
+      return false;  // the other controller of player 1 keeps the sensor until this one asks for it
+    hidStopSixAxisSensor(handle);
+    started_style = 0;
+  }
+  if (!on)
+    return false;
+  if (!started_style) {
+    HidSixAxisSensorHandle handles[2] = {};
+    const int count = style == HidNpadStyleTag_NpadJoyDual ? 2 : 1;
+    Result rc = hidGetSixAxisSensorHandles(handles, count, id, static_cast<HidNpadStyleTag>(style));
+    if (R_SUCCEEDED(rc))
+      rc = hidStartSixAxisSensor(handles[count - 1]);
+    if (R_FAILED(rc)) {
+      static bool logged = false;
+      if (!logged)
+        REXLOG_WARN("input: no motion sensor on npad {} (style 0x{:X}): 0x{:X}", unsigned(id), style, unsigned(rc));
+      logged = true;
+      return false;
+    }
+    handle = handles[count - 1];
+    started_id = id;
+    started_style = style;
+  }
+  HidSixAxisSensorState state = {};
+  if (!hidGetSixAxisSensorStates(handle, &state, 1))
+    return false;
+  const HidVector& a = state.acceleration;
+  const HidVector& w = state.angular_velocity;  // turns a second
+  static uint32_t samples = 0;
+  if (++samples == 200)  // once, past the sensor's start
+    REXLOG_INFO("input: motion sensor on npad {}: acceleration {:.2f} {:.2f} {:.2f}, turning {:.3f} {:.3f} {:.3f}",
+                unsigned(id), a.x, a.y, a.z, w.x, w.y, w.z);
+  if (!wanted)
+    return false;
+  const float g = std::sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
+  if (g < 0.3f)
+    return false;
+  // At rest the accelerometer points down (0, 0, -1 with the face up): up is its opposite.
+  const float yaw = -(w.x * a.x + w.y * a.y + w.z * a.z) / g;
+  const float x = -yaw, y = w.x;
+  const float speed = std::sqrt(x * x + y * y);
+  if (speed < 0.004f)  // the hand's own shaking, about 1.5 degrees a second
+    return false;
+  constexpr float kFull = 32767.0f, kDeadZone = 7000.0f;
+  const float full_speed = 1.2f / float(REXCVAR_GET(input_gyro_sensitivity));
+  const float push = kDeadZone + (kFull - kDeadZone) * std::min(1.0f, speed / full_speed);
+  out_x = push * x / speed;
+  out_y = push * y / speed;
+  return true;
 }
 
 // Check if the analog inputs exceed their thresholds to become a button press
@@ -1390,6 +1468,14 @@ void SwitchInputDriver::Poll(size_t index) {
       buttons |= uint16_t(1u << i);
     }
   }
+  auto swap_bits = [&buttons](uint16_t a, uint16_t b) {
+    const bool had_a = buttons & a, had_b = buttons & b;
+    buttons = uint16_t((buttons & ~(a | b)) | (had_a ? b : 0) | (had_b ? a : 0));
+  };
+  if (REXCVAR_GET(input_swap_ab))
+    swap_bits(X_INPUT_GAMEPAD_A, X_INPUT_GAMEPAD_B);
+  if (REXCVAR_GET(input_swap_xy))
+    swap_bits(X_INPUT_GAMEPAD_X, X_INPUT_GAMEPAD_Y);
   gamepad.buttons = buttons;
   // ZL and ZR are digital.
   gamepad.left_trigger = (held & table.left_trigger) ? 0xFF : 0;
@@ -1414,6 +1500,13 @@ void SwitchInputDriver::Poll(size_t index) {
   gamepad.thumb_ly = ClampStickAxis(left.y);
   gamepad.thumb_rx = ClampStickAxis(right.x);
   gamepad.thumb_ry = ClampStickAxis(right.y);
+  if (const int32_t mode = REXCVAR_GET(input_gyro_aim); slot.ordinal == 0) {
+    float x = 0.0f, y = 0.0f;
+    if (GyroStick(slot.npad_id, padGetStyleSet(&slot.pad), mode == 2 || (mode == 1 && gamepad.left_trigger), x, y)) {
+      gamepad.thumb_rx = ClampStickAxis(s32(right.x + x));
+      gamepad.thumb_ry = ClampStickAxis(s32(right.y + y));
+    }
+  }
   // Port 540 (input_right_stick_throttle): the right stick's push to the right as RT (rex/input/
   // right_stick_throttle_rule.h: 0 to 255 from a 6 % dead zone, ZR's whole trigger kept); the game sees the right stick
   // centred. After the stick's own dead zone and swaps above, so a worn stick's rest position gives no throttle.

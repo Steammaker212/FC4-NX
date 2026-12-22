@@ -412,9 +412,10 @@ void Enable(bool enabled) {
  * clock) bring both under 33 ms. Nothing happens without sys-clk (or a fork) installed: the log says so.
  * fc4-nx (2026-11-12, hw26c, fc4_clock_mem_mhz): and the memory (module 2): at 720p the GPU's resolves, colour-to-depth
  * copies and full-screen passes are bandwidth-bound, and handheld leaves it at 1331.2 MHz (the docked 1600).
+ * fc4-nx (2026-12-22): may be called again while the game runs; a 0 gives back a clock held before.
  */
 void Force(uint32_t cpu_mhz, uint32_t gpu_mhz, uint32_t mem_mhz) {
-  if (!cpu_mhz && !gpu_mhz && !mem_mhz) {
+  if (!cpu_mhz && !gpu_mhz && !mem_mhz && !g_set[0] && !g_set[1] && !g_set[2]) {
     return;
   }
   if (!Open()) {
@@ -429,6 +430,9 @@ void Force(uint32_t cpu_mhz, uint32_t gpu_mhz, uint32_t mem_mhz) {
       if (R_SUCCEEDED(rc[m])) {
         g_set[m] = true;
       }
+    } else if (g_set[m]) {
+      rc[m] = PutOverride(m, 0);
+      g_set[m] = false;
     }
   }
   std::fprintf(stderr,

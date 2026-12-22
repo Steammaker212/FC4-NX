@@ -586,6 +586,8 @@ set(RENUT_SOURCES
     src/cpu/blur_microbench.cpp
     # katamari-nx (2026-11-01): diagnostic of the game state's stage fields (katamari_diag_game_state, off).
     src/cpu/katamari_stage_diag.cpp
+    src/fc4_options.cpp  # fc4-nx (2026-12-22): the port's rows in the game's own options screen
+    src/fc4_physics_step.cpp
     src/fc4_debug_watch.cpp
     src/fc4_switch_settings.cpp
     src/fc4_stack_report.cpp

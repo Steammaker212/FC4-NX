@@ -124,6 +124,8 @@ class GameMenuDialog : public rex::ui::ImGuiDialog {
 using GameMenuRowsHook = void (*)(std::vector<GameMenuDialog::Setting>& settings, int language_row,
                                   const std::string& file);
 void SetGameMenuRows(GameMenuRowsHook hook);
+// fc4-nx (2026-12-22): one key written to the player's file, as the menu writes its own (the value as the file has it).
+bool SaveSetting(const std::string& key, const std::string& toml);
 // The menu's own text (game_menu_text.h's MenuText ids: On, Off, System ...) in the menu's language.
 const char* GameMenuText(int id);
 // The Settings tab's rows as the menu makes them in a language row (game hook included), for a check without the UI.

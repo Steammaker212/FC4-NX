@@ -230,6 +230,8 @@ ImVec4 BackgroundBlack() {
 
 // ---- The player's file, key by key ----------------------------------------------------------------------------------
 
+std::filesystem::path g_settings_file;  // fc4-nx (2026-12-22): SaveSetting's
+
 struct FileEdit {
   std::string key;
   bool remove = false;
@@ -954,6 +956,7 @@ GameMenuDialog::GameMenuDialog(rex::ui::ImGuiDrawer* drawer, std::filesystem::pa
       config_path_(std::move(config_path)),
       runtime_(std::move(runtime)),
       immediate_drawer_(std::move(immediate_drawer)) {
+  g_settings_file = config_path_;
   rex::ui::RegisterBind("bind_game_menu", "F8", "Open or close the game menu (A+B+X+Y+L+R on the Switch)",
                         [this] { Toggle(); });
 }
@@ -1028,6 +1031,10 @@ void GameMenuDialog::Relabel() {
   copy(settings_, MakeSettings(config_path_.filename().string()));
   for (int p = 0; p < 4; ++p)
     copy(controls_[p], MakeControls(p));
+}
+
+bool SaveSetting(const std::string& key, const std::string& toml) {
+  return !g_settings_file.empty() && UpdateConfigFile(g_settings_file, {FileEdit{key, false, toml}});
 }
 
 void GameMenuDialog::LoadValues() {

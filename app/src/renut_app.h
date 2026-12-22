@@ -22,6 +22,7 @@
 #include "renut_engine/dlc_install.h"
 #include "profiler/profiler.h"
 #include "profiler/profiler_overlay.h"
+#include "fc4_options.h"  // fc4-nx (2026-12-22)
 #include "game_menu.h"  // blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R, F8)
 #include "me/me_native_system.h"
 // banjo-nx (2026-10-16): Renut's Direct3D-level renderer, the boot choice banjo_renderer = "renut"
@@ -173,6 +174,9 @@ public:
         fps_dialog_ = std::make_unique<FpsOverlayDialog>(drawer);
         fps_dialog_->fpsManager = &fpsManager;
         fpsManager.showFPS = REXCVAR_GET(banjo_show_fps);  // banjo-nx (2026-10-21)
+        rex::cvar::RegisterChangeCallback("banjo_show_fps", [this](std::string_view, std::string_view) {
+            fpsManager.showFPS = REXCVAR_GET(banjo_show_fps);  // fc4-nx (2026-12-22): the options' row
+        });
         fpsManager.GetCreateCounter("Shown");  // port 196 (S4ep1-nx's): made here, before the display thread ticks it
         drawer->AddDialog(fps_dialog_.get());
         drawer->AddDialog(new RenuLogOverlayDialog(drawer));
@@ -187,6 +191,7 @@ public:
         // fc4-nx (2026-12-20): no RegisterShaderPrepScreen with hw50's renderer (no deko3d ShaderPrep).
         // blur-nx (2026-11-18, the user's request): the game menu. Attached for good (its constructor adds it), it
         // asks for no ImGui frame while closed (WantsFrame), so the drawer builds none for it then.
+        fc4::InstallMenuRows();
         game_menu_ = std::make_unique<blur::GameMenuDialog>(drawer, config_path(), [this] { return runtime(); },
                                                             [this] { return immediate_drawer(); });
 #if !REX_PLATFORM_SWITCH
@@ -258,8 +263,7 @@ public:
                 RexSwitchApmApply();
         }
         // fc4-nx (2026-11-10): Far Cry 4's clocks held through sys-clk (fc4_clock_cpu_mhz / _gpu_mhz / _mem_mhz).
-        RexSwitchClocksForce(unsigned(REXCVAR_GET(fc4_clock_cpu_mhz)), unsigned(REXCVAR_GET(fc4_clock_gpu_mhz)),
-                             unsigned(REXCVAR_GET(fc4_clock_mem_mhz)));
+        fc4::ApplyClocks();
 #endif
 #if BANJO_RENUT_RENDERER
         if (banjo::renut_gpu::Active()) {
