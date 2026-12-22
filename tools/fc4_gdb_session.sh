@@ -12,6 +12,7 @@ cpu=${CLK%%/*}; rest=${CLK#*/}; gpu=${rest%%/*}; mem=${rest#*/}
 ORIG=out/sd-backup/sys-clk.config.ini
 { cat "$ORIG"; printf '\n; fc4-nx gdb session (temporary)\n[05E14C7C68D6E000]\n'
   for m in handheld handheld_charging; do printf '%s_cpu=%s\n%s_gpu=%s\n%s_mem=%s\n' $m $cpu $m $gpu $m $mem; done; } > "$D/sysclk.ini"
+trap '$SW put "$ORIG" config/sys-clk/config.ini >/dev/null' EXIT  # restored on a failure too
 $SW put "$D/sysclk.ini" config/sys-clk/config.ini >/dev/null
 $SW put "$TOML" switch/fc4-nx/katamari.toml >/dev/null
 sh tools/fc4_console_launch.sh "$D" >/dev/null
@@ -27,4 +28,3 @@ while read tid cpu name; do
   C:/Python315/python.exe -I tools/fc4_gdb_sample.py 192.168.50.201 "$PID" "$BASE" "$tid" "$N" "$D/t$tid.txt"
   echo "$tid $cpu% $name: $(wc -l < "$D/t$tid.txt") samples"
 done < "$D/threads.txt"
-$SW put "$ORIG" config/sys-clk/config.ini >/dev/null
