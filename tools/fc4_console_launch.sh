@@ -10,7 +10,12 @@ OUT=${1:-out/switch_runs/auto}
 mkdir -p "$OUT"
 p() { $SW press "$@" >/dev/null; }
 p HOME; sleep 2
-p X; sleep 1.5; p A; sleep 3          # close the running software (no-op on HOME without one)
+# Close the running software, if any (without one the A would start the first tile), and wait until it is gone.
+if $SW info | grep -q '"title_id": "0'; then
+  p X; sleep 1.5; p A
+  for i in $(seq 1 15); do sleep 1; $SW info | grep -q '"title_id": "0' || break; done
+  sleep 2
+fi
 p HOME; sleep 1                       # cursor back to the first tile
 $SW shot "$OUT/l_home.jpg" >/dev/null
 # Only ever start Far Cry 4: its tile found by its icon, and the title checked once something runs.

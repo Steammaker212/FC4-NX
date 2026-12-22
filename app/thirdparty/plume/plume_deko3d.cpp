@@ -704,13 +704,16 @@ namespace plume {
         const uint32_t alignment = dkImageLayoutGetAlignment(&layout);
         // sasrt-nx (2026-11-09, Deko3DSetDedicatedTargets; port 58): a render or depth target of 1 MB or more in its own chunk.
         const bool dedicated = render && size >= (uint64_t(1) << 20) && g_dedicatedTargets.load(std::memory_order_relaxed);
-        if (size > 0xFFFFFFFFull || !device->imageAlloc(uint32_t(size), alignment, alloc, dedicated)) {
+        bool mapped = false;
+        if (size > 0xFFFFFFFFull ||
+            !device->imageAlloc(uint32_t(size), alignment, alloc, dedicated, layout, image, mapped)) {
             g_memoryEmergency.store(true, std::memory_order_relaxed);  // sasrt-nx (2026-11-09 night; port 58)
             logf("texture %ux%ux%u format %d: no memory for %" PRIu64 " bytes", desc.width, desc.height, desc.depth,
                  int(desc.format), size);
             return;
         }
-        dkImageInitialize(&image, &layout, alloc.block, alloc.offset);
+        if (!mapped)
+            dkImageInitialize(&image, &layout, alloc.block, alloc.offset);
         g_deko3dStats.imageBytes += alloc.size;
         valid = true;
     }
@@ -1013,13 +1016,15 @@ namespace plume {
         out.released = g_targetCacheReleased.load(std::memory_order_relaxed);
     }
 
-    void Deko3DDevice::cacheTargetBlockLocked(DkMemBlock block, uint32_t size) {
+    void Deko3DDevice::cacheTargetBlockLocked(const Chunk &c) {
+        const DkMemBlock block = c.block;
+        const uint32_t size = c.size;
         const uint64_t cap = g_targetCacheCap.load(std::memory_order_relaxed);
         if (!cap || size > cap) {
             destroyBlock(block);
             return;
         }
-        targetCache.push_back({block, size});
+        targetCache.push_back({block, size, c.layout, c.image});
         targetCacheBytes += size;
         g_targetCacheKept.fetch_add(1, std::memory_order_relaxed);
         // over the cap: the oldest go
@@ -1037,22 +1042,27 @@ namespace plume {
         g_targetCacheBlocks.store(uint32_t(targetCache.size()), std::memory_order_relaxed);
     }
 
-    DkMemBlock Deko3DDevice::takeCachedTargetBlockLocked(uint32_t size, uint32_t &blockSize) {
+    Deko3DDevice::CachedBlock Deko3DDevice::takeCachedTargetBlockLocked(uint32_t size, const DkImageLayout &layout) {
         if (targetCache.empty()) {
             g_targetCacheMisses.fetch_add(1, std::memory_order_relaxed);
-            return nullptr;
+            return {};
         }
+        // fc4-nx (2026-12-22): one whose last target had this layout (its image is ready), else
         // the smallest block of the size or up to an eighth bigger
         const uint64_t most = uint64_t(size) + size / 8;
         size_t best = SIZE_MAX;
         for (size_t i = 0; i < targetCache.size(); i++) {
             const uint32_t s = targetCache[i].size;
+            if (s >= size && std::memcmp(&targetCache[i].layout, &layout, sizeof(layout)) == 0) {
+                best = i;
+                break;
+            }
             if (s >= size && s <= most && (best == SIZE_MAX || s < targetCache[best].size))
                 best = i;
         }
         if (best == SIZE_MAX) {
             g_targetCacheMisses.fetch_add(1, std::memory_order_relaxed);
-            return nullptr;
+            return {};
         }
         const CachedBlock taken = targetCache[best];
         targetCache.erase(targetCache.begin() + best);
@@ -1060,8 +1070,7 @@ namespace plume {
         g_targetCacheHits.fetch_add(1, std::memory_order_relaxed);
         g_targetCacheBytesNow.store(targetCacheBytes, std::memory_order_relaxed);
         g_targetCacheBlocks.store(uint32_t(targetCache.size()), std::memory_order_relaxed);
-        blockSize = taken.size;
-        return taken.block;
+        return taken;
     }
 
     uint64_t Deko3DDevice::releaseTargetCacheLocked() {
@@ -1575,7 +1584,8 @@ namespace plume {
         }
     }
 
-    bool Deko3DDevice::imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out, bool dedicated) {
+    bool Deko3DDevice::imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out, bool dedicated,
+                                  const DkImageLayout &layout, DkImage &image, bool &mapped) {
         size = alignUp(size, 256);
         alignment = std::max<uint32_t>(alignment, 256);
         collectRetired();
@@ -1585,10 +1595,10 @@ namespace plume {
             // freed one left, if any), placed as the first fit places an image at a chunk's start.
             uint32_t own = alignUp(size + alignment, DK_MEMBLOCK_ALIGNMENT);
             // sasrt-nx (2026-11-11, Deko3DSetTargetBlockCacheMb): a kept block of the size (or a little bigger) first
-            uint32_t cachedSize = 0;
-            DkMemBlock block = takeCachedTargetBlockLocked(own, cachedSize);
+            const CachedBlock cached = takeCachedTargetBlockLocked(own, layout);
+            DkMemBlock block = cached.block;
             if (block)
-                own = cachedSize;
+                own = cached.size;
             t_inImageAlloc = true;
             if (!block)
                 block = makeBlock(own, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "render target (own chunk)");
@@ -1617,6 +1627,13 @@ namespace plume {
                 out.offset = 0;
                 out.size = size;
                 out.chunk = int32_t(ci);
+                if (cached.block && std::memcmp(&cached.layout, &layout, sizeof(layout)) == 0)
+                    image = cached.image;
+                else
+                    dkImageInitialize(&image, &layout, block, 0);
+                c.layout = layout;
+                c.image = image;
+                mapped = true;
                 return true;
             }
             // no block of its own: the shared chunks as before
@@ -1789,7 +1806,7 @@ namespace plume {
                     // (its slot stays, empty, for the next one).
                     if (c.dedicated && c.block && c.freeList.size() == 1 && c.freeList[0].first == 0 &&
                         c.freeList[0].second == c.size) {
-                        cacheTargetBlockLocked(c.block, c.size);  // sasrt-nx (2026-11-11): kept for the next target
+                        cacheTargetBlockLocked(c);  // sasrt-nx (2026-11-11): kept for the next target
                         c.block = nullptr;
                         c.size = 0;
                         c.freeList.clear();

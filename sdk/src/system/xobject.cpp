@@ -80,24 +80,29 @@ REXCVAR_DEFINE_BOOL(banjo_wait_absolute_timeouts, false, "Kernel",
                     "A guest wait with an absolute timeout waits until that time by the guest clock (off: it times out "
                     "at once, as before)");
 
-// fc4-nx (2026-12-21): Far Cry 4's main thread polls its locks (a wait with a zero timeout, then the full wait):
-// 8 % of its time at CPU 1428 was the yield after a poll that found nothing, and on Horizon that yield hands the core
-// to the other game thread there until it blocks. A lone poll returns at once; a poll again within 50 us of the last
-// one (a polling loop) still yields, so a loop never keeps the core from the thread it waits for.
+// fc4-nx (2026-12-21, 2026-12-22): Far Cry 4's main thread asks "is this event set?" with zero-timeout waits
+// (sub_83AC7EF0, for every component it looks up) and goes on either way: nothing is waited for, yet 8 % of its time at
+// CPU 1428 was the yield after an answer of no, which on Horizon hands the core to the other game thread there. The
+// questions come in bursts, so quick repeats alone do not make a loop: only the 64th in a row, each within 50 us of the
+// one before, yields (and the count starts again), so a thread that does spin on a poll still lets others run.
 REXCVAR_DEFINE_BOOL(wait_lone_poll_no_yield, false, "Kernel",
-                    "A single-object poll (zero timeout) that finds nothing yields only when it repeats within 50 us "
-                    "(a polling loop); a lone poll returns at once. Off: every poll that finds nothing yields, as before")
+                    "A single-object poll (zero timeout) that finds nothing returns at once; only every 64th in a quick "
+                    "row (a polling loop) yields. Off: every poll that finds nothing yields, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 namespace {
 bool PollYields() {
-  static const bool lone_no_yield = REXCVAR_GET(wait_lone_poll_no_yield);
-  if (!lone_no_yield)
+  static const bool few_yields = REXCVAR_GET(wait_lone_poll_no_yield);
+  if (!few_yields)
     return true;
   thread_local std::chrono::steady_clock::time_point previous{};
+  thread_local uint32_t in_a_row = 0;
   const auto now = std::chrono::steady_clock::now();
-  const bool loop = now - previous < std::chrono::microseconds(50);
+  in_a_row = now - previous < std::chrono::microseconds(50) ? in_a_row + 1 : 0;
   previous = now;
-  return loop;
+  if (in_a_row < 64)
+    return false;
+  in_a_row = 0;
+  return true;
 }
 }  // namespace
 

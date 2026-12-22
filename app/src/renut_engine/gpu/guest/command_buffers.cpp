@@ -468,6 +468,7 @@ uint64_t g_sort_verified = 0, g_sort_verify_differ = 0;  // banjo_renut_shadow_s
 
 struct HostCommandBuffer {
   std::vector<Op> ops;
+  u32 runs = 0;  // fc4-nx (2026-12-22): how many of them are OpKind::Run (CaptureBuffers)
   std::vector<u8, DefaultInitAllocator<u8>> arena;
   uint64_t id = 0;  // banjo-nx (2026-10-26): a number per recording (the objects are pooled), for the census
   // halo3-nx (2026-11-03, banjo_renut_replay_inherits): the device words this recording set, a bit a word, against the
@@ -492,7 +493,8 @@ struct HostCommandBuffer {
   // bound as a target, by op index (ascending), with that surface's header as it was then: a recording replays long
   // after its function returned.
   std::vector<std::pair<u32, StackHeaderSet>> stack_headers;
-  void ClearSortPlan() {  // (called where a buffer starts a new recording: the stack headers go with the old ops too)
+  void ClearSortPlan() {
+    runs = 0;  // (called where a buffer starts a new recording: the stack headers go with the old ops too)
     sort_runs.clear();
     sort_entries.clear();
     sort_pairs.clear();
@@ -3064,6 +3066,10 @@ void CaptureBuffers(u32 command_buffer_va, u32 depth, BufferSet &buffers) {
   if (it == g_buffers.end() || !it->second)
     return;
   buffers.emplace(command_buffer_va, it->second);
+  // fc4-nx (2026-12-22): the ops are read only for the buffers they run. Far Cry 4's run none, and every buffer it signals
+  // came here: hundreds of ops walked under g_record_mutex, which the other recording threads then waited for.
+  if (!it->second->runs)
+    return;
   for (const Op &op : it->second->ops) {
     if (op.kind == OpKind::Run)
       CaptureBuffers(op.command_buffer, depth + 1, buffers);
@@ -3413,8 +3419,10 @@ void RecordTiling(u32 device_va, const ClearRect *tiles, u32 count, u32 width, u
 
 void RecordRun(u32 device_va, u32 command_buffer_va) {
   HostCommandBuffer *buffer = nullptr;
-  if (Op *op = NewOp(device_va, OpKind::Run, &buffer))
+  if (Op *op = NewOp(device_va, OpKind::Run, &buffer)) {
     op->command_buffer = command_buffer_va;
+    ++buffer->runs;
+  }
 }
 
 void FlushRecordedVertices(u32 device_va) {

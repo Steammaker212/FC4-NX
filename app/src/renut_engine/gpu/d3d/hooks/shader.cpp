@@ -481,6 +481,36 @@ std::deque<RecordedBinding> g_bindings;
 std::unordered_map<u32, std::vector<u32>> g_shader_bindings;
 std::unordered_map<u32, u32> g_last_binding;
 
+// fc4-nx (2026-12-22): g_last_binding again, read without the lock: every draw asks (LastBindingOf), recorded or not, and
+// Far Cry 4 records on several threads at once. GDB samples at the stock clocks: its busiest recording thread stood 14 %
+// of the frame at the locks of NewOp and QueueDraw, while the render thread waited for its buffers. Open addressing,
+// shader VA << 32 | id, 0 for an empty slot; written under g_bindings_mutex, a shader's slot never given to another.
+constexpr u32 kLastBindingSlots = 1u << 13;
+std::atomic<uint64_t> g_last_binding_table[kLastBindingSlots];
+u32 g_last_binding_used = 0;                    // under g_bindings_mutex
+std::atomic<bool> g_last_binding_full{false};   // three quarters used: the map, under the lock, from then on
+
+u32 LastBindingSlot(u32 shader_va) {
+  return (shader_va * 0x9E3779B1u) >> 19;
+}
+
+void SetLastBindingLocked(u32 shader_va, u32 id) {
+  g_last_binding[shader_va] = id;
+  if (g_last_binding_full.load(std::memory_order_relaxed))
+    return;
+  for (u32 i = LastBindingSlot(shader_va);; i = (i + 1) & (kLastBindingSlots - 1)) {
+    const uint64_t entry = g_last_binding_table[i].load(std::memory_order_relaxed);
+    if (entry && u32(entry >> 32) != shader_va)
+      continue;
+    if (!entry && ++g_last_binding_used > kLastBindingSlots / 4 * 3) {
+      g_last_binding_full.store(true, std::memory_order_release);
+      return;
+    }
+    g_last_binding_table[i].store(uint64_t(shader_va) << 32 | id, std::memory_order_release);
+    return;
+  }
+}
+
 u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, const u32 (&strides)[d3d::kMaxStreams]) {
   std::lock_guard lock(g_bindings_mutex);
   std::vector<u32> &ids = g_shader_bindings[shader_va];
@@ -490,7 +520,7 @@ u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, con
         b.declaration->elements.size() == declaration.elements.size() &&
         std::memcmp(b.declaration->elements.data(), declaration.elements.data(),
                     declaration.elements.size() * sizeof(GuestVertexElement)) == 0) {
-      g_last_binding[shader_va] = id;
+      SetLastBindingLocked(shader_va, id);
       return id;
     }
   }
@@ -500,7 +530,7 @@ u32 InternBinding(u32 shader_va, const VertexDeclarationRecord &declaration, con
   std::memcpy(b.strides, strides, sizeof(strides));
   const u32 id = u32(g_bindings.size());
   ids.push_back(id);
-  g_last_binding[shader_va] = id;
+  SetLastBindingLocked(shader_va, id);
   static uint32_t rebinds = 0;
   if (ids.size() > 1 && (++rebinds <= 16 || rebinds % 1000 == 0))
     RGPU_INFO("Vertex shader {:08X} bound with layout {} of its own (declaration {:08X}, stride {}; {} such binds so far)",
@@ -513,6 +543,15 @@ u32 LastBindingOf(u32 shader_va) {
   static const bool on = REXCVAR_GET(banjo_renut_recorded_binds);
   if (!on || !shader_va)
     return 0;
+  if (!g_last_binding_full.load(std::memory_order_acquire)) [[likely]] {
+    for (u32 i = LastBindingSlot(shader_va);; i = (i + 1) & (kLastBindingSlots - 1)) {
+      const uint64_t entry = g_last_binding_table[i].load(std::memory_order_acquire);
+      if (!entry)
+        return 0;
+      if (u32(entry >> 32) == shader_va)
+        return u32(entry);
+    }
+  }
   std::lock_guard lock(g_bindings_mutex);
   const auto it = g_last_binding.find(shader_va);
   return it != g_last_binding.end() ? it->second : 0;

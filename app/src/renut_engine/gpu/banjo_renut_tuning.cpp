@@ -563,6 +563,11 @@ REXCVAR_DEFINE_BOOL(banjo_deko3d_color_compression, true, "Banjo/Enhancements",
 REXCVAR_DEFINE_BOOL(banjo_deko3d_zcull, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-18): hierarchical depth culling (Zcull) on the queue: tiles a draw cannot "
                     "pass the depth test in are skipped before shading. Same pixels");
+REXCVAR_DEFINE_BOOL(banjo_deko3d_zcull_follow_test, false, "Banjo/Enhancements",
+                    "deko3d renderer (fc4-nx, 2026-12-22): Zcull culls in the direction of the depth test in use. Off: in "
+                    "that of the last depth clear, wherever it was (a reversed-Z scene drawn after its shadow maps were "
+                    "cleared to 1 had nothing culled). Same pixels")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_deko3d_msaa_positions, true, "Banjo/Enhancements",
                     "deko3d renderer (2026-10-30, from sasrt-nx): a multisampled target's pipelines get the "
                     "standard sample positions for their sample count (dkMultisampleStateSetLocations, as nouveau). "
@@ -1677,6 +1682,7 @@ bool RecordWorkerAbOn() {
 bool Deko3DDepthCompressionOn() { return REXCVAR_GET(banjo_deko3d_depth_compression); }
 bool Deko3DColorCompressionOn() { return REXCVAR_GET(banjo_deko3d_color_compression); }  // fc4-nx (hw31)
 bool Deko3DZcullOn() { return REXCVAR_GET(banjo_deko3d_zcull); }
+bool Deko3DZcullFollowTestOn() { return REXCVAR_GET(banjo_deko3d_zcull) && REXCVAR_GET(banjo_deko3d_zcull_follow_test); }
 bool Deko3DDiscardClearsOn() { return REXCVAR_GET(banjo_deko3d_discard_clears); }
 bool Deko3DMsaaPositionsOn() { return REXCVAR_GET(banjo_deko3d_msaa_positions); }  // 2026-10-30, from sasrt-nx
 bool Deko3DA2cDitherOn() { return REXCVAR_GET(banjo_deko3d_a2c_dither); }

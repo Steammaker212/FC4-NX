@@ -913,6 +913,32 @@ namespace plume {
         ++statDraws;
     }
 
+    void Deko3DCommandList::zcullDrop() {
+        flushBarriers();
+        dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
+    }
+
+    // fc4-nx (2026-12-22): see Deko3DOptions::zcullFollowTest. What Zcull learnt in the other direction means something
+    // else in this one, so it goes first. Culling only ever starts again from depth drawn since.
+    void Deko3DCommandList::zcullFollow(const Deko3DGraphicsPipeline *p) {
+        if (!p->depthStencil.depthTestEnable || !p->depthStencil.depthWriteEnable)
+            return;
+        int direction;
+        switch (p->depthStencil.depthCompareOp) {
+        case DkCompareOp_Greater:
+        case DkCompareOp_Gequal: direction = 1; break;
+        case DkCompareOp_Less:
+        case DkCompareOp_Lequal: direction = 0; break;
+        default: return;
+        }
+        if (device->zcullDirection.load(std::memory_order_relaxed) == direction)
+            return;
+        zcullDrop();
+        // SET_ZCULL_DIR_FORMAT (0x0DBC): the direction, and the format deko3d gives with a clear to 0 or 1 (FP).
+        const uint32_t words[2] = {(1u << 29) | (1u << 16) | (0u << 13) | 0x36Fu, uint32_t(direction) | (1u << 16)};
+        dkCmdBufReplayCmds(cmd, words, 2);
+        device->zcullDirection.store(direction, std::memory_order_relaxed);
+    }
     void Deko3DCommandList::setPipeline(const RenderPipeline *pipeline) {
         const Deko3DPipeline *base = static_cast<const Deko3DPipeline *>(pipeline);
         if (base == nullptr)
@@ -1048,6 +1074,9 @@ namespace plume {
                 dkCmdBufBindVtxBufferState(cmd, p->vtxBuffers, p->vtxBufferCount);
             }
             boundStateHash = p->stateHash;
+        }
+        if (Deko3DGetOptions().zcullFollowTest) {
+            zcullFollow(p);
         }
         // sasrt-nx (2026-11-08, Deko3DOptions::vsInputMask): after the state groups (whose hash leaves the vertex variant
         // out): the same pipeline can be bound with another variant of its vertex shader, which reads other attributes.
@@ -1429,6 +1458,10 @@ namespace plume {
             colors[i] = &f->colors[i];
         flushBarriers();
         dkCmdBufBindRenderTargets(cmd, colors, f->colorCount, f->hasDepth ? &f->depth : nullptr);
+        if (Deko3DGetOptions().zcullFollowTest && f->hasDepth && f->depthTexture && f->depthTexture->zcullFresh) {
+            f->depthTexture->zcullFresh = false;
+            zcullDrop();
+        }
         writeFramebufferSrgb(cmd, f->colorCount && f->srgb[0]);
         boundTargetsSerial = f->serial;
     }
@@ -1506,6 +1539,13 @@ namespace plume {
                     Deko3DTraceToken("Cd");
                 dkCmdBufClearDepthStencil(cmd, clearDepth, depthValue, clearStencil ? 0xFF : 0, uint8_t(stencilValue));
             }
+        }
+        // fc4-nx (2026-12-22, zcullFollowTest): deko3d has written the clear value's direction; a clear of a part leaves
+        // the rest of the target learnt in the other one.
+        if (clearDepth && Deko3DGetOptions().zcullFollowTest) {
+            const int direction = depthValue < 0.5f ? 1 : 0;
+            if (device->zcullDirection.exchange(direction, std::memory_order_relaxed) != direction && rectsCount)
+                zcullDrop();
         }
         restoreScissors();
         // sasrt-nx (2026-10-21, Deko3DOptions::depthResolve): a clear leaves compressed tiles.
@@ -1609,6 +1649,8 @@ namespace plume {
                 Deko3DTraceToken("K");  // sasrt-nx (2026-11-08, the trace)
             workSinceFragmentWait = true;  // sasrt-nx (2026-11-08, leanBarrierSkip)
             dkCmdBufCopyBufferToImage(cmd, &src, &v, &rect, 0);
+            if (Deko3DGetOptions().zcullFollowTest && RenderFormatIsDepth(static_cast<const Deko3DTexture *>(dstLoc.texture)->desc.format))
+                zcullDrop();  // fc4-nx (2026-12-22): depth written behind Zcull's back
             invalidateZcullAfterCopy(t);  // banjo-nx (2026-10-18): an upload into a depth target, the same as a copy
         }
         else if (dstLoc.type == RenderTextureCopyType::PLACED_FOOTPRINT && srcLoc.type == RenderTextureCopyType::SUBRESOURCE) {
@@ -1705,6 +1747,8 @@ namespace plume {
                 Deko3DTraceToken("K");  // sasrt-nx (2026-11-08, the trace)
             workSinceFragmentWait = true;  // sasrt-nx (2026-11-08, leanBarrierSkip)
             dkCmdBufCopyImage(cmd, &sv, &srect, &dv, &drect, 0);
+            if (Deko3DGetOptions().zcullFollowTest && RenderFormatIsDepth(static_cast<const Deko3DTexture *>(dstLoc.texture)->desc.format))
+                zcullDrop();  // fc4-nx (2026-12-22): depth written behind Zcull's back
             invalidateZcullAfterCopy(dt);
         }
     }

@@ -16,7 +16,7 @@ trap '$SW put "$ORIG" config/sys-clk/config.ini >/dev/null' EXIT  # restored on 
 $SW put "$D/sysclk.ini" config/sys-clk/config.ini >/dev/null
 $SW put "$TOML" switch/fc4-nx/katamari.toml >/dev/null
 sh tools/fc4_console_launch.sh "$D" >/dev/null
-$SW press DDOWN >/dev/null; sleep 0.6; $SW press B >/dev/null; sleep 80
+$SW press DDOWN >/dev/null; sleep 0.6; $SW press B >/dev/null; sleep ${FC4_SETTLE:-80}
 $SW get switch/fc4-nx/logs/rex/rex_profile.log "$D/rex_profile.log" >/dev/null
 BASE=$(sed -n 2p "$D/rex_profile.log" | grep -o '0x[0-9a-f]*' | head -1)
 PID=$($GDB -nx -batch -ex "target extended-remote 192.168.50.201:22225" -ex "info os processes" 2>&1 | awk '$2=="banjo-nx"{print $1}' | tail -1)

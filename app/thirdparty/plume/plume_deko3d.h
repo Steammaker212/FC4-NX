@@ -170,6 +170,9 @@ namespace plume {
         // writes depth or stencil, a clear, a copy, upload, blit or resolve into it), cleared by dkCmdBufResolveDepthValues
         // on it; kept in the order the lists are recorded (the order the GPU runs them).
         mutable bool depthUnresolved = true;
+        // fc4-nx (2026-12-22, Deko3DOptions::zcullFollowTest): not bound as a depth target yet. deko3d drops what Zcull
+        // knows when a target at another address is bound; a new texture can have the address of the one before.
+        mutable bool zcullFresh = true;
 
         Deko3DTexture(Deko3DDevice *device, const RenderTextureDesc &desc);
         Deko3DTexture(Deko3DDevice *device) : device(device) {} // swapchain images
@@ -466,6 +469,8 @@ namespace plume {
         // banjo-nx (2026-10-19): the groups of fixed-function state as last bound (Deko3DGraphicsPipeline::groupHash;
         // 0: unknown). The dynamic depth bias and stencil reference make theirs unknown.
         uint64_t boundGroups[9] = {};
+        void zcullDrop();  // fc4-nx (2026-12-22, Deko3DOptions::zcullFollowTest): what Zcull knows of the depth target goes
+        void zcullFollow(const Deko3DGraphicsPipeline *p);
         const Deko3DPipelineLayout *graphicsLayout = nullptr, *computeLayout = nullptr;
         DkGpuAddr boundImageSet = 0, boundSamplerSet = 0;
         uint32_t boundImageCount = 0, boundSamplerCount = 0;
@@ -714,6 +719,11 @@ namespace plume {
             // sasrt-nx (2026-11-09, Deko3DSetDedicatedTargets; port 58): one render or depth target's own, given back to
             // the GPU region as soon as that target is freed; never shared.
             bool dedicated = false;
+            // fc4-nx (2026-12-22): a dedicated target's image. dkImageInitialize maps the block again for the layout's
+            // kind (nvAddressSpaceModify, a kernel call) and is otherwise a copy: the next target with the same layout in
+            // the same block takes this one as it is. Far Cry 4 makes ~15 targets a frame, of a few layouts.
+            DkImageLayout layout{};
+            DkImage image{};
         };
         std::mutex heapMutex;
         std::vector<Chunk> chunks;
@@ -722,17 +732,20 @@ namespace plume {
         struct CachedBlock {
             DkMemBlock block = nullptr;
             uint32_t size = 0;
+            DkImageLayout layout{};  // fc4-nx (2026-12-22): Chunk's, of the last target in it
+            DkImage image{};
         };
         std::vector<CachedBlock> targetCache;
         uint64_t targetCacheBytes = 0;
-        void cacheTargetBlockLocked(DkMemBlock block, uint32_t size);
-        DkMemBlock takeCachedTargetBlockLocked(uint32_t size, uint32_t &blockSize);
+        void cacheTargetBlockLocked(const Chunk &c);
+        CachedBlock takeCachedTargetBlockLocked(uint32_t size, const DkImageLayout &layout);
         uint64_t releaseTargetCacheLocked();
 
         // Shader code: blocks, bump allocated.
         std::mutex codeMutex;
         std::vector<std::pair<DkMemBlock, uint32_t>> codeBlocks; // block, used
         std::atomic<uint64_t> codeEpoch{1}; // advances with each code load (command lists invalidate the shader cache)
+        std::atomic<int> zcullDirection{-1}; // fc4-nx (zcullFollowTest): as the lists played so far leave it; 1 GREATER, 0 LESS
         std::unordered_map<uint64_t, std::unique_ptr<Deko3DShaderVariant>> variants; // by variant source hash
         std::mutex variantMutex;
 
@@ -872,7 +885,9 @@ namespace plume {
         // banjo-nx (2026-10-28, the console's OOM).
         // Frees the image heap's empty chunks (heapMutex held); the bytes given back.
         uint64_t releaseEmptyChunksLocked();
-        bool imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out, bool dedicated = false);
+        // fc4-nx (2026-12-22): 'mapped' true: 'image' is made too (a dedicated target's); else the caller's to initialize.
+        bool imageAlloc(uint32_t size, uint32_t alignment, Deko3DImageAlloc &out, bool dedicated, const DkImageLayout &layout,
+                        DkImage &image, bool &mapped);
         void retire(const Deko3DImageAlloc &image, DkMemBlock block);
         void collectRetired();
         void noteSubmission(); // after a submission: a fence for its serial
@@ -1145,6 +1160,12 @@ namespace plume {
         // not yet drawn, gave that back (D3D12 discards; plume's deko3d discard did nothing).
         bool discardClears = true;
         bool zcull = false;
+        // fc4-nx (2026-12-22), banjo_deko3d_zcull_follow_test: Zcull culls in one direction (SET_ZCULL_DIR_FORMAT: LESS
+        // or GREATER), a state of the whole queue that deko3d writes only with a depth clear, from the clear value. Far
+        // Cry 4 has a reversed-Z scene (cleared to 0) and shadow maps cleared to 1: the scene is drawn with the
+        // other direction, and nothing in it was ever culled (the GPU's counter: 366,000 tiles a frame in the shadow
+        // maps, 0 in the scene). On: the direction of the depth test of the draw that writes depth.
+        bool zcullFollowTest = false;
         // sasrt-nx (2026-11-11, port 82; its GPU list's row 2; UNTESTED), sasrt_gpu_precise_stencil_write: a pipeline's
         // "may write the depth target" (writesDepthStencil, the mark a read decompresses after) leaves out the stencil
         // outcomes that cannot happen (fail when it compares always, depth-fail when the depth test cannot fail) and a

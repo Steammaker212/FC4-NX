@@ -277,6 +277,7 @@ void CountDepthFloatSampled();
 bool Deko3DDepthCompressionOn();
 bool Deko3DColorCompressionOn();  // fc4-nx (2026-11-13, hw31)
 bool Deko3DZcullOn();
+bool Deko3DZcullFollowTestOn();  // fc4-nx (2026-12-22): banjo_deko3d_zcull_follow_test
 bool Deko3DDiscardClearsOn();  // banjo_deko3d_discard_clears (fc4-nx, 2026-11-11)
 // 2026-10-30, from sasrt-nx: banjo_deko3d_msaa_positions, _a2c_dither, _strip_restart (plume Deko3DOptions).
 bool Deko3DMsaaPositionsOn();
