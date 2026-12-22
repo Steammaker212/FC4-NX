@@ -430,6 +430,23 @@ void Enable(bool enabled) {
  * copies and full-screen passes are bandwidth-bound, and handheld leaves it at 1331.2 MHz (the docked 1600).
  * fc4-nx (2026-12-22): may be called again while the game runs; a 0 gives back a clock held before.
  */
+namespace {
+std::atomic<bool> g_exit_locked{false};
+
+// fc4-nx (2026-12-22): sys-clk keeps an override when the process ends, and HOME's close ends it without OnExit: the
+// console stayed overclocked. The close is held (appletLockExit) while we hold clocks, until ReleaseForExit.
+void HoldExit(bool hold) {
+  if (g_exit_locked.exchange(hold) != hold) {
+    hold ? appletLockExit() : appletUnlockExit();
+  }
+}
+}  // namespace
+
+void ReleaseForExit() {
+  Drop();
+  HoldExit(false);
+}
+
 void Force(uint32_t cpu_mhz, uint32_t gpu_mhz, uint32_t mem_mhz) {
   if (!cpu_mhz && !gpu_mhz && !mem_mhz && !g_set[0] && !g_set[1] && !g_set[2]) {
     return;
@@ -454,6 +471,7 @@ void Force(uint32_t cpu_mhz, uint32_t gpu_mhz, uint32_t mem_mhz) {
       g_set[m] = false;
     }
   }
+  HoldExit(g_set[0] || g_set[1] || g_set[2]);
   std::fprintf(stderr,
                "[clocks] fc4_clock_*: CPU %u MHz (0x%X), GPU %u MHz (0x%X), memory %u MHz (0x%X) held by sys-clk until "
                "exit (0 = the system's); overrides before: %u / %u / %u kHz\n",

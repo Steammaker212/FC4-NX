@@ -27,10 +27,14 @@ void FollowMode(bool effective_docked, bool docked_real);
 // Turns all of this on or off (the game passes it from its cvar). Turning it off releases the clocks.
 void Enable(bool enabled);
 
+// The clocks we hold go back to what they were, and HOME's close goes on (fc4-nx).
+void ReleaseForExit();
+
 #else
 
 inline void FollowMode(bool, bool) {}
 inline void Enable(bool) {}
+inline void ReleaseForExit() {}
 
 #endif  // REX_PLATFORM_SWITCH
 

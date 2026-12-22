@@ -6,6 +6,7 @@
  *              See LICENSE file in the project root for full license text.
  */
 
+#include <rex/ui/switch_sysclk.h>
 #include <rex/ui/windowed_app_context_switch.h>
 
 #include <algorithm>
@@ -139,6 +140,7 @@ void SwitchWindowedAppContext::OnAppletHook(int hook_type) {
       break;
     case AppletHookType_OnExitRequest:
       REXLOG_INFO("Switch: exit requested");
+      switch_sysclk::ReleaseForExit();
       break;
     default:
       break;
