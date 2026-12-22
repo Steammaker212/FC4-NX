@@ -26,6 +26,21 @@ the Switch; the game's Direct3D calls are drawn by [reNut](https://github.com/ma
 renderer on [plume](https://github.com/renderbag/plume)'s deko3d back end. **No game data is included**: you need your
 own copy of the game.
 
+## Made by
+<table>
+<tr>
+<td align="center" width="170">
+<a href="https://github.com/Steammaker212"><img src="https://github.com/Steammaker212.png?size=240" width="120" alt="Steammaker212"></a><br>
+<b><a href="https://github.com/Steammaker212">Steammaker212</a></b>
+</td>
+<td>
+<b>Creator and maintainer of Far Cry 4 NX.</b><br>
+Started the port, runs and tests it on real hardware, and decides where it goes.<br><br>
+Discord: <a href="https://discord.com/users/607507348323434496"><b>Steam_DuB</b></a>
+</td>
+</tr>
+</table>
+
 ## Status
 
 **In-game on the console, work in progress.** Runs on an Atmosphère Switch as a homebrew NRO and on PC (Windows,
