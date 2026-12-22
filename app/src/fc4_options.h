@@ -1,17 +1,15 @@
-// fc4-nx (2026-12-22): the port's options, one table for the game's own options screen and for the game menu overlay.
+// fc4-nx (2026-12-22): the port's options, one table for the page in the game's own menu and for the overlay menu.
 #pragma once
 #include <string>
 #include <vector>
 
 namespace fc4 {
-enum class OptionPage { kVideo, kControls };
 struct OptionChoice {
   const char* label;
   const char* raw;  // as the key takes it
 };
 struct Option {
-  OptionPage page;
-  const char* key;  // one ending in '_': "handheld" or "docked" is added, for the mode the console is in
+  const char* key;  // "": a credit, nothing to set; one ending in '_': "handheld" or "docked" is added, for the mode the console is in
   const char* name;
   const char* help;
   std::vector<OptionChoice> choices;

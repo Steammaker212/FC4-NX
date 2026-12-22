@@ -1,13 +1,15 @@
-// fc4-nx (2026-12-22): the port's options as rows of Far Cry 4's own options screen (CFCXOptionsUI).
+// fc4-nx (2026-12-22): the port's options as a page of Far Cry 4's own menu, behind a tile of their own.
 //
-// The game builds each page of that screen with one function (its vtable at 820A1198): sub_82FF96D0 the Video page,
-// sub_82FF86D0 the Controls page. A page is a list of rows; sub_82E62A28(name, description, id, current, choices,
-// enabled) adds one with choices. A changed row comes back, by the page it is on, as (this, id, value, profile):
-// sub_82FD24D0 for Video, sub_82FCF6D0 for Controls. The game's ids end at 99; ours start at kFirstId, and never reach
-// the game's code. Every option takes effect at once and is written to the player's file.
+// The pause menu and the title's Game Profile are pages of tiles read from the game's data; sub_82D3A960(page, type)
+// copies one before it is shown. Our tile is added to that copy, after Save & Quit (pause) or Credits (title). It is a
+// tile of the type the map editor uses for its user options (69), which opens the options screen (CFCXOptionsUI) on a
+// page neither menu uses: sub_82FECC98 builds it, sub_82FCB5E8(this, id, value, profile) gets its changes. In the map
+// editor both stay the game's own. A row is made by sub_82E62A28(name, description, id, current, choices, enabled).
+// Every option takes effect when the page is left and is written to the player's file.
 #include "fc4_options.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <cstring>
 
@@ -23,6 +25,10 @@ REXCVAR_DEFINE_BOOL(fc4_small_shadows, true, "FC4/Graphics",
                     "Small objects cast sun shadows, as in the game. false: objects that would cover less than 8 % of a "
                     "shadow map (the game's limit is 2 %) cast none: a third fewer shadow draws, about 4 % more frames");
 
+REXCVAR_DEFINE_INT32(fc4_fov, 100, "FC4/Graphics",
+                     "The camera's field of view in percent of the game's own (its FOVScaleFactor). Wider shows more, so "
+                     "it draws more. Applied at once")
+    .range(80, 140);
 REXCVAR_DEFINE_INT32(fc4_boost, 0, "FC4/Switch",
                      "Higher clocks held through sys-clk while the game runs: 0 none (the system's, or sys-clk's own "
                      "profile), 1 CPU 1428 / GPU 614 / memory 1600, 2 CPU 1785 / GPU 768 / memory 1600. The "
@@ -43,7 +49,10 @@ bool ConsoleDocked();
 namespace fc4 {
 namespace {
 
-constexpr uint32_t kFirstId = 900;
+constexpr uint32_t kFirstId = 900;         // our rows' ids; the game's end at 99
+constexpr const char* kTileName = "SWITCH NX SETTINGS";
+
+bool IsCredit(const Option& o) { return !*o.key; }
 
 std::string KeyOf(const Option& o) {
   std::string key = o.key;
@@ -53,6 +62,8 @@ std::string KeyOf(const Option& o) {
 }
 
 int Current(const Option& o) {
+  if (IsCredit(o))
+    return 0;
   const std::string now = rex::cvar::GetFlagByName(KeyOf(o));
   for (size_t i = 0; i < o.choices.size(); ++i)
     if (now == o.choices[i].raw)
@@ -61,7 +72,7 @@ int Current(const Option& o) {
 }
 
 void Choose(const Option& o, uint32_t value) {
-  if (value >= o.choices.size() || int(value) == Current(o))
+  if (IsCredit(o) || value >= o.choices.size() || int(value) == Current(o))
     return;
   const std::string key = KeyOf(o), raw = o.choices[value].raw;
   if (!rex::cvar::SetFlagByName(key, raw)) {
@@ -75,11 +86,10 @@ void Choose(const Option& o, uint32_t value) {
   REXLOG_INFO("options: {} = {}{}", key, raw, saved ? "" : " (not saved)");
 }
 
-bool Changed(OptionPage page, uint32_t id, uint32_t value) {
+bool Changed(uint32_t id, uint32_t value) {
   if (id < kFirstId)
     return false;
-  const size_t i = id - kFirstId;
-  if (i < Options().size() && Options()[i].page == page)
+  if (const size_t i = id - kFirstId; i < Options().size())
     Choose(Options()[i], value);
   return true;
 }
@@ -105,32 +115,43 @@ void ApplyClocks() {
 
 const std::vector<Option>& Options() {
   static const std::vector<OptionChoice> on_off = {{"OFF", "false"}, {"ON", "true"}};
+  static const std::vector<OptionChoice> sensitivity = {
+      {"1", "1"},   {"2", "2"},   {"3", "3"},   {"4", "4"},   {"5", "5"},   {"6", "6"},   {"7", "7"},
+      {"8", "8"},   {"9", "9"},   {"10", "10"}, {"11", "11"}, {"12", "12"}, {"14", "14"}, {"16", "16"},
+      {"18", "18"}, {"20", "20"}, {"25", "25"}, {"30", "30"}};
   static const std::vector<Option> options = {
-      {OptionPage::kVideo, "banjo_renut_render_height_", "3D Resolution",
+      {"banjo_renut_render_height_", "3D Resolution",
        "Lower is lighter on the GPU. Menus and text stay sharp. Handheld and docked are kept apart.",
        {{"540P", "540"}, {"576P", "576"}, {"612P", "612"}, {"648P", "648"}, {"684P", "684"}, {"720P", "720"}}, 5},
-      {OptionPage::kVideo, "banjo_renut_upscale_filter", "Upscaling",
+      {"banjo_renut_upscale_filter", "Upscaling",
        "How a 3D resolution below 720p is brought to the screen. FSR keeps edges sharper.",
        {{"BILINEAR", "0"}, {"BICUBIC", "1"}, {"FSR", "2"}, {"FSR SHARP", "3"}}, 2},
-      {OptionPage::kVideo, "banjo_renut_smaa", "Anti-aliasing (SMAA)", "Smooths jagged edges. Costs a little GPU time.", on_off, 0},
-      {OptionPage::kVideo, "fc4_small_shadows", "Small Object Shadows",
+      {"fc4_fov", "Field of View", "A wider view shows more around you and costs some frame rate.",
+       {{"DEFAULT", "100"}, {"+10 %", "110"}, {"+20 %", "120"}, {"+30 %", "130"}}, 0},
+      {"banjo_renut_smaa", "Anti-aliasing (SMAA)", "Smooths jagged edges. Costs a little GPU time.", on_off, 0},
+      {"fc4_small_shadows", "Small Object Shadows",
        "Off: very small objects cast no shadow, for a slightly higher frame rate.", on_off, 1},
-      {OptionPage::kVideo, "fc4_boost", "Clock Boost",
+      {"fc4_boost", "Clock Boost",
        "Runs the console faster while the game is open. Needs sys-clk, switched on. Uses more battery and gets warmer.",
        {{"OFF", "0"}, {"MEDIUM", "1"}, {"HIGH", "2"}}, 0},
-      {OptionPage::kVideo, "frame_cap", "Frame Rate Limit", "30 gives an even pace where the game runs faster.",
+      {"frame_cap", "Frame Rate Limit", "30 gives an even pace where the game runs faster.",
        {{"OFF", "Off"}, {"30 FPS", "30"}}, 0, true},
-      {OptionPage::kVideo, "banjo_show_fps", "FPS Counter", "Shows the frame rate in the corner.", on_off, 0},
-      {OptionPage::kControls, "input_swap_ab", "Swap A and B", "Exchanges the A and B buttons.", on_off, 0},
-      {OptionPage::kControls, "input_swap_xy", "Swap X and Y", "Exchanges the X and Y buttons.", on_off, 0},
-      {OptionPage::kControls, "input_gyro_aim", "Gyro Aim",
+      {"banjo_show_fps", "FPS Counter", "Shows the frame rate in the corner.", on_off, 0},
+      {"input_swap_ab", "Swap A and B", "Exchanges the A and B buttons.", on_off, 0},
+      {"input_swap_xy", "Swap X and Y", "Exchanges the X and Y buttons.", on_off, 0},
+      {"input_gyro_aim", "Gyro Aim",
        "Move the console or controller to look around: only while aiming, or always.",
        {{"OFF", "0"}, {"AIMING", "1"}, {"ALWAYS", "2"}}, 0},
-      {OptionPage::kControls, "input_gyro_sensitivity", "Gyro Sensitivity", "How far the view turns for a movement.",
-       {{"1", "1"}, {"2", "2"}, {"3", "3"}, {"4", "4"}, {"5", "5"}, {"6", "6"}, {"7", "7"}, {"8", "8"}, {"9", "9"},
-        {"10", "10"}}, 4},
-      {OptionPage::kControls, "input_stick_deadzone", "Stick Dead Zone", "Raise it if a stick drifts.",
+      {"input_gyro_sensitivity_aim", "Gyro Sensitivity (Aiming)",
+       "How far the view turns for a movement while aiming. The game itself turns slower then.", sensitivity, 11},
+      {"input_gyro_sensitivity", "Gyro Sensitivity (Looking)",
+       "How far the view turns for a movement when not aiming.", sensitivity, 4},
+      {"input_stick_deadzone", "Stick Dead Zone", "Raise it if a stick drifts.",
        {{"DEFAULT", "0"}, {"5 %", "5"}, {"10 %", "10"}, {"15 %", "15"}, {"20 %", "20"}}, 0},
+      {"", "Port By",  // (two names: the screen shows no list of one)
+       "Far Cry 4 for Nintendo Switch by Steammaker212 (Discord: Steam_DuB). Built on reNut Ultimate by "
+       "ChanseyIsTheBest, reNut's renderer by masterspike52 and ReXGlue by Tom Clay.",
+       {{"Steam_DuB", ""}, {"Steammaker212", ""}}, 0},
   };
   return options;
 }
@@ -140,7 +161,7 @@ void InstallMenuRows() {
     // Nothing of this game to set: it draws to no multisampled target.
     std::erase_if(rows, [](const auto& row) { return row.key.rfind("msaa_level", 0) == 0; });
     for (const Option& o : Options()) {
-      if (std::strchr(o.key, '\0')[-1] == '_')
+      if (IsCredit(o) || std::string_view(o.key).back() == '_')
         continue;  // the overlay has a row for each mode
       blur::GameMenuDialog::Setting row;
       row.label = o.name;
@@ -161,17 +182,25 @@ void InstallMenuRows() {
 
 }  // namespace fc4
 
-REX_EXTERN(__imp__sub_82FF96D0);  // the Video page
-REX_EXTERN(__imp__sub_82FF86D0);  // the Controls page
-REX_EXTERN(__imp__sub_82FD24D0);  // a Video row changed
-REX_EXTERN(__imp__sub_82FCF6D0);  // a Controls row changed
+REX_EXTERN(__imp__sub_82D3A960);  // a page of tiles copied from the game's data (page, type)
+REX_EXTERN(__imp__sub_82D11BD0);  // is a tile of this type shown now?
+REX_EXTERN(__imp__sub_82D30BE0);  // a tile handed to the screen (tile, row)
+REX_EXTERN(__imp__sub_82E5B380);  // a tile's values stored (names, values, row)
+REX_EXTERN(__imp__sub_82446E00);  // wstring(this, const wchar_t*)
+REX_EXTERN(__imp__sub_82FECC98);  // the user options page (this, show the defaults)
+REX_EXTERN(__imp__sub_82FCB5E8);  // a row of it changed
+REX_EXTERN(__imp__sub_82BE25D8);         // tile(this, tile&)
+REX_EXTERN(__imp__sub_82ED8B70);         // tile: destroyed
+REX_EXTERN(__imp__sub_82BB3F18);         // vector<tile>: room for n at a place, the place returned
+REX_EXTERN(__imp__sub_82FEC4F0);         // an options page begins
+REX_EXTERN(__imp__sub_82E5C608);         // its title (string&)
+REX_EXTERN(__imp__sub_82E5CB68);
 REX_EXTERN(__imp__sub_828EB408);  // the renderer's frame
-REX_EXTERN(sub_82446E00);         // wstring(this, const wchar_t*)
-REX_EXTERN(sub_8242EB68);         // string: let go
-REX_EXTERN(sub_825746D0);         // vector<wstring>::push_back(this, string&)
-REX_EXTERN(sub_829A01F0);         // vector<wstring>(this, vector<wstring>&)
-REX_EXTERN(sub_8255F9D8);         // vector<wstring>: destroyed
-REX_EXTERN(sub_82E62A28);         // a row with choices
+REX_EXTERN(__imp__sub_8242EB68);         // string: let go
+REX_EXTERN(__imp__sub_825746D0);         // vector<wstring>::push_back(this, string&)
+REX_EXTERN(__imp__sub_829A01F0);         // vector<wstring>(this, vector<wstring>&)
+REX_EXTERN(__imp__sub_8255F9D8);         // vector<wstring>: destroyed
+REX_EXTERN(__imp__sub_82E62A28);         // a row with choices
 
 namespace {
 
@@ -179,95 +208,209 @@ namespace {
 struct GuestCall {
   PPCContext c;
   uint8_t* base;
-  static constexpr uint32_t kMaxText = 255, kFrame = 0x400, kName = 0x80, kHelp = 0x84, kList = 0x88, kCopy = 0x90, kItem = 0x98,
+  static constexpr uint32_t kTile = 0xA0, kMaxText = 255, kFrame = 0x400, kName = 0x80, kHelp = 0x84, kList = 0x88, kCopy = 0x90, kItem = 0x98,
                             kText = 0x100;
 
   GuestCall(const PPCContext& ctx, uint8_t* guest) : c(ctx), base(guest) { c.r1.u64 = c.r1.u32 - kFrame; }
   uint32_t At(uint32_t offset) const { return c.r1.u32 + offset; }
   uint32_t* Word(uint32_t offset) { return rex::memory::GuestPtr<uint32_t*>(base, At(offset)); }
 
-  void MakeString(uint32_t offset, const char* text) {
+  void MakeString(uint32_t offset, const char* text) { MakeStringAt(At(offset), text); }
+  void MakeStringAt(uint32_t string, const char* text) {
     uint16_t* out = rex::memory::GuestPtr<uint16_t*>(base, At(kText));  // the game's texts are UTF-16
     size_t n = 0;
     for (; text[n] && n < kMaxText; ++n)
       out[n] = __builtin_bswap16(uint16_t(uint8_t(text[n])));
     out[n] = 0;
-    *Word(offset) = 0;
-    c.r3.u64 = At(offset);
+    *rex::memory::GuestPtr<uint32_t*>(base, string) = 0;
+    c.r3.u64 = string;
     c.r4.u64 = At(kText);
-    sub_82446E00(c, base);
+    __imp__sub_82446E00(c, base);
   }
 
-  void AddRow(uint32_t id, const fc4::Option& o) {
+  void AddRow(uint32_t id, const fc4::Option& o, bool defaults) {
     Word(kList)[0] = Word(kList)[1] = 0;
     for (const auto& choice : o.choices) {
       MakeString(kItem, choice.label);
       c.r3.u64 = At(kList);
       c.r4.u64 = At(kItem);
-      sub_825746D0(c, base);
+      __imp__sub_825746D0(c, base);
       if (*Word(kItem)) {
         c.r3.u64 = c.r4.u64 = At(kItem);
-        sub_8242EB68(c, base);
+        __imp__sub_8242EB68(c, base);
       }
     }
     MakeString(kName, o.name);
     MakeString(kHelp, o.help);
     c.r3.u64 = At(kCopy);
     c.r4.u64 = At(kList);
-    sub_829A01F0(c, base);
+    __imp__sub_829A01F0(c, base);
     // The callee lets go of the two texts and of the copy of the list.
     c.r3.u64 = At(kName);
     c.r4.u64 = At(kHelp);
     c.r5.u64 = id;
-    c.r6.u64 = uint32_t(fc4::Current(o));
+    c.r6.u64 = uint32_t(defaults ? o.default_choice : fc4::Current(o));
     c.r7.u64 = At(kCopy);
     c.r8.u64 = 1;
-    sub_82E62A28(c, base);
+    __imp__sub_82E62A28(c, base);
     c.r3.u64 = At(kList);
-    sub_8255F9D8(c, base);
+    __imp__sub_8255F9D8(c, base);
   }
 };
 
-void AddRows(const PPCContext& ctx, uint8_t* base, fc4::OptionPage page) {
+// Tiles and rows of tiles, as the game keeps them (sizes 20 and 32; a vector is its data and its count << 14).
+constexpr uint32_t kTileSize = 20, kRowSize = 32;
+constexpr uint32_t kUserOptionsTile = 69, kQuitTile = 18, kCreditsTile = 5, kControlsTile = 4;
+bool g_our_page = false;        // the page of tiles shown last is one with our tile (not the map editor's)
+bool g_our_tile_shown = false;  // while our tile is handed to the screen
+
+bool HasOurTile(uint32_t page_type) { return page_type == 0 || page_type == 11 || page_type == 26; }
+
+void AddTile(const PPCContext& ctx, uint8_t* base, uint32_t page) {
+  auto word = [base](uint32_t at) { return __builtin_bswap32(*rex::memory::GuestPtr<uint32_t*>(base, at)); };
+  auto store = [base](uint32_t at, uint32_t v) { *rex::memory::GuestPtr<uint32_t*>(base, at) = __builtin_bswap32(v); };
+  uint32_t row = 0, model = 0, last_index = 0;
+  for (uint32_t r = 0; r < word(page + 16) >> 14; ++r) {
+    const uint32_t at = word(page + 12) + r * kRowSize, tiles = word(at + 24), count = word(at + 28) >> 14;
+    bool ours = false;
+    uint32_t highest = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint32_t tile = tiles + i * kTileSize, type = word(tile + 4);
+      highest = std::max(highest, word(tile + 8));
+      ours |= type == kQuitTile || type == kCreditsTile;
+      if (type == kControlsTile)
+        model = tile;  // its picture: the gamepad
+    }
+    if (ours) {
+      row = at;
+      last_index = highest;
+    }
+  }
+  if (!row || !model)
+    return;
   GuestCall call(ctx, base);
-  for (size_t i = 0; i < fc4::Options().size(); ++i)
-    if (fc4::Options()[i].page == page)
-      call.AddRow(fc4::kFirstId + uint32_t(i), fc4::Options()[i]);
+  call.c.r3.u64 = call.At(GuestCall::kTile);
+  call.c.r4.u64 = model;
+  __imp__sub_82BE25D8(call.c, base);
+  store(call.At(GuestCall::kTile) + 4, kUserOptionsTile);
+  store(call.At(GuestCall::kTile) + 8, last_index + 1);  // the tiles of a row are sorted by it
+  const uint32_t count = word(row + 28) >> 14;
+  call.c.r3.u64 = row + 24;
+  call.c.r4.u64 = word(row + 24) + count * kTileSize;
+  call.c.r5.u64 = 1;
+  __imp__sub_82BB3F18(call.c, base);
+  if (call.c.r3.u32) {
+    call.c.r4.u64 = call.At(GuestCall::kTile);
+    __imp__sub_82BE25D8(call.c, base);
+    if (const int32_t most = int32_t(word(row + 20)); most >= 0 && uint32_t(most) < count + 1)
+      store(row + 20, count + 1);
+  }
+  call.c.r3.u64 = call.At(GuestCall::kTile);
+  __imp__sub_82ED8B70(call.c, base);
 }
 
 }  // namespace
 
-REX_HOOK_RAW(sub_82FF96D0) {
-  __imp__sub_82FF96D0(ctx, base);
-  AddRows(ctx, base, fc4::OptionPage::kVideo);
+REX_HOOK_RAW(sub_82D3A960) {
+  const PPCContext at_call = ctx;
+  __imp__sub_82D3A960(ctx, base);
+  g_our_page = HasOurTile(at_call.r4.u32);
+  if (g_our_page)
+    AddTile(at_call, base, at_call.r3.u32);
 }
 
-REX_HOOK_RAW(sub_82FF86D0) {
-  __imp__sub_82FF86D0(ctx, base);
-  AddRows(ctx, base, fc4::OptionPage::kControls);
+REX_HOOK_RAW(sub_82D11BD0) {
+  if (g_our_page && ctx.r3.u32 == kUserOptionsTile) {
+    ctx.r3.u64 = 1;
+    return;
+  }
+  __imp__sub_82D11BD0(ctx, base);
 }
 
-REX_HOOK_RAW(sub_82FD24D0) {
-  if (!fc4::Changed(fc4::OptionPage::kVideo, ctx.r4.u32, ctx.r5.u32))
-    __imp__sub_82FD24D0(ctx, base);
+REX_HOOK_RAW(sub_82D30BE0) {
+  g_our_tile_shown = g_our_page && __builtin_bswap32(*rex::memory::GuestPtr<uint32_t*>(base, ctx.r3.u32 + 4)) ==
+                                       kUserOptionsTile;
+  __imp__sub_82D30BE0(ctx, base);
+  g_our_tile_shown = false;
 }
 
-REX_HOOK_RAW(sub_82FCF6D0) {
-  if (!fc4::Changed(fc4::OptionPage::kControls, ctx.r4.u32, ctx.r5.u32))
-    __imp__sub_82FCF6D0(ctx, base);
+// The values of a tile end with its name and its picture; ours was copied with the name of Controls.
+REX_HOOK_RAW(sub_82E5B380) {
+  if (g_our_tile_shown) {
+    auto word = [base](uint32_t at) { return __builtin_bswap32(*rex::memory::GuestPtr<uint32_t*>(base, at)); };
+    const uint32_t values = word(ctx.r4.u32), count = word(ctx.r4.u32 + 4) >> 14;
+    if (count >= 2) {
+      const uint32_t name = values + 4 * (count - 2);
+      GuestCall call(ctx, base);
+      if (word(name)) {
+        call.c.r3.u64 = call.c.r4.u64 = name;
+        __imp__sub_8242EB68(call.c, base);
+      }
+      call.MakeStringAt(name, fc4::kTileName);
+    }
+  }
+  __imp__sub_82E5B380(ctx, base);
 }
 
-// [renderer + 16]: its own copy of the render config; + 1776 the "Shadow" part, + 0x54 MinProjectedRatio (0.02).
+REX_HOOK_RAW(sub_82446E00) {
+  if (g_our_tile_shown && ctx.r4.u32 == 0x820C84B0u)  // the panel L"titled"
+    ctx.r4.u64 = 0x820C97C4u;                         // L"subtitled": the one with the description (Video's)
+  __imp__sub_82446E00(ctx, base);
+}
+
+REX_HOOK_RAW(sub_82FECC98) {
+  if (!g_our_page) {
+    __imp__sub_82FECC98(ctx, base);
+    return;
+  }
+  const bool defaults = ctx.r4.u32 != 0;  // Reset to Defaults
+  GuestCall call(ctx, base);
+  __imp__sub_82FEC4F0(call.c, base);
+  *rex::memory::GuestPtr<uint32_t*>(base, ctx.r3.u32 + 40) = __builtin_bswap32(6);  // the page that is open
+  call.MakeString(GuestCall::kName, fc4::kTileName);
+  call.c.r3.u64 = call.At(GuestCall::kName);
+  __imp__sub_82E5C608(call.c, base);
+  __imp__sub_82E5CB68(call.c, base);
+  for (size_t i = 0; i < fc4::Options().size(); ++i)
+    call.AddRow(fc4::kFirstId + uint32_t(i), fc4::Options()[i], defaults);
+}
+
+REX_HOOK_RAW(sub_82FCB5E8) {
+  if (!fc4::Changed(ctx.r4.u32, ctx.r5.u32))
+    __imp__sub_82FCB5E8(ctx, base);
+}
+
+namespace {
+float LoadFloat(uint8_t* base, uint32_t at) {
+  return std::bit_cast<float>(__builtin_bswap32(*rex::memory::GuestPtr<uint32_t*>(base, at)));
+}
+void StoreFloat(uint8_t* base, uint32_t at, float value) {
+  *rex::memory::GuestPtr<uint32_t*>(base, at) = __builtin_bswap32(std::bit_cast<uint32_t>(value));
+}
+uint32_t LoadPointer(uint8_t* base, uint32_t at) {
+  return __builtin_bswap32(*rex::memory::GuestPtr<uint32_t*>(base, at));
+}
+}  // namespace
+
+// The render config: the game's at [8423AC34] (+ 60 FOVScaleFactor, which the camera multiplies its angle by every
+// frame), the renderer's own copy at [renderer + 16] (+ 1776 the "Shadow" part, + 0x54 MinProjectedRatio, 0.02).
 REX_HOOK_RAW(sub_828EB408) {
   fc4::ApplyClocks();
   static bool small_shadows = true;
   if (const bool want = REXCVAR_GET(fc4_small_shadows); want != small_shadows) {
-    if (const uint32_t config = __builtin_bswap32(*rex::memory::GuestPtr<uint32_t*>(base, ctx.r3.u32 + 16))) {
-      const float ratio = want ? 0.02f : 0.08f;
-      uint32_t bits;
-      std::memcpy(&bits, &ratio, sizeof(bits));
-      *rex::memory::GuestPtr<uint32_t*>(base, config + 1776 + 0x54) = __builtin_bswap32(bits);
+    if (const uint32_t config = LoadPointer(base, ctx.r3.u32 + 16)) {
+      StoreFloat(base, config + 1776 + 0x54, want ? 0.02f : 0.08f);
       small_shadows = want;
+    }
+  }
+  static int32_t fov = 100;
+  static float own_fov = 0.0f;
+  if (const int32_t want = REXCVAR_GET(fc4_fov); want != fov) {
+    if (const uint32_t config = LoadPointer(base, 0x8423AC34u)) {
+      if (own_fov == 0.0f)
+        own_fov = LoadFloat(base, config + 60);
+      StoreFloat(base, config + 60, own_fov * float(want) / 100.0f);
+      fov = want;
     }
   }
   __imp__sub_828EB408(ctx, base);

@@ -1908,3 +1908,37 @@ the default settings on the base on as they are tuned for accuracy and performan
   start). The beta package ships the list with a cache that already has those variants.
 - Tester beta: out/beta/fc4-nx-beta-20261119(.zip) (hw50 NROs, hw49's 74 overrides, the SD's DKSH cache, 4,991
   pipelines, 2,968 variants). For testers only (game-derived files).
+
+## The port's options in the game's own menu (2026-12-22, app/src/fc4_options.cpp)
+- Tiles: a page (20 bytes: type at 4, rows at 12) has rows (32 bytes: title text 16, most 20, tiles 24) of tiles (20
+  bytes: type 4, index 8, text 12, picture 16). sub_82D3A960(page, type) copies one from the game's data: 11 the pause
+  menu, 0 the title's Game Profile, 13 the map editor's. "SWITCH NX SETTINGS" is a tile of type 69 (the editor's user
+  options) added to that copy; sub_82D30BE0 hands a tile to the screen, sub_82E5B380 stores its values (the name last
+  but one). tools/fc4_gdb_tiles.py prints the running game's.
+- CFCXOptionsUI (vtable 820A1198) builds an options page per category; the tile's is sub_82FECC98 (page 6), its changes
+  come to sub_82FCB5E8(this, id, value, profile) when the page is left. Rows: sub_82E62A28(name, description, id, current,
+  choices, enabled); texts are UTF-16; a list of one choice shows as "undefined". Ids are the game's up to 99, ours from
+  900.
+- **A hook of a function the generated code calls directly needs tools/direct_calls.py --redo** (app/generated): else the
+  calls go to __imp__sub_X past the hook, without a word. Functions the hook file only calls are named __imp__sub_X there,
+  or their calls all over the game become weak too.
+- MSAA: FC4 draws to no multisampled target; msaa_level does nothing (its row is taken out of the overlay menu).
+- The camera multiplies its angle by FOVScaleFactor ([8423AC34] + 60) every frame (sub_826D9D40): fc4_fov.
+- sys-clk: the first byte of its context is "enabled"; switched off, it takes overrides without an error and changes
+  nothing.
+
+## 3D resolution changed in play (2026-12-22)
+- Black but for the top lines, in some directions only, after a change in play. FC4 binds headers of 1280x16 for passes of
+  1280x704; the size its targets must reach was learned by view shape and scale, and a new scale could not learn it again
+  (more than twice the header's size is refused). kViewShapeMask is without the scale now. Checked: six heights from the
+  pause menu, eight views each.
+
+## Village at stock clocks (2026-12-22; CPU 1020, GPU 460, memory 1331)
+- PGO + LTO trained on the user's own play: 17.6 and 17.8 fps, the build before 17.8. No gain.
+- The threads of cores 0-2 use 281 % of 300 %: about 157 ms of CPU a frame there, 30 fps allows 100.
+- Shadow casters below 8 % of the map left out (game: 2 %): 603 -> 384 shadow draws, 18.2 -> 18.9 fps.
+
+## Console run train1 (2026-12-22, the user, the PGO training build)
+- About 8 minutes (walking, driving, the paraglider); crash 2359-0001 at the present: the GPU channel had failed. The
+  dump of every 2 minutes survived. ninja does not see a new profile: the use step needs a fresh build folder.
+- Not fixed: a warm light over shaded walls ends at a vertical line, x = 224 of 1280, in the village's stairs.

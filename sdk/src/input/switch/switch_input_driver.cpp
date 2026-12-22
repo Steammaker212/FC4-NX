@@ -181,8 +181,12 @@ REXCVAR_DEFINE_INT32(input_gyro_aim, 0, "Input",
                      "held (aiming), 2 always. A pair of Joy-Cons uses the right one. Applied at once")
     .range(0, 2);
 REXCVAR_DEFINE_INT32(input_gyro_sensitivity, 5, "Input",
-                     "input_gyro_aim: 1 to 10. The whole right stick is reached at 1.2 / this many turns a second")
-    .range(1, 10);
+                     "input_gyro_aim, the left trigger not held: the whole right stick is reached at 1.2 / this many turns "
+                     "a second")
+    .range(1, 30);
+REXCVAR_DEFINE_INT32(input_gyro_sensitivity_aim, 12, "Input",
+                     "input_gyro_sensitivity while the left trigger is held: a game turns the view slower then")
+    .range(1, 30);
 REXCVAR_DEFINE_INT32(input_stick_deadzone, 0, "Input",
                      "The Switch's controllers: an extra stick dead zone in percent of full tilt (0 = none, the "
                      "game's own only; 10 or 20 for drifting sticks). Radial, rescaled so full tilt stays full")
@@ -510,7 +514,7 @@ int16_t ClampStickAxis(s32 value) {
 // fc4-nx (2026-12-22, input_gyro_aim): the motion sensor's turn as a push of the right stick, in the stick's units.
 // Turning is around the vertical, whatever the grip (the accelerometer gives it), looking up and down around the
 // controller's own left-right axis. The push starts past the game's dead zone, so a small turn is not lost in it.
-bool GyroStick(HidNpadIdType id, uint32_t styles, bool wanted, float& out_x, float& out_y) {
+bool GyroStick(HidNpadIdType id, uint32_t styles, bool wanted, bool aiming, float& out_x, float& out_y) {
   static HidSixAxisSensorHandle handle;
   static HidNpadIdType started_id;
   static uint32_t started_style = 0;  // 0: no sensor runs
@@ -568,7 +572,8 @@ bool GyroStick(HidNpadIdType id, uint32_t styles, bool wanted, float& out_x, flo
   if (speed < 0.004f)  // the hand's own shaking, about 1.5 degrees a second
     return false;
   constexpr float kFull = 32767.0f, kDeadZone = 7000.0f;
-  const float full_speed = 1.2f / float(REXCVAR_GET(input_gyro_sensitivity));
+  const float full_speed =
+      1.2f / float(aiming ? REXCVAR_GET(input_gyro_sensitivity_aim) : REXCVAR_GET(input_gyro_sensitivity));
   const float push = kDeadZone + (kFull - kDeadZone) * std::min(1.0f, speed / full_speed);
   out_x = push * x / speed;
   out_y = push * y / speed;
@@ -1502,7 +1507,8 @@ void SwitchInputDriver::Poll(size_t index) {
   gamepad.thumb_ry = ClampStickAxis(right.y);
   if (const int32_t mode = REXCVAR_GET(input_gyro_aim); slot.ordinal == 0) {
     float x = 0.0f, y = 0.0f;
-    if (GyroStick(slot.npad_id, padGetStyleSet(&slot.pad), mode == 2 || (mode == 1 && gamepad.left_trigger), x, y)) {
+    if (GyroStick(slot.npad_id, padGetStyleSet(&slot.pad), mode == 2 || (mode == 1 && gamepad.left_trigger),
+                  gamepad.left_trigger != 0, x, y)) {
       gamepad.thumb_rx = ClampStickAxis(s32(right.x + x));
       gamepad.thumb_ry = ClampStickAxis(s32(right.y + y));
     }

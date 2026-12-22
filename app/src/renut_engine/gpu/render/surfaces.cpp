@@ -196,11 +196,14 @@ std::unordered_map<uint64_t, uint8_t> g_depth_view_formats;
 std::unordered_map<uint64_t, uint8_t> g_float16_views;
 // SetTilingExtentLocked; 0 x 0 when not tiling.
 // fc4-nx (2026-11-10, banjo_renut_resolve_extents): the guest width/height that resolves reached past their targets'
-// edges, by view shape (TargetKey's pitch, samples and scale: every target of a tiled pass, colour and depth, shares it).
+// edges, by view shape (TargetKey's pitch and samples: every target of a tiled pass, colour and depth, shares it).
+// fc4-nx (2026-12-22): not by scale any more, the sizes are guest ones. FC4 binds headers of 1280x16 for passes of
+// 1280x704; after a change of the 3D resolution in play the new scale had no extents, 16 lines are too few to grow from
+// (more than twice), and the picture was black but for its top lines wherever such a pass was drawn.
 // FC4 tiles its G-buffer (two tiles, 0-864 and 864-1280, in 880-pitch surfaces) through D3D tiling Renut does not see;
 // it draws each pass once at screen coordinates, so the targets must reach the screen's edge.
 std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t>> g_resolve_extents;
-constexpr uint64_t kViewShapeMask = 0xEFFFF000ull;
+constexpr uint64_t kViewShapeMask = 0x0FFFF000ull;
 uint32_t g_tiling_width = 0;
 uint32_t g_tiling_height = 0;
 
@@ -1915,22 +1918,6 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
   } else if (!slot) {
     slot = std::make_unique<HostSurface>();
     slot->guest_va = surface_va;
-  }
-  // fc4-nx (2026-12-22): the size this view has grown to at the other scales, too. FC4 binds headers smaller than what it
-  // draws; the target of a 3D resolution changed in play started at the header's size again and nothing grew it (the
-  // whole picture but its top 32 lines black).
-  for (uint64_t code = 0; code < RenderScale::kCount; ++code) {
-    const auto twin = g_targets.find((key & ~(uint64_t(7) << 29)) | code << 29);
-    if (code != scale.code && twin != g_targets.end() && twin->second && twin->second->texture &&
-        (twin->second->width > min_width || twin->second->height > min_height)) {
-      static uint32_t logged = 0;
-      if (logged++ < 32)
-        RGPU_INFO("[renut] target of surface {:08X} at {:.3g}x: {}x{} made {}x{}, as at {:.3g}x", surface_va,
-                  scale.Factor(), min_width, min_height, std::max(min_width, twin->second->width),
-                  std::max(min_height, twin->second->height), twin->second->scale.Factor());
-      min_width = std::max(min_width, twin->second->width);
-      min_height = std::max(min_height, twin->second->height);
-    }
   }
   ++g_surface_epoch;
   slot->tiled = tiled;
