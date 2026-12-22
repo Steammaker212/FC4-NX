@@ -29,13 +29,12 @@ Started from [katamari-nx](https://github.com/ChanseyIsTheBest/katamari-nx) (fil
 <table>
 <tr>
 <td align="center" width="170">
-<a href="https://github.com/Steammaker212"><img src="https://github.com/Steammaker212.png?size=240" width="120" alt="Steammaker212"></a><br>
-<b><a href="https://github.com/Steammaker212">Steammaker212</a></b>
+<a href="https://discord.com/users/607507348323434496"><img src="https://avatar-cyan.vercel.app/api/pfp/607507348323434496/smallimage" width="128" alt="Steam_DuB on Discord"></a>
 </td>
 <td>
-<b>Creator and maintainer of Far Cry 4 NX.</b><br>
+<b>Steam_DuB</b> (<a href="https://github.com/Steammaker212">Steammaker212</a>), creator and maintainer of Far Cry 4 NX.<br>
 Started the port, runs and tests it on real hardware, and decides where it goes.<br><br>
-Discord: <a href="https://discord.com/users/607507348323434496"><b>Steam_DuB</b></a>
+<a href="https://discord.com/users/607507348323434496"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Favatar-cyan.vercel.app%2Fapi%2F607507348323434496&query=%24.display_name&label=Discord&logo=discord&logoColor=white&color=5865F2&style=for-the-badge" alt="Discord: Steam_DuB"></a>
 </td>
 </tr>
 </table>
