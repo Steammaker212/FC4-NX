@@ -181,6 +181,11 @@ struct ReplayConstants {
 extern bool g_group_pointers_verify;
 extern uint64_t g_group_pointer_reads, g_group_pointer_differ;
 
+// fc4-nx (2026-12-23, fc4_skip_hidden_views; d3d/hooks/fc4_hooks.cpp): set on the render thread around the replay of a
+// view that a later view of the same frame draws over completely: its draws and resolves at the view's size are left out.
+extern bool g_view_hidden;
+extern uint64_t g_hidden_view_draws, g_hidden_view_resolves;
+
 // A draw from a device state snapshot (kDeviceSnapshotSize bytes laid out as
 // the guest D3DDevice). Without 'replay', every float constant is the
 // snapshot's.

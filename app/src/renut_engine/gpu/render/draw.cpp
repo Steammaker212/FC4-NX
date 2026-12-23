@@ -98,6 +98,10 @@ REXCVAR_DEFINE_STRING(banjo_renut_diag_snapshot, "", "Banjo/Diagnostics",
 REXCVAR_DEFINE_STRING(banjo_renut_diag_skip_ps, "", "Banjo/Diagnostics",
                       "fc4-nx (2026-11-10): draws with these pixel shaders (comma-separated hex hashes, as the trace's "
                       "'shaders:' lines name them) are not drawn");
+REXCVAR_DEFINE_STRING(banjo_renut_diag_trace_ps, "", "Banjo/Diagnostics",
+                      "fc4-nx (2026-12-23): with banjo_renut_diag_resolve_trace, every draw of a traced frame with one of these "
+                      "pixel shaders (comma-separated hex hashes, * for all into a 1280x720 target): its size, blend, texture "
+                      "and pixel constants c64-c67 and c252-c255");
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_cpu_reads, false, "Banjo/Diagnostics",
                     "fc4-nx (2026-11-10, Windows): log the guest CPU's first access to each resolve destination "
                     "(page guards on its virtual views; render/cpu_read_watch.cpp)");
@@ -12808,6 +12812,19 @@ HostTexture *DiagSnapshotTextureLocked() {
 uint64_t g_restore_draws_skipped = 0;
 void NoteGbufferVsDraw(const GuestDevice &device, const DrawCall &call);
 bool DiagGbufferVsOn();
+// fc4-nx (2026-12-23, fc4_skip_hidden_views; render/draw.h): the main view's targets are 1280 or 640 wide at every step;
+// shadow maps and the small luminance and glow steps are drawn as before.
+bool g_view_hidden = false;
+uint64_t g_hidden_view_draws = 0, g_hidden_view_resolves = 0;
+bool HiddenViewWidth(u32 width) { return width == 1280 || width == 640; }
+bool HiddenViewDrawLocked(const GuestDevice &device) {
+  Targets t;
+  if (!GatherTargets(device, t) || !HiddenViewWidth(t.width))
+    return false;
+  ++g_hidden_view_draws;
+  return true;
+}
+
 // hw43: 'call' for the diagnostic of banjo_renut_diag_vs_draws (here, not in DrawStateLocked: its control flow, and so its
 // PGO profile, stays hw42's).
 bool SkipRestoreDrawLocked(const GuestDevice &device, const DrawCall &call) {
@@ -13241,6 +13258,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const GuestDevice skipping(device_state);
     if (skipping.valid() && DiagSkipDraw(skipping))
       return true;  // fc4-nx (2026-11-10, banjo_renut_diag_skip_ps): not drawn
+    if (g_view_hidden && skipping.valid() && HiddenViewDrawLocked(skipping)) [[unlikely]]
+      return true;  // fc4-nx (2026-12-23, fc4_skip_hidden_views)
     if (skipping.valid() && SkipRestoreDrawLocked(skipping, call))
       return true;  // fc4-nx (2026-11-17, hw41): its depth comes from the kept image
   }
@@ -13273,6 +13292,35 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const GuestDevice device(device_state);
   if (!device.valid())
     return false;
+  if (banjo::renut_gpu::ResolveTraceOn() && !REXCVAR_GET(banjo_renut_diag_trace_ps).empty()) [[unlikely]] {
+    const d3d::Device &dev = device.dev();
+    const ShaderRecord *tps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+    const std::string name = fmt::format("{:016X}", tps ? tps->hash : 0), want = REXCVAR_GET(banjo_renut_diag_trace_ps);
+    if (tps && (want == "*" || want.find(name) != std::string::npos)) {
+      std::string cs;
+      for (const u32 c : {64u, 65u, 66u, 67u, 252u, 253u, 254u, 255u}) {
+        const u32 group = 64 + c / 4;
+        const u8 *bytes = (replay && replay->groups && replay->groups[group])
+                              ? replay->groups[group] + (c % 4) * 16
+                              : reinterpret_cast<const u8 *>(&dev.m_Constants.PixelShaderF[c][0]);
+        float v[4];
+        for (int k = 0; k < 4; ++k) {
+          u32 w;
+          std::memcpy(&w, bytes + k * 4, 4);
+          v[k] = std::bit_cast<float>(std::byteswap(w));
+        }
+        cs += fmt::format(" c{}=({:.9g},{:.9g},{:.9g},{:.9g})", c, v[0], v[1], v[2], v[3]);
+      }
+      const TextureFetch f = TextureFetch::FromGuest(dev.m_Constants.TextureFetch[0]);
+      const ShaderRecord *tvs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+      REXLOG_INFO("[layer] draw {} ps {} vs {:016X}: {} of primitive {}, blend {:08X} mask {:X} alpha ref {:.4g} colour control "
+                  "{:08X}, scissor {:08X}-{:08X}, t0 {:05X} format {} {}x{};{}", g_trace_draws, name, tvs ? tvs->hash : 0,
+                  call.count, u32(call.primitive), u32(dev.m_ControlPacket.BlendControl0),
+                  u32(dev.m_ValuesPacket.ColorMask) & 0xF, float(dev.m_ValuesPacket.AlphaRef),
+                  u32(dev.m_ControlPacket.ColorControl), u32(dev.m_WindowPacket.WindowScissorTL),
+                  u32(dev.m_WindowPacket.WindowScissorBR), f.dword[1] >> 12, f.dword[1] & 0x3F, (f.dword[2] & 0x1FFF) + 1, ((f.dword[2] >> 13) & 0x1FFF) + 1, cs);
+    }
+  }
   if (banjo::renut_gpu::ResolveTraceOn() && g_trace_draws <= 3) {
     // fc4-nx (2026-11-10, diagnostic): the first draws' depth/stencil/colour state after each change of targets.
     const d3d::Device &dev = device.dev();
@@ -17780,7 +17828,11 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
     return src.x2 > src.x1 && src.y2 > src.y1;
   };
 
-  if (surface && dest_texture_va) {
+  // fc4-nx (2026-12-23, fc4_skip_hidden_views): the copy only; the clears after it are done.
+  const bool hidden = g_view_hidden && surface && HiddenViewWidth(surface->width);
+  if (hidden)
+    ++g_hidden_view_resolves;
+  if (surface && dest_texture_va && !hidden) {
     if (surface->depth) {
       HostTexture *dest =
           dest_level == 0 && dest_slice == 0

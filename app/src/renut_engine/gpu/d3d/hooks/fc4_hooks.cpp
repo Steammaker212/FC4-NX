@@ -20,6 +20,7 @@
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
+#include "renut_engine/gpu/render/draw.h"
 #include "renut_engine/gpu/backend/black_watch.h"
 
 #include <rex/cvar.h>
@@ -115,6 +116,42 @@ BANJO_RENUT_HOOK_RAW(sub_838B6DE8) {
     RGPU_INFO("[trace] tile list {:08X}: {} entries, {} kept; {:08X} of {:08X}, {} KB free", dest, count, kept, position, end,
               int32_t(end - position) >> 10);
 }
+
+// fc4-nx (2026-12-23, the loading screen): sub_828ECB20 draws the frame's views, one after the other (renderer + 1184 the
+// list, + 1188 its count in the top 18 bits, 224 bytes each: + 4 the view's description, whose word + 76 is 0 for a whole
+// scene, + 8 its state, whose word + 3344 is the screen it is swapped to, + 48 / + 52 its size), each through
+// sub_828EC960. While KYRAT is up there are two for one screen: two full 3D pipelines, two covers and two layers of mist a
+// swap, the second over the first. In play and in the cutscenes there is one.
+REXCVAR_DEFINE_BOOL(fc4_skip_hidden_views, true, "Far Cry 4",
+                    "A view that a later view of the same frame draws over completely (the loading screen draws two, each "
+                    "with the whole 3D pipeline and its mist) is not drawn. Off: as the game asks");
+BANJO_RENUT_HOOK_RAW(sub_828EC960) {
+  const auto word = [](u32 va) { const auto *p = GuestPtr<const be_u32>(va); return p ? u32(*p) : 0u; };
+  static const bool on = REXCVAR_GET(fc4_skip_hidden_views);
+  const u32 renderer = ctx.r3.u32, view = ctx.r4.u32;
+  const u32 first = word(renderer + 1184), views = word(renderer + 1188) >> 14, end = first + views * 224;
+  bool hidden = false;
+  if (on && views > 1 && views < 64 && view >= first && view < end && word(word(view + 4) + 76) == 0) {
+    for (u32 later = view + 224; later < end && !hidden; later += 224)
+      hidden = word(word(later + 4) + 76) == 0 && word(word(later + 8) + 3344) == word(word(view + 8) + 3344) &&
+               word(later + 48) == word(view + 48) && word(later + 52) == word(view + 52);
+  }
+  static bool was = false;
+  static uint32_t logged = 0;
+  if (view == first && hidden != was && logged < 40) {
+    ++logged;
+    was = hidden;
+    RGPU_INFO("[fc4] {} views, the first of {}x{}: {}; {} draws and {} resolves of hidden views left out so far", views,
+              word(view + 48), word(view + 52), hidden ? "drawn over by a later one, left out" : "drawn",
+              g_hidden_view_draws, g_hidden_view_resolves);
+  }
+  if (hidden)
+    render_thread::Queue([] { g_view_hidden = true; });
+  __imp__sub_828EC960(ctx, base);
+  if (hidden)
+    render_thread::Queue([] { g_view_hidden = false; });
+}
+
 BANJO_RENUT_HOOK_RAW(sub_83F18790) { AsyncNote(3, "slot free", ctx.r3.u32, ctx.r4.u32); __imp__sub_83F18790(ctx, base); }
 
 // fc4-nx (2026-11-09, debug, fc4_renut_cb_trace): command buffer creation and Begin, with their callers.
