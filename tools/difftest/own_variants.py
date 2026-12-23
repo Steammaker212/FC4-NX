@@ -17,6 +17,11 @@ args = sys.argv[1:]
 broken = '--break' in args
 if broken:
     args.remove('--break')
+table = None
+if '--literals' in args:  # <shader_cache_switch.cpp>: the pixel constants the shader defines itself, as the renderer writes them
+    i = args.index('--literals')
+    table = os.path.abspath(args[i + 1])
+    del args[i:i + 2]
 limit = 1000
 if '--limit' in args:
     i = args.index('--limit')
@@ -33,8 +38,19 @@ EXTRA = {'sin': lambda x: g.f32(g.math.sin(x)) if g.math.isfinite(x) else float(
          'cos': lambda x: g.f32(g.math.cos(x)) if g.math.isfinite(x) else float('nan')}
 
 
-def pin(defs):
+LITERALS = {}
+if table:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    import fold_literals
+    LITERALS = fold_literals.literals(table)
+
+
+def pin(defs, name=''):
     FIELD.clear()
+    for r, words in LITERALS.get(name[3:], {}).items():
+        for c, w in zip('xyzw', words):
+            FIELD[(3, r, c)] = (0xFFFFFFFF, w)
+    FIELD[(4, 83, 'w')] = (0xFFFFFFFF, 0x7F7FFFFF)  # SharedConstants::flt_max, always
     for k, v in defs:
         r = k - 950
         if 950 <= k <= 957:
@@ -89,7 +105,7 @@ for ln in open(vfile):
 exact = near = bad = skipped = 0
 lives = []
 for name, defs in work:
-    pin(defs)
+    pin(defs, name)
     wrong = [(k, v ^ (0x11 if k <= 957 else 0x01) if 950 <= k <= 973 else v) for k, v in defs] if broken else list(defs)
     try:
         _, pa = g.prepare(os.path.join(before, name + '.glsl'), list(defs))

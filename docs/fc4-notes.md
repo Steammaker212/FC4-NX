@@ -1985,3 +1985,10 @@ the default settings on the base on as they are tuned for accuracy and performan
   ship its glsl_opt49 text. tree_variants.py is only for passes without constants: it leaves the words random.
 - **The loading screen (KYRAT)**: 17-22 fps, GPU 45-58 ms. PS ECF970E2 (the UI) draws 9.5 Mpx a frame there, ten full
   screens blended over each other, 15.9 ms; the 3D scene is still drawn behind it.
+- **The mist, done (2026-12-23)**: ECF970E2 and 5B04883C (the UI's two shaders) carry sRGB's encode and decode curve in their
+  literals and apply one after the other: x stays x (1.2e-7 / 2.3e-7 at most over 18 variants, own_variants.py --literals).
+  tools/ui_curve.py leaves the pair out and writes the Xenos gamma decode as the largest of its four lines (every float in
+  0..1 gives the same bits: --check). 156 -> 90 instructions, 16 -> 4 of them MUFU, 1.67 -> 1.04 ns a pixel. Loading screen
+  49.9 -> 38.1 ms of GPU, 17-22 -> 24-27 fps. Overrides only (out/shader_override_1223), no key.
+- Dead end: every shader's literals as GLSL constants (tools/fold_literals.py, 288 registers in 82 of the 94 overrides):
+  78,705 -> 79,136 instructions over 188 variants. uam gains nothing from them.
