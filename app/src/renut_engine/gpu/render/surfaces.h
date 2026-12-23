@@ -157,6 +157,11 @@ struct HostSurface {
   std::vector<DepthImage::View> handover_views;
   uint32_t handed = 0;
   bool stencil_used = false;
+  // fc4-nx (2026-12-23, fc4_restore_swap): the destination whose restore needs this target's image (HostTexture::restore_from;
+  // counted in 'handed'), and, once it was given at the clear of the left columns, where the columns begin that no clear has
+  // filled yet (0: none).
+  HostTexture *restore_to = nullptr;
+  int32_t restore_hole_x = 0;
   // fc4-nx (2026-11-13, hw29b, banjo_renut_color_to_depth_target_bits): the stencil bits draws on this depth target read
   // (the read masks of tests that can fail) or count with (the write masks of increments and decrements), and the
   // colour-to-depth transfers into it so far.

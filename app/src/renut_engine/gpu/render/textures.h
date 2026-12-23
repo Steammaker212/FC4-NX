@@ -143,6 +143,15 @@ struct HostTexture {
   // words (a restore draw sampled them): each whole resolve into it also copies its source's image into restore_depth
   // (a depth target of the source's format, size and samples), restore_depth_sig the resolve's signature then.
   bool restore_wanted = false;
+  // fc4-nx (2026-12-23, fc4_restore_swap): the same without the two copies. restore_from: the depth target (its image and
+  // writes then) that still holds this destination's resolve; at its clear restore_image takes that image, and the restore
+  // gives it to the depth target it is for. restore_image_writes: the writes of the target it last came from.
+  // restore_uses: the restores since the last resolve, and between the two before (more than one: copied, not given).
+  std::shared_ptr<DepthImage> restore_image;
+  uint64_t restore_image_sig = 0, restore_image_writes = 0;
+  HostSurface *restore_from = nullptr;
+  uint64_t restore_from_generation = 0, restore_from_writes = 0;
+  uint32_t restore_uses = 0, restore_uses_last = 0;
   // fc4-nx (2026-11-17, hw39, banjo_renut_tile_handover): this destination was handed a colour target's image at the
   // first of two tile resolves (FC4's predicated G-buffer: columns 0-tile_x2, then tile_x2-width, each resolve followed
   // by a clear of its rect). tile_from: the target whose image it took at the first tile's clear, and that target's

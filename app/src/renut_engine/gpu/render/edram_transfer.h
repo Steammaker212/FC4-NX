@@ -5,6 +5,7 @@
 
 namespace renut::gpu {
 struct HostSurface;
+struct HostTexture;
 // Before a depth target is bound: if a 32-bit colour target over the same EDRAM was written after it, the depth and
 // stencil become that colour target's words (as on the console, where both are the same memory). Caller holds the
 // render lock; the framebuffer bound before is unbound.
@@ -25,6 +26,10 @@ bool AliasWritersOn();
 // depth resolve's words (BindEffects::depth_words of the bound slots, texture_mask's bits) is noted on that target.
 struct BindEffects;
 bool RestoreCopyOn();
+bool RestoreSwapOn();  // fc4-nx (2026-12-23): fc4_restore_swap and its A/B (254)
+bool RestoreImageCurrent(const HostTexture *t);  // its restore_image is its last resolve's
+bool SnapshotRestoreDepthLocked(HostSurface *surface, HostTexture *dest);  // render/draw.cpp
+void RestoreSwapConsumeLocked(HostSurface *depth, HostTexture *t);  // render/draw.cpp: the image given to 'depth'
 bool RestoreSkipOn();  // fc4-nx (2026-11-17, hw41): banjo_renut_restore_skip_draw and its A/B (238)
 bool IsRestorePs(uint64_t ps_hash);  // banjo_renut_depth_restore_ps lists it
 void NoteRestoreDraw(HostSurface *color, uint64_t ps_hash, uint32_t mask, uint32_t color_count, uint32_t alpha_func,

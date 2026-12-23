@@ -321,6 +321,7 @@ function(renut_gpu_setup TARGET)
     renut_host_shader(${TARGET} ui_upscale_rcas_ps ps_6_0)
     renut_host_shader(${TARGET} ui_upscale_easu_lite_ps ps_6_0)  # hw25: filter 2, one pass
     renut_host_shader(${TARGET} ui_depth_upscale_ps ps_6_0)
+    renut_host_shader(${TARGET} color_to_zs_ps ps_6_0)  # fc4-nx (2026-12-23, fc4_stencil_copy)
     renut_host_shader(${TARGET} color_to_depth_ps ps_6_0)  # fc4-nx (2026-11-10, banjo_renut_color_to_depth)
     renut_host_shader(${TARGET} rectangle_list_gs gs_6_0)
     renut_host_shader(${TARGET} point_sprite_gs gs_6_0)

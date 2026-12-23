@@ -2353,6 +2353,7 @@ int g_materialise_cause = 9;
 // gets that resolve drawn now, so the texture is its own by the time the draw binds it and no answer kept from an earlier
 // draw can name the image the draw is about to write. Otherwise a depth target's image can be sampled while it is only
 // tested. The same words as FastDrawLocked's and the full path's depth writes (the raw device's: a superset of the key's).
+const HostSurface *g_restore_clear_bind = nullptr;  // fc4-nx (2026-12-23, fc4_restore_swap): bound now by its own clear
 [[gnu::always_inline]] inline void HandOverBeforeDrawLocked(const Targets &t, u32 depth_control, u32 stencil_ref_mask) {
   const bool writes = ((depth_control & 2) && (depth_control & 4)) ||
                       ((depth_control & 1) && ((stencil_ref_mask >> 16) & 0xFF) != 0);
@@ -2627,7 +2628,7 @@ bool BindTargets(const Targets &t, bool depth_writes = true) {
   if (t.depth && t.depth->handed) {
     // banjo-nx (2026-10-28, banjo_deko3d_depth_handover_readonly): a draw that writes neither leaves the image as the
     // resolve read it ('writes', which the hand-over checks, moves only for those): the resolve stays left out.
-    if (!depth_writes && !transfer && banjo::renut_gpu::DepthHandOverReadOnlyOn()) {
+    if (!depth_writes && !transfer && !t.depth->restore_hole_x && banjo::renut_gpu::DepthHandOverReadOnlyOn()) {
       banjo::renut_gpu::CountHandOver(6);
     } else {
       g_materialise_cause = depth_writes ? 7 : 9;  // banjo-nx (2026-10-28, diagnostic)
@@ -12089,7 +12090,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
                                  ((fast_dc & 1) && ((f.kp_hot.stencil_ref_mask >> 16) & 0xFF) != 0);
   if (targets_changed || !g_bound.framebuffer || g_bound.framebuffer != f.bound_framebuffer ||
       f.bind_layout_epoch != g_layout_epoch || f.framebuffer_epoch != FramebufferEpochLocked() ||
-      (targets.depth && targets.depth->handed && (fast_depth_writes || !banjo::renut_gpu::DepthHandOverReadOnlyOn())) ||
+      (targets.depth && targets.depth->handed &&
+       (fast_depth_writes || targets.depth->restore_hole_x || !banjo::renut_gpu::DepthHandOverReadOnlyOn())) ||
       // kameo-nx (2026-11-03, banjo_deko3d_depth_read_layout): a draw that writes a depth target left in the read layout.
       (fast_depth_writes && targets.depth && targets.depth->layout != plume::RenderTextureLayout::DEPTH_WRITE) ||
       (gpu_profile::Timed() && !banjo::renut_gpu::DiagGpuShadersOn())) {
@@ -13006,8 +13008,9 @@ bool SkipRestoreDrawLocked(const GuestDevice &device, const DrawCall &call) {
                           : !d                                           ? 2
                           : !reads_d                                     ? 3
                           : !IsDepthWordsDestinationLocked(d)            ? 4
-                          : !d->restore_depth || !d->restore_depth->texture || !d->restore_depth_sig ||
-                                  d->restore_depth_sig != d->resolve_signature
+                          : !RestoreImageCurrent(d) &&  // fc4-nx (2026-12-23, fc4_restore_swap)
+                                  (!d->restore_depth || !d->restore_depth->texture || !d->restore_depth_sig ||
+                                   d->restore_depth_sig != d->resolve_signature)
                               ? 5
                           : d->depth_skipped ? 6
                                              : 7;
@@ -15819,7 +15822,10 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
     t.depth->stencil_used = true;
     SasrtWarnStencilOnD32f(t.depth, true, first_stencil);  // a clear
   }
-  if (!BindTargets(t))
+  g_restore_clear_bind = t.depth;  // fc4-nx (2026-12-23, fc4_restore_swap)
+  const bool bound = BindTargets(t);
+  g_restore_clear_bind = nullptr;
+  if (!bound)
     return;
   plume::RenderCommandList *cmd = State().command_list;
   const plume::RenderRect host_rect = ScaleRect(rect, t.scale);
@@ -16295,9 +16301,116 @@ bool TakeImageLocked(HostTexture &d, HostSurface &s) {
   return true;
 }
 
+// fc4-nx (2026-12-23, fc4_restore_swap): FC4 resolves its scene depth, clears that target in two tiles and later restores
+// the depth (with its stencil) into another target: the image kept for it was one copy at the resolve and one at the
+// restore (2.6 ms a frame). Now the image itself goes: the target gives it at its first clear after the resolve (and takes
+// the image of the restore before), the restore gives it to its target. Whatever touches the target in another way first
+// gets the copy as before (SnapshotRestoreDepthLocked), or the columns no clear has filled yet (RestoreSwapRepairLocked).
+uint64_t g_restore_swaps[5] = {};  // given at a clear, given to a restore's target, copied after all, repaired, dropped
+
+void RestoreSwapDropLocked(HostSurface *s) {
+  if (!s->restore_to)
+    return;
+  s->restore_to->restore_from = nullptr;
+  s->restore_to = nullptr;
+  s->restore_hole_x = 0;
+  if (s->handed)
+    --s->handed;
+}
+
+// The columns from restore_hole_x on, which only the image given away still has.
+void RestoreSwapRepairLocked(HostSurface *s) {
+  HostTexture *d = s->restore_to;
+  plume::RenderCommandList *cmd = State().command_list;
+  if (!d || !s->restore_hole_x || !d->restore_image || !d->restore_image->texture || !d->restore_image_sig || !cmd)
+    return;
+  const int32_t x = s->scale.Coord(s->restore_hole_x), w = int32_t(s->scale.Size(s->width)),
+                h = int32_t(s->scale.Size(s->height));
+  g_bound.framebuffer = nullptr;
+  TransitionDepthImageLocked(*d->restore_image, plume::RenderTextureLayout::COPY_SOURCE);
+  TransitionSurfaceLocked(s, plume::RenderTextureLayout::COPY_DEST);
+  const plume::RenderBox box(x, 0, w, h);
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(s->texture.get(), 0, 0),
+                         plume::RenderTextureCopyLocation::Subresource(d->restore_image->texture.get(), 0, 0), uint32_t(x), 0,
+                         0, &box);
+  if (const uint64_t n = ++g_restore_swaps[3]; n <= 4 || (n & (n - 1)) == 0)
+    RGPU_INFO("[renut] depth restore swap: {} used before its second tile was cleared: those columns copied back ({} so far; "
+              "fc4_restore_swap)", s->guest_va, n);
+}
+
+// 'fills': the clear writes the depth, and the stencil where one is used.
+void RestoreSwapBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, bool fills) {
+  HostTexture *d = surface->restore_to;
+  const int32_t w = int32_t(surface->width), h = int32_t(surface->height);
+  const bool rows = clear_rect && fills && clear_rect->top <= 0 && clear_rect->bottom >= h;
+  if (surface->restore_hole_x) {
+    if (!clear_rect && g_restore_clear_bind == surface)
+      return;  // bound by the clear that made it
+    if (!(rows && clear_rect->left <= surface->restore_hole_x && clear_rect->right >= w))
+      RestoreSwapRepairLocked(surface);
+    RestoreSwapDropLocked(surface);
+    return;
+  }
+  if (surface->generation != d->restore_from_generation || surface->writes != d->restore_from_writes) {
+    ++g_restore_swaps[4];
+    RestoreSwapDropLocked(surface);
+    return;
+  }
+  const bool left = rows && clear_rect->left <= 0 && clear_rect->right > 0;
+  // (another destination sampling this image, or the switch off meanwhile: the copy)
+  if (left && surface->handed == 1 && RestoreSwapOn()) {
+    if (d->restore_image &&
+        (d->restore_image->host_width != surface->scale.Size(surface->width) ||
+         d->restore_image->host_height != surface->scale.Size(surface->height) ||
+         d->restore_image->format != surface->format || d->restore_image->samples != surface->samples)) {
+      RetireDepthImageLocked(*d->restore_image);
+      d->restore_image.reset();
+    }
+    if (!d->restore_image) {
+      auto image = std::make_shared<DepthImage>();
+      if (MakeDepthImageLocked(*surface, *image)) {
+        d->restore_image = std::move(image);
+        d->restore_image_writes = 0;
+      }
+    }
+    if (d->restore_image) {
+      SwapDepthImageLocked(*surface, *d->restore_image);
+      // An image's writes only ever grow, whichever target has it (what tells two contents of it apart).
+      const uint64_t writes = surface->writes;
+      surface->writes = std::max(surface->writes, d->restore_image_writes) + 1;
+      d->restore_image_writes = writes;
+      d->restore_image_sig = d->resolve_signature;
+      if (d->restore_depth) {  // the copy it replaces
+        Video::RetireLocked(std::move(d->restore_depth->texture));
+        d->restore_depth.reset();
+        d->restore_depth_sig = 0;
+      }
+      if (const uint64_t n = ++g_restore_swaps[0]; n <= 2 || (n & (n - 1)) == 0)
+        RGPU_INFO("[renut] depth restore swap: {} images given at the clear, {} to a restore's target, {} copied after all, {} "
+                  "repaired, {} dropped (fc4_restore_swap)", n, g_restore_swaps[1], g_restore_swaps[2], g_restore_swaps[3],
+                  g_restore_swaps[4]);
+      if (clear_rect->right >= w)
+        RestoreSwapDropLocked(surface);
+      else
+        surface->restore_hole_x = clear_rect->right;
+      return;
+    }
+  }
+  RestoreSwapDropLocked(surface);
+  if (SnapshotRestoreDepthLocked(surface, d))
+    d->restore_depth_sig = d->resolve_signature;
+  ++g_restore_swaps[2];
+}
+
 void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags) {
   if (!surface || !surface->handed)
     return;
+  if (surface->restore_to) {
+    RestoreSwapBeforeBindLocked(surface, clear_rect,
+                                (clear_flags & 0x10) && ((clear_flags & 0x20) || !surface->stencil_used));
+    if (surface->handed == (surface->restore_to ? 1u : 0u))
+      return;
+  }
   // A colour target: bit 0 of the flags says this clear fills it (ClearTargets); the clear writes all its channels.
   const bool fills = surface->depth ? (clear_flags & 0x10) && ((clear_flags & 0x20) || !surface->stencil_used)
                                     : (clear_flags & 1u) != 0;
@@ -17012,6 +17125,16 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
 }
 
 void DepthHandOverForgetLocked(HostTexture &d) {
+  if (d.restore_from) {  // fc4-nx (2026-12-23, fc4_restore_swap)
+    if (Video::EnsureCommandListLocked())
+      RestoreSwapRepairLocked(d.restore_from);
+    RestoreSwapDropLocked(d.restore_from);
+  }
+  if (d.restore_image) {
+    RetireDepthImageLocked(*d.restore_image);
+    d.restore_image.reset();
+    d.restore_image_sig = 0;
+  }
   UnhandLocked(d);
   d.held_current = false;
   if (d.held) {
@@ -17020,10 +17143,31 @@ void DepthHandOverForgetLocked(HostTexture &d) {
   }
 }
 
+// fc4-nx (2026-12-23, fc4_restore_swap): the restore of 't''s resolve into 'depth': its image becomes that target's.
+void RestoreSwapConsumeLocked(HostSurface *depth, HostTexture *t) {
+  if (HostSurface *from = t->restore_from) {
+    RestoreSwapRepairLocked(from);
+    RestoreSwapDropLocked(from);
+  }
+  SwapDepthImageLocked(*depth, *t->restore_image);
+  const uint64_t writes = depth->writes;
+  depth->writes = std::max(depth->writes, t->restore_image_writes) + 1;
+  t->restore_image_writes = writes;
+  t->restore_image_sig = 0;
+  ++g_restore_swaps[1];
+}
+
 void DepthHandOverBeforeRetireLocked(HostSurface *surface) {
   if (!surface || !surface->handed)
     return;
   const bool list = Video::EnsureCommandListLocked();
+  if (HostTexture *d = surface->restore_to) {  // fc4-nx (2026-12-23, fc4_restore_swap)
+    const bool copy = list && !surface->restore_hole_x && surface->generation == d->restore_from_generation &&
+                      surface->writes == d->restore_from_writes;
+    RestoreSwapDropLocked(surface);
+    if (copy && SnapshotRestoreDepthLocked(surface, d))
+      d->restore_depth_sig = d->resolve_signature;
+  }
   std::vector<HostTexture *> holders;
   for (HostTexture *d : g_handed)
     if (d->handed_from == surface)
@@ -18002,6 +18146,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   plume::RenderCommandList *cmd = s.command_list;
   static uint32_t depth_logged = 0;
 
+  if (surface && surface->restore_hole_x)  // fc4-nx (2026-12-23, fc4_restore_swap)
+    DepthHandOverBeforeBindLocked(surface, nullptr, 0);
   // The source rect within the target and the destination level.
   auto fit = [&](const HostTexture *dest, ClearRect &src) {
     const uint32_t level_w = std::max(1u, dest->width >> dest_level);
@@ -18061,10 +18207,24 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         // fc4-nx (2026-11-16, hw38, banjo_renut_color_to_depth_copy): a destination FC4 restores a depth target from:
         // the source's image as it is now kept (copied before the resolve, which may hand the image over).
         bool snapped = false;
-        if (dest->restore_wanted && dest->restore_depth_sig != sig && src.x1 == 0 && src.y1 == 0 &&
-            src.x2 == int32_t(surface->width) && src.y2 == int32_t(surface->height) && dest_x == 0 && dest_y == 0 &&
-            RestoreCopyOn())
-          snapped = SnapshotRestoreDepthLocked(surface, dest);
+        bool give = false;  // fc4-nx (2026-12-23, fc4_restore_swap): the image itself at the clear, no copy now
+        if (dest->restore_wanted && dest->restore_depth_sig != sig && !(dest->restore_image_sig == sig) &&
+            !(dest->restore_from == surface && !surface->restore_hole_x && dest->resolve_signature == sig) && src.x1 == 0 &&
+            src.y1 == 0 && src.x2 == int32_t(surface->width) && src.y2 == int32_t(surface->height) && dest_x == 0 &&
+            dest_y == 0 && RestoreCopyOn()) {
+          dest->restore_uses_last = dest->restore_uses;
+          dest->restore_uses = 0;
+          give = RestoreSwapOn() && dest->restore_uses_last <= 1;
+          if (dest->restore_from) {
+            RestoreSwapRepairLocked(dest->restore_from);
+            RestoreSwapDropLocked(dest->restore_from);
+          }
+          if (surface->restore_to)
+            DepthHandOverBeforeBindLocked(surface, nullptr, 0);
+          dest->restore_image_sig = 0;
+          if (!give)
+            snapped = SnapshotRestoreDepthLocked(surface, dest);
+        }
         if (banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
           banjo::renut_gpu::CountSkippedResolve(true);
           if (snapped)
@@ -18092,6 +18252,14 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           dest->last_src[3] = src.y2;
           dest->last_dest_x = dest_x;
           dest->last_dest_y = dest_y;
+          if (give) {  // fc4-nx (2026-12-23, fc4_restore_swap)
+            dest->restore_from = surface;
+            dest->restore_from_generation = surface->generation;
+            dest->restore_from_writes = surface->writes;
+            surface->restore_to = dest;
+            surface->restore_hole_x = 0;
+            ++surface->handed;
+          }
         } else {
           dest->resolve_signature = 0;
         }

@@ -33,9 +33,11 @@
 #include "renut_engine/gpu/render/textures.h"
 
 #include "host_shaders/color_to_depth_ps.spirv.h"
+#include "host_shaders/color_to_zs_ps.spirv.h"
 #include "host_shaders/smaa_vs.spirv.h"
 #if defined(PLUME_DEKO3D)
 #include "host_shaders/color_to_depth_ps.deko3d.h"
+#include "host_shaders/color_to_zs_ps.deko3d.h"
 #include "host_shaders/smaa_vs.deko3d.h"
 #endif
 #if defined(PLUME_DEKO3D)
@@ -43,6 +45,7 @@
 #endif
 #if defined(_WIN32)
 #include "host_shaders/color_to_depth_ps.dxil.h"
+#include "host_shaders/color_to_zs_ps.dxil.h"
 #include "host_shaders/smaa_vs.dxil.h"
 #endif
 
@@ -91,6 +94,17 @@ REXCVAR_DEFINE_STRING(banjo_renut_depth_restore_ps, "1999728A06A0C2BB", "Banjo/R
                       "fc4-nx (2026-11-16, hw37): the pixel shaders (hex hashes, comma-separated) that copy a texture's "
                       "texels unchanged (FC4's depth restore through its 8_8_8_8 view; banjo_renut_color_to_depth_copy)");
 
+REXCVAR_DEFINE_BOOL(fc4_restore_swap, true, "FC4/Graphics",
+                    "fc4-nx (2026-12-23, A/B 254): with banjo_renut_color_to_depth_copy, the image kept for FC4's depth restore "
+                    "is the depth target's own, given at its clear and to the restore's target, not a copy each way (2.6 ms a "
+                    "frame at 720p). The same image: same pixels");
+REXCVAR_DEFINE_BOOL(fc4_stencil_copy, true, "FC4/Graphics",
+                    "fc4-nx (2026-12-23, A/B 255): banjo_renut_color_to_depth's depth and stencil in one pass and one raw copy "
+                    "instead of up to nine full-screen passes (1.5 ms a frame at half resolution). The same bits");
+REXCVAR_DEFINE_INT32(fc4_diag_stencil_check, 0, "Banjo/Diagnostics",
+                     "fc4-nx (2026-12-23): every so many of fc4_stencil_copy's transfers are made both ways and compared pixel by "
+                     "pixel (\"[c2d check]\" in the log). 0: none")
+    .range(0, 100000);
 REXCVAR_DEFINE_BOOL(banjo_renut_diag_color_to_depth, false, "Banjo/Diagnostics",
                     "fc4-nx (2026-11-10): log the stencil bytes (histogram) of some colour words banjo_renut_color_to_depth "
                     "takes");
@@ -215,6 +229,146 @@ plume::RenderPipeline *Pipeline(VideoState &s, plume::RenderFormat format, uint3
   return pipeline.get();
 }
 
+// fc4-nx (2026-12-23, fc4_stencil_copy): the words' depth and stencil (color_to_zs_ps) into an image of 32-bit pairs, laid out
+// as the depth image's pixels, then copied raw over the depth target. The depth is the target's own unless the words have it.
+struct PairTarget {
+  uint32_t w = 0, h = 0;
+  std::unique_ptr<plume::RenderTexture> texture;
+  std::unique_ptr<plume::RenderFramebuffer> framebuffer;
+  plume::RenderTextureLayout layout = plume::RenderTextureLayout::UNKNOWN;
+};
+std::vector<PairTarget> g_pairs;
+
+bool StencilCopyOn() {
+  static const bool on = REXCVAR_GET(fc4_stencil_copy);
+  return on && IsDeko3D() && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 255;
+}
+
+void PairLayoutLocked(VideoState &s, PairTarget &p, plume::RenderTextureLayout layout) {
+  if (p.layout == layout)
+    return;
+  s.command_list->barriers(plume::RenderBarrierStage::GRAPHICS, plume::RenderTextureBarrier(p.texture.get(), layout));
+  p.layout = layout;
+}
+
+bool DepthStencilByCopyLocked(VideoState &s, HostSurface *depth, UtilityPush push, bool depth_from_words, uint32_t width,
+                              uint32_t height) {
+  static std::unique_ptr<plume::RenderShader> ps;
+  static std::unique_ptr<plume::RenderPipeline> pipeline;
+  static bool failed = false;
+  if (failed || !g_pass.vs)
+    return false;
+  if (!pipeline) {
+    failed = true;
+    ps = CreateHostShader(s.device.get(), RENUT_HOST_SHADER(color_to_zs_ps), "color_to_zs_ps");
+    if (!ps)
+      return false;
+    plume::RenderGraphicsPipelineDesc desc;
+    desc.pipelineLayout = s.utility_layout.get();
+    desc.vertexShader = g_pass.vs.get();
+    desc.pixelShader = ps.get();
+    desc.primitiveTopology = plume::RenderPrimitiveTopology::TRIANGLE_LIST;
+    desc.cullMode = plume::RenderCullMode::NONE;
+    desc.renderTargetCount = 1;
+    desc.renderTargetFormat[0] = plume::RenderFormat::R32G32_UINT;
+    desc.renderTargetBlend[0] = plume::RenderBlendDesc::Copy();
+    desc.depthTargetFormat = plume::RenderFormat::UNKNOWN;
+    pipeline = s.device->createGraphicsPipeline(desc);
+    if (!pipeline)
+      return false;
+    pipeline->setName("fc4 depth and stencil words");
+    failed = false;
+  }
+  const uint32_t depth_slot = SurfaceSampleSlotLocked(depth);
+  if (depth_slot == kInvalidDescriptor)
+    return false;
+  PairTarget *pair = nullptr;
+  for (PairTarget &p : g_pairs)
+    if (p.w == width && p.h == height)
+      pair = &p;
+  if (!pair) {
+    if (g_pairs.size() >= 4)
+      return false;
+    PairTarget p;
+    p.w = width;
+    p.h = height;
+    p.texture = s.device->createTexture(plume::RenderTextureDesc::ColorTarget(width, height, plume::RenderFormat::R32G32_UINT));
+    if (!TextureCreated(p.texture.get()))
+      return false;
+    p.texture->setName("fc4 depth and stencil words");
+    const plume::RenderTexture *targets[] = {p.texture.get()};
+    p.framebuffer = s.device->createFramebuffer(plume::RenderFramebufferDesc(targets, 1));
+    if (!p.framebuffer)
+      return false;
+    g_pairs.push_back(std::move(p));
+    pair = &g_pairs.back();
+  }
+  plume::RenderCommandList *cmd = s.command_list;
+  TransitionSurfaceLocked(depth, plume::RenderTextureLayout::SHADER_READ);
+  PairLayoutLocked(s, *pair, plume::RenderTextureLayout::COLOR_WRITE);
+  cmd->setFramebuffer(pair->framebuffer.get());
+  cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(width), float(height)));
+  cmd->setScissors(plume::RenderRect(0, 0, int32_t(width), int32_t(height)));
+  push.param1 = std::bit_cast<float>(depth_slot);
+  push.scale[1] = depth_from_words ? 1.0f : 0.0f;
+  cmd->setPipeline(pipeline.get());
+  cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+  cmd->drawInstanced(3, 1, 0, 0);
+  PairLayoutLocked(s, *pair, plume::RenderTextureLayout::COPY_SOURCE);
+  TransitionSurfaceLocked(depth, plume::RenderTextureLayout::COPY_DEST);
+  const plume::RenderBox box(0, 0, int32_t(width), int32_t(height));
+  cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(depth->texture.get(), 0, 0),
+                         plume::RenderTextureCopyLocation::Subresource(pair->texture.get(), 0, 0), 0, 0, 0, &box);
+  return true;
+}
+
+// fc4_diag_stencil_check: the depth image after the passes and after the copy, compared three frames later.
+struct StencilCheck {
+  std::unique_ptr<plume::RenderBuffer> buffer[2];
+  uint64_t frame = 0, checks = 0, wrong = 0;
+  uint32_t w = 0, h = 0, row = 0;
+  bool pending = false;
+} g_check;
+
+void StencilCheckCopyLocked(VideoState &s, HostSurface *depth, int which, uint32_t w, uint32_t h) {
+  const uint32_t row = (w + 31) & ~31u;
+  if (g_check.w != w || g_check.h != h)
+    g_check.buffer[0].reset(), g_check.buffer[1].reset();
+  g_check.w = w, g_check.h = h, g_check.row = row;
+  auto &b = g_check.buffer[which];
+  if (!b)
+    b = s.device->createBuffer(plume::RenderBufferDesc::ReadbackBuffer(uint64_t(row) * h * 8));
+  if (!b)
+    return;
+  TransitionSurfaceLocked(depth, plume::RenderTextureLayout::COPY_SOURCE);
+  const plume::RenderBox box(0, 0, int32_t(w), int32_t(h));
+  s.command_list->copyTextureRegion(plume::RenderTextureCopyLocation::PlacedFootprint(b.get(), depth->format, w, h, 1, row),
+                                    plume::RenderTextureCopyLocation::Subresource(depth->texture.get(), 0, 0), 0, 0, 0, &box);
+}
+
+void StencilCheckReadLocked() {
+  if (!g_check.pending || TextureFrameLocked() < g_check.frame + 3)
+    return;
+  g_check.pending = false;
+  const auto *a = static_cast<const uint32_t *>(g_check.buffer[0]->map()), *b = static_cast<const uint32_t *>(g_check.buffer[1]->map());
+  uint32_t depth_wrong = 0, stencil_wrong = 0, seen[256] = {}, kinds = 0;
+  if (a && b)
+    for (uint32_t y = 0; y < g_check.h; ++y)
+      for (uint32_t x = 0; x < g_check.w; ++x) {
+        const size_t i = (size_t(y) * g_check.row + x) * 2;
+        depth_wrong += a[i] != b[i];
+        stencil_wrong += (a[i + 1] & 0xFF) != (b[i + 1] & 0xFF);
+        kinds += !seen[a[i + 1] & 0xFF]++;
+      }
+  g_check.buffer[0]->unmap();
+  g_check.buffer[1]->unmap();
+  ++g_check.checks;
+  g_check.wrong += depth_wrong || stencil_wrong;
+  if (g_check.checks <= 5 || g_check.checks % 20 == 0 || (depth_wrong | stencil_wrong))
+    REXLOG_INFO("[c2d check] {}: {}x{}, {} different stencil values; by the copy {} depths and {} stencils differ ({} checks wrong "
+                "so far)", g_check.checks, g_check.w, g_check.h, kinds, depth_wrong, stencil_wrong, g_check.wrong);
+}
+
 } // namespace
 
 namespace {
@@ -334,6 +488,7 @@ uint64_t g_restore_copies = 0, g_restore_same = 0, g_restore_not = 0, g_restore_
 struct RestoreSource {
   HostSurface *surface = nullptr;
   HostTexture *kept = nullptr;
+  HostTexture *image = nullptr;  // fc4-nx (2026-12-23, fc4_restore_swap): its restore_image
 };
 RestoreSource RestoreCopySourceLocked(const HostSurface *color, const HostSurface *depth, const char *&why) {
   HostTexture *t = color->restore_src;
@@ -354,8 +509,15 @@ RestoreSource RestoreCopySourceLocked(const HostSurface *color, const HostSurfac
   const bool same_kind = s && s->depth && s->texture && s->format == depth->format && s->samples == depth->samples &&
                          s->scale == depth->scale && s->width == depth->width && s->height == depth->height &&
                          (s->format_word & 0x3F) == (depth->format_word & 0x3F);
-  if (same_kind && s->writes == t->last_source_writes)
+  if (same_kind && s->writes == t->last_source_writes && !s->restore_hole_x)
     return {s, nullptr};
+  // fc4-nx (2026-12-23, fc4_restore_swap): the source's own image, given at its clear.
+  if (const DepthImage *i = t->restore_image.get();
+      i && i->texture && t->restore_image_sig &&
+      (t->restore_image_sig == t->resolve_signature || color->restore_skipped) && i->format == depth->format &&
+      i->samples == depth->samples && i->host_width == depth->scale.Size(depth->width) &&
+      i->host_height == depth->scale.Size(depth->height))
+    return {nullptr, nullptr, t};
   // hw38: the image kept at that resolve, of the depth target's format, size and samples.
   const HostTexture *k = t->restore_depth.get();
   if (k && k->texture && t->restore_depth_sig && t->restore_depth_sig == t->resolve_signature &&
@@ -373,6 +535,20 @@ RestoreSource RestoreCopySourceLocked(const HostSurface *color, const HostSurfac
   return {};
 }
 }  // namespace
+
+// fc4-nx (2026-12-23)
+bool RestoreSwapOn() {
+  static const bool on = REXCVAR_GET(fc4_restore_swap);
+  return on && IsDeko3D() && RestoreCopyOn() && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 254;
+}
+bool RestoreImageCurrent(const HostTexture *t) {
+  if (t->restore_image && t->restore_image->texture && t->restore_image_sig && t->restore_image_sig == t->resolve_signature)
+    return true;
+  // The target still has it: resolved and not written since.
+  const HostSurface *s = t->restore_from;
+  return s && !s->restore_hole_x && s->generation == t->restore_from_generation && s->writes == t->restore_from_writes &&
+         s->generation == t->last_source_generation && s->writes == t->last_source_writes;
+}
 
 bool IsRestorePs(uint64_t ps_hash) {
   return RestorePs(ps_hash);
@@ -417,6 +593,37 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
     const RestoreSource rs = RestoreCopySourceLocked(color, depth, why);
     HostSurface *src = rs.surface;
     static uint32_t logged = 0;
+    if (rs.image || rs.kept || src)
+      ++color->restore_src->restore_uses;
+    if (rs.image) {  // fc4-nx (2026-12-23, fc4_restore_swap)
+      HostTexture *t = rs.image;
+      static const uint32_t kSwapLabel = gpu_profile::Label("colour to depth (restore given)");
+      gpu_profile::Mark(s, kSwapLabel);
+      if (RestoreSwapOn() && t->restore_uses_last <= 1 && t->restore_uses <= 1) {
+        RestoreSwapConsumeLocked(depth, t);
+      } else {
+        TransitionDepthImageLocked(*t->restore_image, plume::RenderTextureLayout::COPY_SOURCE);
+        TransitionSurfaceLocked(depth, plume::RenderTextureLayout::COPY_DEST);
+        const plume::RenderBox box(0, 0, int32_t(t->restore_image->host_width), int32_t(t->restore_image->host_height));
+        s.command_list->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(depth->texture.get(), 0, 0),
+                                          plume::RenderTextureCopyLocation::Subresource(t->restore_image->texture.get(), 0, 0),
+                                          0, 0, 0, &box);
+        ++depth->writes;
+      }
+#if defined(PLUME_DEKO3D)
+      plume::Deko3DInvalidateZcull(s.command_list);
+#endif
+      if (stencil)
+        depth->stencil_used = true;
+      color->written_channels = 0;
+      color->alias_draws = color->alias_kinds = 0;
+      color->restore_src = nullptr;
+      color->restore_skipped = false;
+      depth->write_seq = NextSurfaceWriteSeq();
+      depth->transfer_seq = color->write_seq;
+      depth->restored_from_seq = std::max(depth->restored_from_seq, color->write_seq);
+      return true;
+    }
     if (src || rs.kept) {
       static const uint32_t kCopyLabel = gpu_profile::Label("colour to depth (restore copied)");
       gpu_profile::Mark(s, kCopyLabel);
@@ -538,6 +745,26 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
     }
   }
   color->alias_draws = color->alias_kinds = 0;
+  // fc4-nx (2026-12-23, fc4_stencil_copy)
+  bool by_copy = false;
+  if (stencil && (channels & 1) && depth->format == plume::RenderFormat::D32_FLOAT_S8_UINT && StencilCopyOn()) {
+    static const bool bits = REXCVAR_GET(banjo_renut_color_to_depth_stencil_bits);
+    static const bool target = REXCVAR_GET(banjo_renut_color_to_depth_target_bits);
+    const uint32_t wanted = (bits ? g_stencil_bits.load(std::memory_order_relaxed) : 0xFFu) &
+                            (target && depth->stencil_transfers >= 2 ? uint32_t(depth->stencil_needed_bits) : 0xFFu);
+    by_copy = __builtin_popcount(wanted) + ((channels & 0xE) ? 1 : 0) >= 3;
+  }
+  const int32_t check_every = REXCVAR_GET(fc4_diag_stencil_check);
+  static uint32_t check_turn = 0;
+  bool check = false;
+  if (check_every > 0) [[unlikely]] {
+    StencilCheckReadLocked();
+    check = by_copy && !(channels & 0xE) && !g_check.pending && ++check_turn % uint32_t(check_every) == 0;
+  }
+  if (by_copy && !check && DepthStencilByCopyLocked(s, depth, push, (channels & 0xE) != 0, width, height)) {
+    ++depth->stencil_transfers;
+    depth->stencil_used = true;
+  } else {
   if (channels & 0xE) {
     cmd->setPipeline(depth_pipeline);
     cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));
@@ -575,6 +802,18 @@ bool ColorToDepthBeforeBindLocked(HostSurface *depth) {
       cmd->drawInstanced(3, 1, 0, 0);
     }
     depth->stencil_used = true;
+  }
+  if (check) [[unlikely]] {
+    StencilCheckCopyLocked(s, depth, 0, width, height);
+    TransitionSurfaceLocked(depth, plume::RenderTextureLayout::DEPTH_WRITE);
+    cmd->setFramebuffer(fb.second.get());
+    cmd->clearDepthStencil(false, true, 0.0f, 0x5A);  // a copy that writes nothing is seen
+    if (DepthStencilByCopyLocked(s, depth, push, false, width, height)) {
+      StencilCheckCopyLocked(s, depth, 1, width, height);
+      g_check.pending = g_check.buffer[0] && g_check.buffer[1];
+      g_check.frame = TextureFrameLocked();
+    }
+  }
   }
 #if defined(PLUME_DEKO3D)
   plume::Deko3DInvalidateZcull(cmd);  // fc4-nx (2026-11-12): the depth written by the shader, unseen by Zcull
