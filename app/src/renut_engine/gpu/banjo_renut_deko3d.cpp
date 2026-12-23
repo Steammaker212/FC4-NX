@@ -89,7 +89,14 @@ REXCVAR_DEFINE_STRING(banjo_renut_shader_overrides,
                       "C93EFBA9789F3658,CA4C7E3B2DECA758,CEA1B692998A7542,D2594A37DF534D80,D51046C5FC985FD5,"
                       "D95C4D5FC39414E5,DA303EE2B7C18634,DBD199C7E322B03E,E24A61D27F9B199E,E3DCF3E103790774,"
                       "E74DFF481DCBE581,E84F100762B3B3A5,EA4128A550275B5C,ECF970E21382D418,F1B3AED60B5A4371,"
-                      "F1CC0361DC406D49,F5552D22036936EB,FD4E6AF974259D2A",
+                      "F1CC0361DC406D49,F5552D22036936EB,FD4E6AF974259D2A,"
+                      // fc4-nx (2026-12-23): the cutscene after loading a save (24 of its 47 ms of pixel shading, unseen in
+                      // play), their glsl_opt49 texts: 2,000 instructions a lighting pixel -> 520.
+                      "C240E19B462F3772,56B2C93BB63C7D3C,2F6A69DE4780A003,A8B336BDF42B60F7,0E4DF110DFB50B56,"
+                      "12F3F2755D794D77,145B5337DBF4F383,75F6BC8191D0268D,50AE5D7E4A36BDCB,A84C93EF81A474B2,"
+                      "0E5BCA5F1C19C92E,24F3E4792BADC146,A8FA37DF22B03D1F,75379EACC5F4BD5F,25F049E692E193AA,"
+                      "EE9EBBD084B71ECA,4CEC7131CB9A5255,233B50065F2F44B4,156940ECC41B7DF7,E3AF66DA662738C7,"
+                      "0A2B9C5E43D751C4",
                       "Banjo/Renut",
                       "fc4-nx (2026-11-17, hw40): the game shaders (hex container hashes, comma-separated) whose GLSL "
                       "comes from shader_override/ beside the NRO (the console compiles them); \"\" = the package's "

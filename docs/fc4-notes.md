@@ -1978,3 +1978,10 @@ the default settings on the base on as they are tuned for accuracy and performan
   village: none measured (52.1 ms on, 52.2 off).
 - **The cutscene after loading a save**: 13-14 fps at stock, GPU 70-78 ms (village 52). Two lighting shaders, C240E19B and
   56B2C93B (33 fetches, ~20 ns a pixel), take 14.4 ms there and 2.5 in the village.
+- Done the same day: 21 more overrides (glsl_opt49 texts, banjo_renut_shader_overrides; in play they were never hot). Own
+  variants 2,021 -> 523 instructions (C240E19B). Cutscene GPU 70.1 -> 58.8 ms, 13.4-14.2 -> 15.9-17.0 fps at stock once the
+  console had built them (100 s of uam, once). Checked with tools/difftest/own_variants.py: 112 variants bit-exact, 13
+  rounding only (6e-8 at most); B8ED5CB8B92A02BD differs in a third of the trials in every variant and was left out: do not
+  ship its glsl_opt49 text. tree_variants.py is only for passes without constants: it leaves the words random.
+- **The loading screen (KYRAT)**: 17-22 fps, GPU 45-58 ms. PS ECF970E2 (the UI) draws 9.5 Mpx a frame there, ten full
+  screens blended over each other, 15.9 ms; the 3D scene is still drawn behind it.
