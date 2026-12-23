@@ -1992,3 +1992,12 @@ the default settings on the base on as they are tuned for accuracy and performan
   49.9 -> 38.1 ms of GPU, 17-22 -> 24-27 fps. Overrides only (out/shader_override_1223), no key.
 - Dead end: every shader's literals as GLSL constants (tools/fold_literals.py, 288 registers in 82 of the 94 overrides):
   78,705 -> 79,136 instructions over 188 variants. uam gains nothing from them.
+- **KYRAT was drawn twice a swap (2026-12-23)**: sub_828ECB20 draws the views of renderer + 1184 (224 bytes each, count in
+  + 1188 >> 14) through sub_828EC960; during a load two of them have the same screen (state + 3344) and size, so the 3D
+  pipeline on an empty world, the opaque cover and the mist all ran twice and the second drew over the first. One view in
+  play and in cutscenes. fc4_skip_hidden_views: the first one's draws and resolves at 1280 / 640 wide are not replayed
+  (g_view_hidden, set by queue items around the view). At stock: 17-22 -> 26.6-29.2 fps, GPU 44-58 -> 22 ms a frame; the
+  load itself about 4 s shorter (31 s, one run). GPU profiles are sampled every 8th frame: a rule on frame & 7 fools them.
+- **The black start**: LoadCache sought to each of the 14,793 records of deko3d_shaders.bin: 8.35 s. The base's index
+  (deko3d_shaders.bin.idx, renut-nx's), lost when the beta renderer was restored: 2.8 s for the walk that writes it, 29 ms
+  from the next start on.
