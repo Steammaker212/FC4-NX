@@ -115,7 +115,9 @@ if(NOT TARGET rexglue_switch_startup)
         "LINKER:--wrap=svcSleepThread,--wrap=svcSetThreadCoreMask"
         # blur-nx (2026-11-23, the boot crash): deko3d's aborts write rex_crash.log and leave a record on the stack
         # (switch_perf.cpp, __wrap_diagAbortWithResult).
-        "LINKER:--wrap=diagAbortWithResult")
+        "LINKER:--wrap=diagAbortWithResult"
+        # fc4-nx (2026-12-23): a lock whose owner the kernel does not know (__wrap_svcArbitrateLock).
+        "LINKER:--wrap=svcArbitrateLock")
 endif()
 
 function(rexglue_switch_configure_target target_name)

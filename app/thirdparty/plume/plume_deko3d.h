@@ -658,6 +658,13 @@ namespace plume {
         void bindGraphicsBuffers();
         void bindTextures();
         void restoreScissors();
+        // fc4-nx (2026-12-23, fc4_shadow_direct): the part of the bound target everything goes into: viewports, scissors
+        // and clears are moved there and cut to it (width 0: the whole target). Each setFramebuffer takes it away.
+        DkScissor originPart{};
+        uint32_t viewportFlip = 0;
+        void setTargetOrigin(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+        void emitViewports();
+        void emitScissors(const DkScissor *s, uint32_t count);
         // renut-ultimate (2026-11-08, Deko3DOptions::depthResolveLazy): the bound dirty depth target left for later (its
         // texture's depthPending), and a pending one decompressed through its own view (rebind: the bound targets
         // bound again after).
@@ -1090,6 +1097,7 @@ namespace plume {
     void Deko3DSetLeanBarriers(bool on);   // fc4-nx (2026-11-11): in-run A/B targets 71, 72, 74
     void Deko3DSetMergeBarriers(bool on);
     void Deko3DSetDiscardClears(bool on);
+    void Deko3DSetTargetOrigin(RenderCommandList *commandList, uint32_t x, uint32_t y, uint32_t w, uint32_t h);  // fc4-nx (2026-12-23)
     void Deko3DInvalidateZcull(RenderCommandList *commandList);  // fc4-nx (2026-11-12): after a shader-written depth
     // banjo-nx (2026-10-28, render-thread round): how many graphics pipelines are provisional now (made at creation,
     // dropped when refreshPipeline finds every variant or the pipeline goes), and whether a draw may take a zero count

@@ -1996,6 +1996,32 @@ NX_NORETURN void __wrap_diagAbortWithResult(Result res) {
   __real_diagAbortWithResult(res);
 }
 
+/*
+ * fc4-nx (2026-12-23, the crash of 18:12:15 while a save loaded): mutexLock breaks (2168-0006) when the kernel refuses to
+ * wait for a lock's owner, and keeps neither the owner nor the result. The first refusal is written to rex_crash.log: the
+ * owner in the lock, whether that thread exists, the result. Not while the process ends (termination requested).
+ */
+Result __real_svcArbitrateLock(u32 owner, u32* lock, u32 self);
+
+Result __wrap_svcArbitrateLock(u32 owner, u32* lock, u32 self) {
+  const Result rc = __real_svcArbitrateLock(owner, lock, self);
+  if (R_SUCCEEDED(rc) || rc == MAKERESULT(Module_Kernel, 59)) return rc;
+  static std::atomic<bool> told{false};
+  if (!told.exchange(true)) {
+    const u32 holds = *static_cast<volatile u32*>(lock);
+    u64 owner_id = 0, self_id = 0;
+    const Result owner_rc = svcGetThreadId(&owner_id, owner);
+    svcGetThreadId(&self_id, self);
+    char reason[240];
+    snprintf(reason, sizeof(reason),
+             "svcArbitrateLock: 0x%X (lock 0x%" PRIx64 ", owner 0x%X = thread %" PRIu64 " (0x%X), the lock holds 0x%X now, "
+             "self 0x%X = thread %" PRIu64 ")", rc, reinterpret_cast<u64>(lock), owner, owner_id, owner_rc, holds, self, self_id);
+    RexSwitchCrashLog(reason, NULL, reinterpret_cast<u64>(__builtin_frame_address(0)),
+                      reinterpret_cast<u64>(__builtin_return_address(0)));
+  }
+  return rc;
+}
+
 Result __wrap_nvAddressSpaceAllocFixed(NvAddressSpace* a, bool sparse, u64 size, iova_t iova) {
   const u64 from = armGetSystemTick();
   const Result rc = __real_nvAddressSpaceAllocFixed(a, sparse, size, iova);

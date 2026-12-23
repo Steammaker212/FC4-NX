@@ -152,6 +152,16 @@ struct HostTexture {
   HostSurface *restore_from = nullptr;
   uint64_t restore_from_generation = 0, restore_from_writes = 0;
   uint32_t restore_uses = 0, restore_uses_last = 0;
+  // fc4-nx (2026-12-23, fc4_shadow_direct): a depth atlas (FC4's sun shadow: three cascades side by side) whose parts are
+  // drawn where they are resolved to. held_atlas: 'held' is an image of the whole atlas; atlas_back: the one drawn into
+  // (while atlas_in has it, that target's own image); atlas_done: its parts resolved since the two last changed places.
+  bool held_atlas = false;
+  std::shared_ptr<DepthImage> atlas_back;
+  HostSurface *atlas_in = nullptr;
+  struct AtlasPart {
+    int32_t x, y, w, h;
+  };
+  std::vector<AtlasPart> atlas_done;
   // fc4-nx (2026-11-17, hw39, banjo_renut_tile_handover): this destination was handed a colour target's image at the
   // first of two tile resolves (FC4's predicated G-buffer: columns 0-tile_x2, then tile_x2-width, each resolve followed
   // by a clear of its rect). tile_from: the target whose image it took at the first tile's clear, and that target's

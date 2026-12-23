@@ -2034,3 +2034,52 @@ the default settings on the base on as they are tuned for accuracy and performan
   village) and the game's static shadow cache (fc4_diag_config_poke = "1908=1").
 - **Saves**: not compressed; bytes 8-19 are x, y, z as big-endian floats, with little-endian copies further back. A teleport
   by save has not been tried.
+
+## Copies the GPU does not need (2026-12-23, after the new game)
+
+In-run A/B at stock (3-4 s a side); each has an off switch and falls back to the copy as before.
+
+- **fc4_restore_swap** (A/B 254): the scene depth kept for the restore is the image itself, swapped, not two copies. Village
+  43.6 -> 41.4 ms, +1.0 fps; forest 61.5-61.9 -> 59.3-60.0 ms. Some 4,000 swaps a run: 30 copied after all, none repaired,
+  none dropped.
+- **fc4_stencil_copy** (A/B 255): the half-resolution depth and stencil in one pass and one raw copy, not up to nine passes.
+  Village 42.2 -> 41.3 ms; forest 59.7-60.3 -> 59.3-59.4 ms. fc4_diag_stencil_check: 80 comparisons, 0 pixels different.
+- **fc4_shadow_direct** (A/B 247): the sun's three 768x768 parts drawn straight into a second atlas, swapped when complete.
+  Village 42.6 -> 41.8 ms (six pairs, 0.6-1.0). 2,730 atlases, no part copied or put back.
+- **fc4_cover_take** (A/B 249): a copy whose source the next draw covers whole is not made; the image is handed on. Which draws
+  cover: 20 vertex shaders with a plain scale and offset, corners computed on the CPU, and the GPU's own count of samples equal
+  to the target's before the pattern counts as known. Village 40.6 -> 40.2 ms (0.2-0.4). fc4_diag_cover_check: 192 counted
+  again, 0 wrong. (Six pairs: 42.1 -> 41.8.)
+- **Dead end: leaving out the scene copy nothing reads** (was fc4_skip_unread_copies): in the village and at the mission only one
+  whole-screen copy a frame is drawn at once in play (the biased 2^-5 one) and it is always read; 14 pairs, +-0.05 ms. Out again.
+- **Dead end: the half-size copy with a shader for that size** (was fc4_box2): -0.2 ms, within the noise. Out again.
+- **Dead end: the depth of the solid draws first** (was fc4_depth_first): the world comes in 5-11 recordings of async command
+  buffer calls (QueueAsyncCommandBufferCall, not QueueReplay, which nothing calls here). They were held on the render thread,
+  the solid draws of all (175-236 of 223-297) drawn depth-only with their own vertex variants, then all replayed. The picture was
+  the same, but the GPU took MORE: village 43.5 -> 46.2 and 40.4 -> 42.1 ms, mission 46.1 -> 48.4 and 49.6 -> 51.9 ms. The second
+  pass over the geometry costs more than the hidden pixels. Out again; the patch: out/swarm/depth_first_and_unread.patch (local).
+- **How the world pass uses the stencil** (from its census): nearly every draw tests NOTEQUAL on bit 0x40 (the hands and the
+  weapon, 18 draws that write all bits) and replaces 0x8F or 0xBF; GEQUAL depth, depth write, all channels, no blending.
+- **Runs g2 and g3 say nothing about shadows and covers**: the numbers 251 and 252 used there also switch the record slots
+  (command_buffers.cpp) and the tile grid's empty tiles. 245-249 are free.
+- **Dead end: the game's static shadow cache** (fc4_diag_config_poke = "1908=1"): forest 46.8 -> 47.6 ms, village 45.0 -> 44.0 ms.
+- **Dead end: fc4_diag_early_all**. The forest run never left the title screen; the village one drew with variants that are not
+  prebuilt and with solid leaves. It says nothing about what hidden surfaces cost.
+- **The CPU is not the limit in the palace, the forest and the village** (fast build v15, p1 runs, tools/profile_by_thread.py):
+  the busiest thread averages 38 / 36 / 54 % of a core, no function above 4 % of all. The drive with shooting is not measured.
+- **"no kept image fits ... the depth decoded from a view without its words"**: 64 a run, all while starting and loading (also in
+  the new game's session, 13:22, before its clips): not the light blocks' cause.
+- **World pass** (1280x704): 17-20 ms a frame for 3.1-4.5 Mpx shaded on a 0.9 Mpx picture.
+- **Arrival** (tour v1, all of the above on, against t5): 51.0 -> 46.1 ms of GPU a frame; copies 11.1 -> 8.7, depth/colour
+  conversions 2.7 -> 0.5. Forest 46.8 -> 45.5 ms (other route).
+
+## Open: a crash while a save loaded (2026-12-23 18:12:15, n25, the mission's save)
+
+- Atmosphere report 02618608335, 2168-0006: libnx's mutexLock broke because svcArbitrateLock refused to wait: KickOff_hook ->
+  LastCallback -> g_mutex (guest/callbacks.cpp). The lock held a waitable-looking owner that the kernel did not accept; the
+  result is not kept. The render thread was idle; the lock's neighbours in memory are single counters. Seen once in some twelve
+  loads of today's builds; the older reports (n1: a memory fault; train: dkQueuePresentImage) are others. Cause NOT known; no
+  change of today touches threads or this lock, which does not rule them out.
+- __wrap_svcArbitrateLock (sdk/src/ui/switch_perf.cpp, from n31): the first refusal is written to rex_crash.log with the owner,
+  whether that thread exists, what the lock holds and the result. Two more loads of the mission's save (n31, n34) were clean.
+- tools for it: out/swarm/bin/atmo.py REPORT ELF lists every thread of an Atmosphere report by name.

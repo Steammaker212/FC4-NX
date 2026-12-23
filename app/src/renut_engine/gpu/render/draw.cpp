@@ -17,6 +17,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <source_location>
 #include <mutex>
 #include <new>
 #include <string>
@@ -2343,7 +2344,15 @@ inline bool HandOverSourceIsDrawTarget(const HostSurface *source) {
       return true;
   return false;
 }
-void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags);
+void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags,
+                                   std::source_location where = std::source_location::current());
+bool MaterialiseLocked(HostTexture &d, bool words, std::source_location where = std::source_location::current());
+extern uint64_t g_copy_vs, g_copy_ps;
+HostTexture *ShadowDirectEndLocked(HostSurface *s);  // fc4-nx (2026-12-23, fc4_shadow_direct)
+void ShadowDirectRepairLocked(HostSurface *s);
+void ShadowDirectFlushLocked(HostTexture &d);
+void ShadowDirectBeginLocked(const Targets &t, const plume::RenderRect &rect, u32 flags);
+constexpr uint32_t kDepthWordsProbe = 300;  // (see its use at the depth resolves)
 // banjo-nx (2026-10-28, GPU block, diagnostic): why the next MaterialiseLocked draws (the hand-over line's causes): 7 a
 // bind for a draw writing depth or stencil, 8 a draw sampling it with its target bound, 9 other.
 int g_materialise_cause = 9;
@@ -2353,10 +2362,20 @@ int g_materialise_cause = 9;
 // gets that resolve drawn now, so the texture is its own by the time the draw binds it and no answer kept from an earlier
 // draw can name the image the draw is about to write. Otherwise a depth target's image can be sampled while it is only
 // tested. The same words as FastDrawLocked's and the full path's depth writes (the raw device's: a superset of the key's).
+inline bool AnyHandedLocked(const Targets &t) {  // fc4-nx (2026-12-23, fc4_cover_take)
+  for (uint32_t i = 0; i < t.color_count; ++i)
+    if (t.colors[i]->handed)
+      return true;
+  return false;
+}
+extern int32_t g_cover_open;
+void CoverCloseLocked();
 const HostSurface *g_restore_clear_bind = nullptr;  // fc4-nx (2026-12-23, fc4_restore_swap): bound now by its own clear
 [[gnu::always_inline]] inline void HandOverBeforeDrawLocked(const Targets &t, u32 depth_control, u32 stencil_ref_mask) {
   const bool writes = ((depth_control & 2) && (depth_control & 4)) ||
                       ((depth_control & 1) && ((stencil_ref_mask >> 16) & 0xFF) != 0);
+  if (g_cover_open >= 0) [[unlikely]]
+    CoverCloseLocked();
   const bool sampled = banjo::renut_gpu::DepthHandOverSampledOn();
   g_handover_depth_readonly = sampled && !writes;
   for (uint32_t i = 0; i < t.color_count; ++i) {
@@ -2618,6 +2637,10 @@ bool BindTargets(const Targets &t, bool depth_writes = true) {
   // fc4-nx (2026-11-10, hw10's dinner on the console): a colour-to-depth transfer rewrites the image a handed-over
   // depth resolve still samples (banjo_deko3d_depth_handover), so that resolve is drawn first, from the image as it was
   // resolved; the transfer used to run before it and the resolve read the new depth.
+  if (t.depth && (t.depth->direct_from || (t.depth->direct_to && t.color_count))) [[unlikely]] {
+    ShadowDirectEndLocked(t.depth);  // fc4-nx (2026-12-23, fc4_shadow_direct): drawn on after its resolve, or with colour
+    ShadowDirectRepairLocked(t.depth);
+  }
   const bool transfer = t.depth && ColorToDepthDueLocked(t.depth);
   // kameo-nx (2026-11-03, banjo_deko3d_color_handover): a colour target holding a resolve left in its image; a whole clear
   // has given the image to the destination by now (ClearTargets), and a draw has drawn it (HandOverBeforeDrawLocked).
@@ -2737,6 +2760,13 @@ bool BindTargets(const Targets &t, bool depth_writes = true) {
     State().command_list->setFramebuffer(framebuffer);
     g_bound.framebuffer = framebuffer;
   }
+#if defined(PLUME_DEKO3D)
+  if (IsDeko3D()) {  // fc4-nx (2026-12-23, fc4_shadow_direct)
+    const bool part = t.depth && t.depth->direct_to;
+    plume::Deko3DSetTargetOrigin(State().command_list, part ? u32(t.depth->direct_x) : 0u, part ? u32(t.depth->direct_y) : 0u,
+                                 part ? t.depth->width : 0u, part ? t.depth->height : 0u);
+  }
+#endif
   return true;
 }
 
@@ -11234,6 +11264,239 @@ bool FastExportReads(const GuestDevice &device, const DrawCall &call, const Shad
   return false;
 }
 
+// fc4-nx (2026-12-23, fc4_cover_take): a resolve left in its target's image (HandOverResolveLocked) was copied after all when
+// the next draw wrote the target, though FC4's post-processing draws cover all of it: nothing of the old image is left then.
+// Such a draw gives the image to the destination, as a whole clear does. Which draws cover their target: a quad or a
+// rectangle of one of the vertex shaders below (position = POSITION.xy times a constant plus another), with no blending,
+// no test, no kill, all channels written, whose corners on the target (in 1/256 pixels, what the GPU snaps to) were seen
+// by the GPU's own count to give exactly the target's pixels.
+REXCVAR_DEFINE_BOOL(fc4_cover_take, true, "FC4/Graphics",
+                    "fc4-nx (2026-12-23, A/B 249): a copy of a picture that the next draw covers whole is not made; the picture "
+                    "itself is handed on. The same pixels");
+REXCVAR_DEFINE_INT32(fc4_diag_cover_check, 0, "Banjo/Diagnostics",
+                     "fc4-nx (2026-12-23): every so many of fc4_cover_take's draws are counted again (\"[cover]\" in the log). 0: none")
+    .range(0, 100000);
+struct CoverShader {
+  uint64_t hash;
+  int8_t constant;  // the position's scale (xy) and offset (zw); -1: none
+  bool offset;
+  bool flip_y;
+};
+constexpr CoverShader kCoverShaders[] = {
+    {0xA3CBD13009A36F39, 65, true, false}, {0x844A4F9609CF99FA, 65, true, false}, {0x8884080FAAD0CA63, 65, true, false},
+    {0x9E3E7A6C017C3614, 65, true, false}, {0x0358F3C87844FAC3, 65, true, false}, {0x5EEA3C2236CF6AA5, 65, true, false},
+    {0x7A1A27650BAFF538, 65, true, false}, {0x0A190225342DD7A0, 65, true, false}, {0x9756887A9A4FCFCA, 65, true, false},
+    {0x76B265462957BC8A, 65, true, false}, {0x2206F416780B0314, 65, true, false}, {0x5B8DBA4137BDF320, 66, true, false},
+    {0xE203840687639A6F, 66, true, false}, {0xA15B99F007CD2D98, 65, false, false}, {0x0D0840D88CCF0035, 67, false, false},
+    {0x9D53D9BC78155C19, 69, false, false}, {0x793395BDBC0250CA, -1, false, true}, {0xC852FC187AD46252, -1, false, true},
+    {0xBF491FC54DB9AA7F, -1, false, false}, {0xED8D2526D979393D, -1, false, false},
+};
+struct CoverState {
+  int8_t known = 0;  // 1 covers, -1 does not
+  uint8_t tries = 0;
+  bool counting = false;
+};
+std::unordered_map<uint64_t, CoverState> g_cover;
+struct CoverCount {
+  uint64_t key = 0, frame = 0, want = 0;
+  bool busy = false, check = false;
+};
+constexpr uint32_t kCoverCounts = 64;
+CoverCount g_cover_counts[kCoverCounts];
+std::unique_ptr<plume::RenderQueryPool> g_cover_pool;
+uint64_t g_cover_draws[4] = {};  // images given, counted again, of those wrong, patterns counted
+int32_t g_cover_open = -1;       // the count begun and not ended yet
+int32_t g_cover_begin = -1;      // the one to begin once the resolves before this draw are drawn
+
+#if defined(PLUME_DEKO3D)
+void CoverCloseLocked() {
+  if (g_cover_open < 0)
+    return;
+  if (State().command_list && g_cover_pool)
+    plume::Deko3DReportCounter(State().command_list, g_cover_pool.get(), uint32_t(g_cover_open) * 2 + 1, 2);  // SamplesPassed
+  g_cover_open = -1;
+}
+
+void CoverBeginLocked() {
+  const int32_t i = g_cover_begin;
+  g_cover_begin = -1;
+  if (i < 0 || !State().command_list || !g_cover_pool)
+    return;
+  plume::Deko3DReportCounter(State().command_list, g_cover_pool.get(), uint32_t(i) * 2, 2);
+  g_cover_open = i;
+}
+
+void CoverReadLocked() {
+  const uint64_t now = TextureFrameLocked();
+  const volatile uint64_t *words = g_cover_pool ? plume::Deko3DQueryPoolWords(g_cover_pool.get()) : nullptr;
+  if (!words)
+    return;
+  for (uint32_t i = 0; i < kCoverCounts; ++i) {
+    CoverCount &c = g_cover_counts[i];
+    if (!c.busy || int32_t(i) == g_cover_open || now < c.frame + 5)
+      continue;
+    c.busy = false;
+    const uint64_t passed = words[i * 4 + 2] - words[i * 4];
+    if (c.check) {
+      ++g_cover_draws[1];
+      g_cover_draws[2] += passed != c.want;
+      if (passed != c.want || g_cover_draws[1] <= 3 || g_cover_draws[1] % 64 == 0)
+        REXLOG_INFO("[cover] a covering draw counted again: {} pixels of {} ({} counted, {} wrong)", passed, c.want,
+                    g_cover_draws[1], g_cover_draws[2]);
+      if (passed != c.want)
+        g_cover[c.key].known = -1;
+      continue;
+    }
+    CoverState &k = g_cover[c.key];
+    k.counting = false;
+    if (passed == c.want)
+      k.known = 1;
+    else if (++k.tries >= 6)
+      k.known = -1;
+    if (k.known) {
+      ++g_cover_draws[3];
+      RGPU_INFO("[renut] draw pattern {:016X}: {} pixels of {}: {} its target (fc4_cover_take)", c.key, passed, c.want,
+                k.known > 0 ? "covers" : "does not cover");
+    }
+  }
+}
+
+void CoverStartLocked(uint64_t key, uint64_t want, bool check) {
+  if (!g_cover_pool) {
+    g_cover_pool = State().device->createQueryPool(kCoverCounts * 2);
+    if (!g_cover_pool)
+      return;
+  }
+  for (uint32_t i = 0; i < kCoverCounts; ++i) {
+    CoverCount &c = g_cover_counts[i];
+    if (c.busy)
+      continue;
+    c = {key, TextureFrameLocked(), want, true, check};
+    g_cover_begin = int32_t(i);
+    return;
+  }
+}
+
+// Before a draw into a target that holds a resolve left in its image.
+void CoverDrawLocked(const GuestDevice &device, const DrawCall &call, const Targets &t, const ShaderRecord &vs,
+                     const ShaderRecord *ps, const HostVertexLayout &layout, const u32 *shader_strides,
+                     const ReplayConstants *replay) {
+  static const bool on = REXCVAR_GET(fc4_cover_take);
+  if (!on || !IsDeko3D() || banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) == 249 || call.indexed || call.tessellation ||
+      !((call.primitive == kQuadList && call.count == 4) || (call.primitive == kRectangleList && call.count == 3)) || !ps || !ps->entry)
+    return;
+  const CoverShader *shader = nullptr;
+  for (const CoverShader &c : kCoverShaders)
+    if (c.hash == vs.hash)
+      shader = &c;
+  if (!shader)
+    return;
+  const d3d::Device &dev = device.dev();
+  const ShaderCacheEntry &e = *ps->entry;
+  if (e.shaderFlags & (kShaderFlagPixelKill | kShaderFlagPixelDepth))
+    return;
+  for (const u32 m : e.memExportConstants)
+    if (m)
+      return;
+  const u32 dc = u32(dev.m_ControlPacket.DepthControl), cc = u32(dev.m_ControlPacket.ColorControl);
+  if ((dc & 1) || ((dc & 2) && ((dc >> 4) & 7) != 7) || ((cc & 8) && (cc & 7) != 7) || ((cc >> 4) & 1) ||
+      (u32(dev.m_ControlPacket.ModeControl) & 3))
+    return;
+  const u32 all = (1u << (4 * t.color_count)) - 1u;
+  if ((u32(dev.m_ValuesPacket.ColorMask) & all) != all || t.colors[0]->samples != plume::RenderSampleCount::COUNT_1)
+    return;
+  const u32 blends[4] = {u32(dev.m_ControlPacket.BlendControl0), u32(dev.m_ControlPacket.BlendControl1),
+                         u32(dev.m_ControlPacket.BlendControl2), u32(dev.m_ControlPacket.BlendControl3)};
+  for (u32 i = 0; i < t.color_count; ++i)
+    if (blends[i] != 0x00010001u || t.colors[i]->width != t.width || t.colors[i]->height != t.height || t.colors[i]->scale != t.scale)
+      return;
+  const uint32_t w = t.scale.Size(t.width), h = t.scale.Size(t.height);
+  const ViewportState v = ComputeViewport(device, t);
+  if (v.screen_space || v.scissor.left > 0 || v.scissor.top > 0 || v.scissor.right < int32_t(w) || v.scissor.bottom < int32_t(h))
+    return;
+  // POSITION's first two floats, as the game stores them.
+  const HostVertexElement *position = nullptr;
+  u32 stream = 0;
+  for (u32 k = 0; k < kMaxVertexStreams; ++k)
+    if (layout.streams[k].used)
+      for (const HostVertexElement &el : layout.streams[k].elements)
+        if (el.usage == 0 && el.usage_index == 0)
+          position = &el, stream = k;
+  if (!position || position->swap_halves ||
+      (position->host_format != plume::RenderFormat::R32G32_FLOAT && position->host_format != plume::RenderFormat::R32G32B32_FLOAT &&
+       position->host_format != plume::RenderFormat::R32G32B32A32_FLOAT) ||
+      position->conversion != ElementConversion::Copy32)
+    return;
+  const StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
+  if (!src.data || src.stride < position->guest_offset + 8 || src.endian != 2 || src.vertex_count < call.start_vertex + call.count)
+    return;
+  float k[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+  if (shader->constant >= 0) {
+    const u32 c = u32(shader->constant), group = c / 4;
+    const u8 *bytes = (replay && replay->groups && replay->groups[group])
+                          ? replay->groups[group] + (c % 4) * 16
+                          : reinterpret_cast<const u8 *>(&dev.m_Constants.VertexShaderF[c][0]);
+    for (int i = 0; i < (shader->offset ? 4 : 2); ++i) {
+      u32 word;
+      std::memcpy(&word, bytes + i * 4, 4);
+      k[i] = std::bit_cast<float>(std::byteswap(word));
+    }
+  }
+  if (shader->flip_y)
+    k[1] = -1.0f;
+  uint64_t key = 0xcbf29ce484222325ull;
+  const auto mix = [&key](uint64_t x) { key = (key ^ x) * 0x100000001b3ull, key ^= key >> 29; };
+  mix(uint64_t(call.primitive) << 48 | uint64_t(w) << 24 | h);
+  float low[2] = {1e9f, 1e9f}, high[2] = {-1e9f, -1e9f};
+  for (u32 i = 0; i < call.count; ++i) {
+    float p[2];
+    for (int a = 0; a < 2; ++a) {
+      u32 word;
+      std::memcpy(&word, src.data + size_t(call.start_vertex + i) * src.stride + position->guest_offset + a * 4, 4);
+      p[a] = std::bit_cast<float>(std::byteswap(word)) * k[a] + k[2 + a];
+    }
+    const float x = v.viewport.x + (p[0] + 1.0f) * 0.5f * v.viewport.width;
+    const float y = v.viewport.y + (1.0f - p[1]) * 0.5f * v.viewport.height;
+    if (!(std::fabs(x) < 65536.0f) || !(std::fabs(y) < 65536.0f))
+      return;
+    low[0] = std::min(low[0], x), high[0] = std::max(high[0], x);
+    low[1] = std::min(low[1], y), high[1] = std::max(high[1], y);
+    mix(uint64_t(uint32_t(int32_t(std::lround(x * 256.0f)))) << 32 | uint32_t(int32_t(std::lround(y * 256.0f))));
+  }
+  mix(uint64_t(uint32_t(std::lround(v.viewport.x * 256.0f))) << 32 | uint32_t(std::lround(v.viewport.width * 256.0f)));
+  mix(uint64_t(uint32_t(std::lround(v.viewport.y * 256.0f))) << 32 | uint32_t(std::lround(v.viewport.height * 256.0f)));
+  if (low[0] > 0.51f || low[1] > 0.51f || high[0] < float(w) - 0.51f || high[1] < float(h) - 0.51f)
+    return;
+  CoverReadLocked();
+  if (g_cover.size() > 512)
+    return;
+  CoverState &known = g_cover[key];
+  const uint64_t pixels = uint64_t(w) * h;
+  if (known.known == 0) {
+    if (!known.counting && g_cover_begin < 0) {
+      known.counting = true;
+      CoverStartLocked(key, pixels, false);
+      if (g_cover_begin < 0)
+        known.counting = false;
+    }
+    return;
+  }
+  if (known.known < 0)
+    return;
+  const plume::RenderRect whole(0, 0, int32_t(t.width), int32_t(t.height));
+  for (u32 i = 0; i < t.color_count; ++i)
+    if (t.colors[i]->handed)
+      DepthHandOverBeforeBindLocked(t.colors[i], &whole, 1);
+  g_bound.framebuffer = nullptr;  // (its image is another)
+  if (const uint64_t n = ++g_cover_draws[0]; n <= 2 || (n & (n - 1)) == 0)
+    RGPU_INFO("[renut] pictures handed on at a draw that covers them: {}; patterns known {} (fc4_cover_take)", n, g_cover_draws[3]);
+  if (const int32_t every = REXCVAR_GET(fc4_diag_cover_check); every > 0 && g_cover_draws[0] % uint64_t(every) == 0)
+    CoverStartLocked(key, pixels, true);
+}
+#else
+inline void CoverCloseLocked() {}
+#endif
+
 int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   // It keeps what the persistent shared constants, the pushed constants and the chain's hints make possible.
   // banjo-nx (round 4, ARM): the switches read once, one guard a draw.
@@ -11482,8 +11745,18 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
     if (HostSurface *color = DepthRestoreSourceLocked(targets.depth))
       RestoreDepthFromColorLocked(targets.depth, color);
   }
+#if defined(PLUME_DEKO3D)
+  if (AnyHandedLocked(targets)) [[unlikely]] {  // fc4-nx (2026-12-23, fc4_cover_take)
+    g_copy_vs = vs->hash, g_copy_ps = device_ps ? device_ps->hash : 0;
+    CoverDrawLocked(device, call, targets, *vs, device_ps, declaration->layout, shader_strides, replay);
+  }
+#endif
   HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
                            u32(device.dev().m_ValuesPacket.StencilRefMask));
+#if defined(PLUME_DEKO3D)
+  if (g_cover_begin >= 0) [[unlikely]]
+    CoverBeginLocked();
+#endif
   // banjo-nx (2026-10-28, cache-miss audit 2): the targets' write counters the draw bumps at its end (a miss there).
   for (u32 i = 0; i < targets.color_count; ++i)
     __builtin_prefetch(&targets.colors[i]->writes);
@@ -13989,8 +14262,18 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const u32 texture_mask =
       (vs->entry ? vs->entry->textureFetchMask : 0) | (ps && ps->entry ? ps->entry->textureFetchMask : 0);
   g_fetch_3d_mask = Fetch3DMaskOf(vs, ps);  // kameo-nx (2026-11-03)
+#if defined(PLUME_DEKO3D)
+  if (AnyHandedLocked(targets)) [[unlikely]] {  // fc4-nx (2026-12-23, fc4_cover_take)
+    g_copy_vs = vs->hash, g_copy_ps = ps ? ps->hash : 0;
+    CoverDrawLocked(device, call, targets, *vs, ps, declaration->layout, shader_strides, replay);
+  }
+#endif
   HandOverBeforeDrawLocked(targets, u32(device.dev().m_ControlPacket.DepthControl),
                            u32(device.dev().m_ValuesPacket.StencilRefMask));  // kameo-nx (2026-11-03)
+#if defined(PLUME_DEKO3D)
+  if (g_cover_begin >= 0) [[unlikely]]
+    CoverBeginLocked();
+#endif
   g_handover_targets = &targets;  // banjo-nx (2026-10-19, banjo_deko3d_depth_handover)
   if (SasrtOrderEvery() > 0 && g_sasrt_order.on &&
       (targets.width != g_sasrt_order.tw || targets.height != g_sasrt_order.th)) [[unlikely]] {
@@ -15822,6 +16105,9 @@ void ClearTargets(const Targets &t, u32 flags, const plume::RenderRect &rect, co
     t.depth->stencil_used = true;
     SasrtWarnStencilOnD32f(t.depth, true, first_stencil);  // a clear
   }
+  if (g_cover_open >= 0) [[unlikely]]
+    CoverCloseLocked();
+  ShadowDirectBeginLocked(t, rect, flags);  // fc4-nx (2026-12-23)
   g_restore_clear_bind = t.depth;  // fc4-nx (2026-12-23, fc4_restore_swap)
   const bool bound = BindTargets(t);
   g_restore_clear_bind = nullptr;
@@ -16146,7 +16432,14 @@ void UnhandLocked(HostTexture &d) {
 }
 
 // Draws the resolve left out into the destination's own targets, from where its content is.
-bool MaterialiseLocked(HostTexture &d, bool words) {
+// fc4-nx (2026-12-23): in the per-shader profile (gpu_profile::Timed) every copy by its place: sizes, host formats, the line that
+// asked for it and, for a draw writing the target, its shaders.
+uint64_t g_copy_vs = 0, g_copy_ps = 0;
+bool MaterialiseLocked(HostTexture &d, bool words, std::source_location where) {
+  if (gpu_profile::Timed() && (d.handed_from || d.held)) [[unlikely]]
+    gpu_profile::Mark(State(), gpu_profile::Label(fmt::format(
+        "copy after all {}x{} f{} -> f{} for line {} VS {:016X} PS {:016X}", d.width, d.height,
+        u32(d.handed_from ? d.handed_from->format : d.held->format), u32(d.host_format), where.line(), g_copy_vs, g_copy_ps)));
   ++g_texture_epoch;
   BumpTextureBindings(d);  // banjo-nx (2026-10-27)
   const ClearRect src{d.last_src[0], d.last_src[1], d.last_src[2], d.last_src[3]};
@@ -16165,6 +16458,25 @@ bool MaterialiseLocked(HostTexture &d, bool words) {
   }
   if (!d.held || !d.held_current)
     return false;
+  if (d.held_atlas) {  // fc4-nx (2026-12-23, fc4_shadow_direct): the whole atlas
+    ShadowDirectFlushLocked(d);
+    d.held_current = false;
+    HostSurface whole;
+    whole.width = d.width;
+    whole.height = d.height;
+    whole.scale = d.scale;
+    whole.depth = true;
+    whole.format = d.held->format;
+    whole.samples = d.held->samples;
+    whole.format_word = d.held->format_word;
+    SwapDepthImageLocked(whole, *d.held);
+    const bool ok = ResolveDepth(&whole, &d, ClearRect{0, 0, int32_t(d.width), int32_t(d.height)}, 0, 0, words);
+    SwapDepthImageLocked(whole, *d.held);
+    if (ok)
+      d.words_current = words;
+    CountHanded(d, ok ? 3 : 5);
+    return ok;
+  }
   d.held_current = false;
   // The taken image as the target it was taken from, for ResolveDepth.
   HostSurface image;
@@ -16402,7 +16714,241 @@ void RestoreSwapBeforeBindLocked(HostSurface *surface, const plume::RenderRect *
   ++g_restore_swaps[2];
 }
 
-void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags) {
+// fc4-nx (2026-12-23, fc4_shadow_direct): FC4 draws each cascade of the sun's shadow into one 768x768 depth target and
+// resolves it into its place of a 2304x768 atlas: three copies a frame (1.5 ms). The target is drawn into the atlas itself
+// instead: at its whole clear it takes the image of the atlas not in use (atlas_back), at the part the same resolve of the
+// frame before went to; the resolve gives the image back, and when every part is there the two images change places. A
+// resolve that goes elsewhere takes its part from there (ShadowDirectRepairLocked), a sample of an atlas with only some
+// parts done gets them copied first (ShadowDirectFlushLocked): the image in use is never the one drawn into.
+REXCVAR_DEFINE_BOOL(fc4_shadow_direct, true, "FC4/Graphics",
+                    "fc4-nx (2026-12-23, A/B 247): the sun's shadow cascades are drawn where the game copies them to, not copied "
+                    "there (1.5 ms a frame outdoors). The same pixels");
+bool ShadowDirectOn() {
+  static const bool on = REXCVAR_GET(fc4_shadow_direct);
+  return on && IsDeko3D() && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 247;
+}
+struct ShadowTarget {
+  HostSurface *surface = nullptr;
+  uint64_t frame = 0;
+  struct Place {
+    HostTexture *dest;
+    int32_t x, y;
+  };
+  std::vector<Place> now, last;  // its resolves into atlases in this frame and in the one before
+};
+std::vector<ShadowTarget> g_shadow_targets;
+uint64_t g_shadow_direct[5] = {};  // parts drawn in place, atlases changed, parts copied to the image in use, repaired, copied too
+
+void ShadowDirectNoteLocked(HostSurface *s, HostTexture *d, int32_t x, int32_t y) {
+  ShadowTarget *t = nullptr;
+  for (ShadowTarget &k : g_shadow_targets)
+    if (k.surface == s)
+      t = &k;
+  if (!t) {
+    if (g_shadow_targets.size() >= 8)
+      return;
+    t = &g_shadow_targets.emplace_back();
+    t->surface = s;
+  }
+  if (const uint64_t f = TextureFrameLocked(); t->frame != f) {
+    std::swap(t->last, t->now);
+    t->now.clear();
+    t->frame = f;
+  }
+  if (t->now.size() < 16)
+    t->now.push_back({d, x, y});
+}
+
+// The target's image back, the atlas' to it; the part stays in 'direct_from' until the target is cleared.
+HostTexture *ShadowDirectEndLocked(HostSurface *s) {
+  HostTexture *d = s->direct_to;
+  if (!d)
+    return nullptr;
+  SwapDepthImageLocked(*s, *d->atlas_back);
+  d->atlas_back->host_width = d->scale.Size(d->width);
+  d->atlas_back->host_height = d->scale.Size(d->height);
+  d->atlas_in = nullptr;
+  s->direct_to = nullptr;
+  s->direct_from = d->atlas_back;
+  g_bound.framebuffer = nullptr;
+  return d;
+}
+
+void ShadowDirectCopyLocked(plume::RenderTexture *from, plume::RenderTexture *to, int32_t sx, int32_t sy, int32_t w, int32_t h,
+                            int32_t dx, int32_t dy) {
+  const plume::RenderBox box(sx, sy, sx + w, sy + h);
+  State().command_list->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(to, 0, 0),
+                                          plume::RenderTextureCopyLocation::Subresource(from, 0, 0), uint32_t(dx),
+                                          uint32_t(dy), 0, &box);
+}
+
+// The target drawn on, or resolved to another place: its part copied into its own image.
+void ShadowDirectRepairLocked(HostSurface *s) {
+  const std::shared_ptr<DepthImage> from = std::move(s->direct_from);
+  s->direct_from.reset();
+  if (!from || !from->texture || !State().command_list)
+    return;
+  g_bound.framebuffer = nullptr;
+  TransitionDepthImageLocked(*from, plume::RenderTextureLayout::COPY_SOURCE);
+  TransitionSurfaceLocked(s, plume::RenderTextureLayout::COPY_DEST);
+  ShadowDirectCopyLocked(from->texture.get(), s->texture.get(), s->direct_x, s->direct_y, int32_t(s->width), int32_t(s->height),
+                         0, 0);
+  ++g_shadow_direct[3];
+}
+
+// The parts done so far into the image in use, before something reads it.
+void ShadowDirectFlushLocked(HostTexture &d) {
+  if (d.atlas_done.empty())
+    return;
+  std::vector<HostTexture::AtlasPart> parts;
+  parts.swap(d.atlas_done);
+  if (!d.held_atlas || !d.held || !d.held_current || !d.atlas_back || !State().command_list)
+    return;  // (the destination's own texture has them: ShadowDirectDoneLocked)
+  g_bound.framebuffer = nullptr;
+  plume::RenderTexture *from;
+  if (HostSurface *s = d.atlas_in) {
+    TransitionSurfaceLocked(s, plume::RenderTextureLayout::COPY_SOURCE);
+    from = s->texture.get();
+  } else {
+    TransitionDepthImageLocked(*d.atlas_back, plume::RenderTextureLayout::COPY_SOURCE);
+    from = d.atlas_back->texture.get();
+  }
+  TransitionDepthImageLocked(*d.held, plume::RenderTextureLayout::COPY_DEST);
+  for (const HostTexture::AtlasPart &p : parts) {
+    ShadowDirectCopyLocked(from, d.held->texture.get(), p.x, p.y, p.w, p.h, p.x, p.y);
+    ++g_shadow_direct[2];
+  }
+}
+
+// Before the clear of a whole depth target is bound: its next place, if it has one.
+void ShadowDirectBeginLocked(const Targets &t, const plume::RenderRect &rect, u32 flags) {
+  HostSurface *s = t.depth;
+  if (g_shadow_targets.empty() || !s || !s->texture || t.color_count || !(flags & 0x10) || (!(flags & 0x20) && s->stencil_used) ||
+      rect.left > 0 || rect.top > 0 || rect.right < int32_t(s->width) || rect.bottom < int32_t(s->height))
+    return;
+  if (s->direct_to)
+    return;  // cleared again before its resolve
+  s->direct_from.reset();
+  if (!ShadowDirectOn() || s->handed || s->restore_to || s->samples != plume::RenderSampleCount::COUNT_1 || s->scale.Factor() != 1.0f)
+    return;
+  const ShadowTarget *k = nullptr;
+  for (const ShadowTarget &e : g_shadow_targets)
+    if (e.surface == s)
+      k = &e;
+  if (!k)
+    return;
+  const bool same_frame = k->frame == TextureFrameLocked();
+  const auto &list = same_frame ? k->last : k->now;
+  const size_t turn = same_frame ? k->now.size() : 0;
+  if (turn >= list.size())
+    return;
+  HostTexture *d = list[turn].dest;
+  const int32_t x = list[turn].x, y = list[turn].y;
+  if (d->atlas_in || d->words_wanted || d->words_probe < kDepthWordsProbe || d->scale != s->scale || d->stacked ||
+      d->dimension != TextureDimension::Tex2D || d->extra_levels != 0 || d->mip_levels != 1 || d->handed_from ||
+      x + int32_t(s->width) > int32_t(d->width) || y + int32_t(s->height) > int32_t(d->height))
+    return;
+  if (d->held && !d->held_atlas) {
+    if (d->held_current)
+      return;
+    RetireDepthImageLocked(*d->held);
+    d->held.reset();
+  }
+  if (d->atlas_back && (d->atlas_back->format != s->format || d->atlas_back->host_width != d->width ||
+                        d->atlas_back->host_height != d->height)) {
+    RetireDepthImageLocked(*d->atlas_back);
+    d->atlas_back.reset();
+    d->atlas_done.clear();
+  }
+  if (d->held && d->held->format != s->format)
+    return;
+  if (!d->atlas_back) {
+    HostSurface whole;
+    whole.width = d->width;
+    whole.height = d->height;
+    whole.scale = d->scale;
+    whole.depth = true;
+    whole.format = s->format;
+    whole.samples = s->samples;
+    whole.format_word = s->format_word;
+    auto image = std::make_shared<DepthImage>();
+    if (!MakeDepthImageLocked(whole, *image))
+      return;
+    d->atlas_back = std::move(image);
+    d->atlas_done.clear();
+  }
+  SwapDepthImageLocked(*s, *d->atlas_back);
+  d->atlas_in = s;
+  s->direct_to = d;
+  s->direct_x = x;
+  s->direct_y = y;
+  s->clear_known = s->clear_depth_known = s->clear_stencil_known = false;  // (another part of the same image)
+  s->clear_generation = 0;
+  g_bound.framebuffer = nullptr;
+}
+
+// The resolve of a part drawn in place.
+bool ShadowDirectDoneLocked(HostSurface *s, HostTexture *d) {
+  const int32_t x = s->direct_x, y = s->direct_y, w = int32_t(s->width), h = int32_t(s->height);
+  if (!d->atlas_back || !d->atlas_back->texture)
+    return false;
+  if (!d->held_current) {  // the destination's own texture is in use still: drawn there too, from the atlas
+    HostSurface image;
+    image.width = d->width;
+    image.height = d->height;
+    image.scale = d->scale;
+    image.depth = true;
+    image.format = d->atlas_back->format;
+    image.samples = d->atlas_back->samples;
+    image.format_word = s->format_word;
+    SwapDepthImageLocked(image, *d->atlas_back);
+    const bool ok = ResolveDepth(&image, d, ClearRect{x, y, x + w, y + h}, x, y, false);
+    SwapDepthImageLocked(image, *d->atlas_back);
+    if (!ok)
+      return false;
+    ++g_shadow_direct[4];
+  }
+  std::erase_if(d->atlas_done, [&](const HostTexture::AtlasPart &p) { return p.x == x && p.y == y; });
+  d->atlas_done.push_back({x, y, w, h});
+  int64_t area = 0;
+  for (const HostTexture::AtlasPart &p : d->atlas_done)
+    area += int64_t(p.w) * p.h;
+  if (area == int64_t(d->width) * d->height) {  // every part (they are the target's size, at different places)
+    std::swap(d->held, d->atlas_back);
+    d->held_atlas = true;
+    d->held_current = true;
+    d->atlas_done.clear();
+    ++g_shadow_direct[1];
+  }
+  ++g_texture_epoch;
+  BumpTextureBindings(*d);
+  if (const uint64_t n = ++g_shadow_direct[0]; n <= 3 || (n & (n - 1)) == 0)
+    RGPU_INFO("[renut] shadow parts drawn in place: {}; {} atlases complete, {} parts copied to the image in use, {} back to their "
+              "target, {} into the texture too (fc4_shadow_direct)", n, g_shadow_direct[1], g_shadow_direct[2], g_shadow_direct[3],
+              g_shadow_direct[4]);
+  return true;
+}
+
+void ShadowDirectForgetLocked(HostTexture &d) {
+  if (d.atlas_in) {
+    HostSurface *s = d.atlas_in;
+    ShadowDirectEndLocked(s);
+    s->direct_from.reset();
+  }
+  if (d.atlas_back) {
+    RetireDepthImageLocked(*d.atlas_back);
+    d.atlas_back.reset();
+  }
+  d.atlas_done.clear();
+  d.held_atlas = false;
+  for (ShadowTarget &k : g_shadow_targets) {
+    std::erase_if(k.now, [&](const auto &p) { return p.dest == &d; });
+    std::erase_if(k.last, [&](const auto &p) { return p.dest == &d; });
+  }
+}
+
+void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect *clear_rect, u32 clear_flags,
+                                   std::source_location where) {
   if (!surface || !surface->handed)
     return;
   if (surface->restore_to) {
@@ -16441,7 +16987,7 @@ void DepthHandOverBeforeBindLocked(HostSurface *surface, const plume::RenderRect
       take = false;
       continue;
     }
-    MaterialiseLocked(d, false);
+    MaterialiseLocked(d, false, where);
   }
 }
 
@@ -17009,7 +17555,6 @@ void ClearStateLocked(const u8 *device_state, u32 flags, const ClearRect *rect,
 }
 
 // banjo-nx (2026-10-19, banjo_renut_depth_words_lazy): a destination's first resolves write the words either way.
-constexpr uint32_t kDepthWordsProbe = 300;
 
 void EnsureDepthWordsLocked(HostTexture &dest) {
   DepthResolveReadLocked(dest, 2);  // vivapinata-nx (2026-11-12, vivapinata_depth_resolve_skip_unread)
@@ -17111,6 +17656,8 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
   }
   if (!d.held || !d.held_current)
     return UINT32_MAX;
+  if (d.held_atlas)
+    ShadowDirectFlushLocked(d);  // fc4-nx (2026-12-23, fc4_shadow_direct)
   DepthImage &image = *d.held;
   const uint32_t slot = DepthImageViewSlotLocked(image.texture.get(), image.format, image.views, mapping);
   if (slot == kInvalidDescriptor) {
@@ -17125,6 +17672,7 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
 }
 
 void DepthHandOverForgetLocked(HostTexture &d) {
+  ShadowDirectForgetLocked(d);  // fc4-nx (2026-12-23, fc4_shadow_direct)
   if (d.restore_from) {  // fc4-nx (2026-12-23, fc4_restore_swap)
     if (Video::EnsureCommandListLocked())
       RestoreSwapRepairLocked(d.restore_from);
@@ -17158,6 +17706,11 @@ void RestoreSwapConsumeLocked(HostSurface *depth, HostTexture *t) {
 }
 
 void DepthHandOverBeforeRetireLocked(HostSurface *surface) {
+  if (surface) {  // fc4-nx (2026-12-23, fc4_shadow_direct)
+    ShadowDirectEndLocked(surface);
+    surface->direct_from.reset();
+    std::erase_if(g_shadow_targets, [&](const ShadowTarget &k) { return k.surface == surface; });
+  }
   if (!surface || !surface->handed)
     return;
   const bool list = Video::EnsureCommandListLocked();
@@ -18146,6 +18699,12 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
   plume::RenderCommandList *cmd = s.command_list;
   static uint32_t depth_logged = 0;
 
+  if (g_cover_open >= 0) [[unlikely]]
+    CoverCloseLocked();
+  // fc4-nx (2026-12-23, fc4_shadow_direct): the target's own image again; its part is in the atlas.
+  HostTexture *const direct = surface ? ShadowDirectEndLocked(surface) : nullptr;
+  if (surface && !direct && surface->direct_from)
+    ShadowDirectRepairLocked(surface);
   if (surface && surface->restore_hole_x)  // fc4-nx (2026-12-23, fc4_restore_swap)
     DepthHandOverBeforeBindLocked(surface, nullptr, 0);
   // The source rect within the target and the destination level.
@@ -18225,11 +18784,23 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           if (!give)
             snapped = SnapshotRestoreDepthLocked(surface, dest);
         }
-        if (banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
+        // fc4-nx (2026-12-23, fc4_shadow_direct)
+        const bool part = !words && src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(surface->width) &&
+                          src.y2 == int32_t(surface->height) && surface->samples == plume::RenderSampleCount::COUNT_1 &&
+                          (dest->width > surface->width || dest->height > surface->height);
+        if (part && IsDeko3D())
+          ShadowDirectNoteLocked(surface, dest, dest_x, dest_y);
+        const bool in_place = direct && direct == dest && part && !skip_unread && dest_x == surface->direct_x &&
+                              dest_y == surface->direct_y && ShadowDirectDoneLocked(surface, dest);
+        if (direct && !in_place)
+          ShadowDirectRepairLocked(surface);
+        if (!in_place && !dest->atlas_done.empty())
+          ShadowDirectFlushLocked(*dest);
+        if (!in_place && banjo::renut_gpu::ResolveSkipOn() && dest->resolve_signature == sig) {
           banjo::renut_gpu::CountSkippedResolve(true);
           if (snapped)
             dest->restore_depth_sig = sig;
-        } else if (skip_unread || HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words) ||
+        } else if (in_place || skip_unread || HandOverResolveLocked(surface, dest, src, dest_x, dest_y, words) ||
                    ResolveDepth(surface, dest, src, dest_x, dest_y, words)) {
           if (snapped)
             dest->restore_depth_sig = sig;
@@ -18252,6 +18823,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
           dest->last_src[3] = src.y2;
           dest->last_dest_x = dest_x;
           dest->last_dest_y = dest_y;
+          if (in_place)
+            dest->last_source_generation = 0;  // fc4-nx (2026-12-23, fc4_shadow_direct): the target's own image has it not
           if (give) {  // fc4-nx (2026-12-23, fc4_restore_swap)
             dest->restore_from = surface;
             dest->restore_from_generation = surface->generation;
@@ -18424,6 +18997,11 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
                       surface->width, surface->height, exp_bias, exp_scale,
                       grid_alias || biased_slot != kInvalidDescriptor ? "" : ": not drawable here, copied without it");
         }
+        if (gpu_profile::Timed()) [[unlikely]]
+          gpu_profile::Mark(s, gpu_profile::Label(fmt::format("copy at once {}x{} f{} ({},{}-{},{}) -> {}x{} f{} at {},{} level {} scale {}{}",
+                                                              surface->width, surface->height, u32(surface->format), src.x1, src.y1,
+                                                              src.x2, src.y2, dest->width, dest->height, u32(dest->host_format), dest_x,
+                                                              dest_y, dest_level, clamp_scale, multisampled ? " MSAA" : "")));
         if (box_source && DownsampleResolveCopy(box_source, dest, rect, host_x, host_y, clamp_scale)) {
           // fc4-nx: drawn
           if (clamp_scale != 0.0f)

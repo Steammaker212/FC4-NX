@@ -162,6 +162,11 @@ struct HostSurface {
   // filled yet (0: none).
   HostTexture *restore_to = nullptr;
   int32_t restore_hole_x = 0;
+  // fc4-nx (2026-12-23, fc4_shadow_direct): the atlas this depth target is drawn into at (direct_x, direct_y) since its
+  // clear; after the resolve, the image that part is in, which this target's own image has not (direct_from).
+  HostTexture *direct_to = nullptr;
+  int32_t direct_x = 0, direct_y = 0;
+  std::shared_ptr<DepthImage> direct_from;
   // fc4-nx (2026-11-13, hw29b, banjo_renut_color_to_depth_target_bits): the stencil bits draws on this depth target read
   // (the read masks of tests that can fail) or count with (the write masks of increments and decrements), and the
   // colour-to-depth transfers into it so far.

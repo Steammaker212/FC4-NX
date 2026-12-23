@@ -176,6 +176,7 @@ namespace plume {
         framebuffer = nullptr;
         depthDirty = false;  // sasrt-nx (2026-10-21)
         viewportCount = scissorCount = 0;
+        originPart = {};  // fc4-nx (2026-12-23)
         indexAddress = 0;
         boundIndexFormat = DkIdxFormat_Uint16;
         boundRestart = 1;  // sasrt-nx (2026-10-30)
@@ -1334,18 +1335,63 @@ namespace plume {
             flipped = flipped || v.height < 0.0f;
         }
         viewportCount = count;
-        dkCmdBufSetViewports(cmd, 0, viewports, count);
-        if (flipped) {
-            for (uint32_t i = 0; i < count; i++) {
-                if (vps[i].height >= 0.0f)
-                    continue;
-                // deko3d's transform with the upper-left origin: scaleY = -h/2, translateY = y + h/2 (y and h of the
-                // positive viewport). The flipped one mirrors it: +h/2 around the same centre.
-                const float half = 0.5f * viewports[i].height;
-                const uint32_t words[2] = {(1u << 29) | (1u << 16) | (0x281u + 8u * i), floatBits(half)};
-                dkCmdBufReplayCmds(cmd, words, 2);
+        viewportFlip = 0;
+        if (flipped)
+            for (uint32_t i = 0; i < count; i++)
+                viewportFlip |= vps[i].height < 0.0f ? 1u << i : 0u;
+        emitViewports();
+    }
+
+    void Deko3DCommandList::emitViewports() {
+        if (originPart.width) {  // fc4-nx (2026-12-23, setTargetOrigin)
+            DkViewport moved[16];
+            for (uint32_t i = 0; i < viewportCount; i++) {
+                moved[i] = viewports[i];
+                moved[i].x += float(originPart.x);
+                moved[i].y += float(originPart.y);
             }
+            dkCmdBufSetViewports(cmd, 0, moved, viewportCount);
         }
+        else
+            dkCmdBufSetViewports(cmd, 0, viewports, viewportCount);
+        for (uint32_t i = 0; viewportFlip >> i; i++) {
+            if (!(viewportFlip & (1u << i)))
+                continue;
+            // deko3d's transform with the upper-left origin: scaleY = -h/2, translateY = y + h/2 (y and h of the
+            // positive viewport). The flipped one mirrors it: +h/2 around the same centre.
+            const float half = 0.5f * viewports[i].height;
+            const uint32_t words[2] = {(1u << 29) | (1u << 16) | (0x281u + 8u * i), floatBits(half)};
+            dkCmdBufReplayCmds(cmd, words, 2);
+        }
+    }
+
+    // fc4-nx (2026-12-23, setTargetOrigin): the scissors as the target sees them.
+    void Deko3DCommandList::emitScissors(const DkScissor *s, uint32_t count) {
+        if (!originPart.width) {
+            dkCmdBufSetScissors(cmd, 0, s, count);
+            return;
+        }
+        DkScissor moved[16];
+        for (uint32_t i = 0; i < count; i++) {
+            const uint32_t x = std::min(s[i].x, originPart.width), y = std::min(s[i].y, originPart.height);
+            moved[i] = {originPart.x + x, originPart.y + y, std::min(s[i].width, originPart.width - x),
+                        std::min(s[i].height, originPart.height - y)};
+        }
+        dkCmdBufSetScissors(cmd, 0, moved, count);
+    }
+
+    void Deko3DCommandList::setTargetOrigin(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+        if (originPart.x == x && originPart.y == y && originPart.width == w && originPart.height == h)
+            return;
+        originPart = {x, y, w, h};
+        if (viewportCount)
+            emitViewports();
+        restoreScissors();
+    }
+
+    void Deko3DSetTargetOrigin(RenderCommandList *commandList, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+        if (commandList)
+            static_cast<Deko3DCommandList *>(commandList)->setTargetOrigin(x, y, w, h);
     }
 
     void Deko3DCommandList::setScissors(const RenderRect *rects, uint32_t count) {
@@ -1359,15 +1405,15 @@ namespace plume {
             s.height = uint32_t(std::max(r.bottom - std::max(r.top, 0), 0));
         }
         scissorCount = count;
-        dkCmdBufSetScissors(cmd, 0, scissors, count);
+        emitScissors(scissors, count);
     }
 
     void Deko3DCommandList::restoreScissors() {
         if (scissorCount)
-            dkCmdBufSetScissors(cmd, 0, scissors, scissorCount);
+            emitScissors(scissors, scissorCount);
         else {
             const DkScissor all = {0, 0, 16384, 16384};
-            dkCmdBufSetScissors(cmd, 0, &all, 1);
+            emitScissors(&all, 1);
         }
     }
 
@@ -1380,6 +1426,8 @@ namespace plume {
     void Deko3DCommandList::setFramebuffer(const RenderFramebuffer *fb) {
         // Bound every time: an application can free a framebuffer and make another at the same address.
         const Deko3DFramebuffer *f = static_cast<const Deko3DFramebuffer *>(fb);
+        if (originPart.width)
+            setTargetOrigin(0, 0, 0, 0);  // fc4-nx (2026-12-23)
         // sasrt-nx (2026-10-21, Deko3DOptions::depthResolve): a compressed depth target leaving the bind point is
         // decompressed while it is still bound (its read's barrier may already be recorded: one follows).
         if (depthDirty) {
@@ -1490,7 +1538,7 @@ namespace plume {
         // deko3d's clears go through scissor 0 (it enables the clear's scissor flag): a rectangle is a scissor.
         if (rectsCount == 0) {
             const DkScissor all = {0, 0, 16384, 16384};
-            dkCmdBufSetScissors(cmd, 0, &all, 1);
+            emitScissors(&all, 1);
             flushBarriers();
             if (Deko3DGetOptions().diagBarriers)
                 bumpStat(GetDeko3DStats().diagClears);  // sasrt-nx (2026-11-08): the census
@@ -1503,7 +1551,7 @@ namespace plume {
                 const RenderRect &r = rects[i];
                 const DkScissor s = {uint32_t(std::max(r.left, 0)), uint32_t(std::max(r.top, 0)),
                                      uint32_t(std::max(r.right - r.left, 0)), uint32_t(std::max(r.bottom - r.top, 0))};
-                dkCmdBufSetScissors(cmd, 0, &s, 1);
+                emitScissors(&s, 1);
                 flushBarriers();
                 if (Deko3DGetOptions().diagBarriers)
                     bumpStat(GetDeko3DStats().diagClears);  // sasrt-nx (2026-11-08): the census
@@ -1518,7 +1566,7 @@ namespace plume {
     void Deko3DCommandList::clearDepthStencil(bool clearDepth, bool clearStencil, float depthValue, uint32_t stencilValue, const RenderRect *rects, uint32_t rectsCount) {
         if (rectsCount == 0) {
             const DkScissor all = {0, 0, 16384, 16384};
-            dkCmdBufSetScissors(cmd, 0, &all, 1);
+            emitScissors(&all, 1);
             flushBarriers();
             if (Deko3DGetOptions().diagBarriers)
                 bumpStat(GetDeko3DStats().diagClears);  // sasrt-nx (2026-11-08): the census
@@ -1531,7 +1579,7 @@ namespace plume {
                 const RenderRect &r = rects[i];
                 const DkScissor s = {uint32_t(std::max(r.left, 0)), uint32_t(std::max(r.top, 0)),
                                      uint32_t(std::max(r.right - r.left, 0)), uint32_t(std::max(r.bottom - r.top, 0))};
-                dkCmdBufSetScissors(cmd, 0, &s, 1);
+                emitScissors(&s, 1);
                 flushBarriers();
                 if (Deko3DGetOptions().diagBarriers)
                     bumpStat(GetDeko3DStats().diagClears);  // sasrt-nx (2026-11-08): the census
