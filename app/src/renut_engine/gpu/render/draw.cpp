@@ -284,6 +284,13 @@ REXCVAR_DEFINE_BOOL(banjo_renut_mesh_objects, true, "Banjo/Enhancements",
                     "resolves to (its streams' and index buffer's copies), found by one probe of what it is made of; "
                     "every copy dropped retires the objects (pushed, not checked per draw). Exact. In-run A/B target 42")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(banjo_renut_unread_streams, 2, "Banjo/Enhancements",
+                     "fc4-nx (2026-12-22; A/B 241): vertex streams none of whose elements the draw's vertex shader takes "
+                     "as inputs (Far Cry 4's instance data, which its shaders fetch by an index of their own from the "
+                     "draw's fetch copy) are not converted for the draw (1), and do not keep it from the whole-buffer "
+                     "copies either (2). The same picture. 0: every declared stream converted, as before. deko3d only")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_fetch_cache, true, "Banjo/Enhancements",
                     "Renut's renderer (2026-10-27, the copies): the guest buffers vertex shaders fetch by address "
                     "(bone and instance data, about 3 MB a frame in the city, copied from guest memory at every kick "
@@ -353,6 +360,12 @@ REXCVAR_DEFINE_BOOL(banjo_renut_record_lookups, true, "Banjo/Enhancements",
                     "object it found last for each texture slot, stream and the index buffer (the same words: no "
                     "lookup). The c4 console run's recording threads spent 46 % of NewOp (about 6 ms a frame) in these "
                     "lookups. The same objects. In-run A/B target 50 (the halves give the CPU of all threads a frame)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_INT32(banjo_renut_fetch_cache_frames, 2, "Banjo/Enhancements",
+                     "fc4-nx (2026-12-22, banjo_renut_fetch_cache): a guest buffer that vertex shaders fetch from gets its kept "
+                     "copy only once it was unwritten for this many frames too (Far Cry 4 writes most of them every frame), "
+                     "and one not ready is looked at once a frame. 0: after 3 kicks, as before")
+    .range(0, 600)
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_fetch_cache_verify, false, "Banjo/Debug",
                     "Debug (banjo_renut_fetch_cache): each kept fetch copy a draw binds is compared with the guest bytes "
@@ -1437,7 +1450,12 @@ private:
     // range of the chunk is larger than this (exact after a walk that found no fit, an upper bound otherwise): Allocate
     // asks every chunk in turn, and a chunk with no room was walked to its end for every copy. The same first fit.
     uint64_t max_free = 0;
+    // fc4-nx (2026-12-22; the village's render thread, std::_Rb_tree_increment 0.85 ms a frame, all of it Take's walk
+    // over small free ranges, a cache miss each): no free range of at least 2^c bytes starts before low[c], so a walk for
+    // 'size' starts at low[floor(log2(size))]. The same first fit, the same offsets.
+    uint64_t low[40] = {};
   };
+  static u32 SizeClass(uint64_t size) { return size ? std::min<u32>(u32(std::bit_width(size)) - 1u, 39u) : 0u; }
 
   // The index of a new chunk of at least 'min_size' bytes (and 'chunk_size'), or UINT32_MAX.
   u32 AddChunk(uint64_t min_size, uint64_t chunk_size = kChunkSize) {
@@ -1459,6 +1477,7 @@ private:
     chunk.size = size;
     chunk.free.emplace(0, size);
     chunk.max_free = size;
+    std::fill(std::begin(chunk.low), std::end(chunk.low), uint64_t(0));
     return index;
   }
 
@@ -1467,8 +1486,17 @@ private:
     Chunk &chunk = chunks_[index];
     if (chunk.max_free < size)
       return {};  // hw42: no range this large (the walk would find none)
+    // The first range of the size's class or larger, from where the class's earlier walks found the ones before too small
+    // (every range before low[c] is under 2^c, so under 'size').
+    const u32 c = SizeClass(size);
+    const uint64_t class_size = uint64_t(1) << c;
     uint64_t largest = 0;
-    for (auto it = chunk.free.begin(); it != chunk.free.end(); ++it) {
+    bool first_of_class = true;
+    for (auto it = chunk.low[c] ? chunk.free.lower_bound(chunk.low[c]) : chunk.free.begin(); it != chunk.free.end(); ++it) {
+      if (first_of_class && it->second >= class_size) {
+        first_of_class = false;
+        chunk.low[c] = it->first;
+      }
       if (it->second < size) {
         largest = std::max(largest, it->second);
         continue;
@@ -1491,7 +1519,10 @@ private:
       span.size = u32(size);
       return span;
     }
-    chunk.max_free = largest;  // hw42: walked to the end: the exact largest
+    // hw42: walked to the end: the largest (fc4-nx, 2026-12-22: of the ranges walked; those before low[c] are under 2^c).
+    if (first_of_class)
+      chunk.low[c] = chunk.size;
+    chunk.max_free = std::max(largest, class_size - 1);
     return {};
   }
 
@@ -1511,6 +1542,8 @@ private:
     }
     chunk.free.emplace(offset, size);
     chunk.max_free = std::max(chunk.max_free, size);  // hw42
+    for (u32 c = 0; c <= SizeClass(size); ++c)
+      chunk.low[c] = std::min(chunk.low[c], offset);
   }
 
   std::vector<Chunk> chunks_;
@@ -3579,6 +3612,15 @@ void PushFloatConstants(plume::RenderCommandList *cmd, const FloatConstants &con
     need[w] = used[w] & ~(own_literals ? own_literals[w] : 0u) & ~last.valid[w];
   const uint64_t unheld = RegisterGroups(need);
   const bool all_held = tracked && (dirty & summary.groups) == 0 && unheld == 0;
+  // fc4-nx (2026-12-22): the groups about to be read asked for together (the recorded bytes, a line a group anywhere in
+  // the op's memory, were the function's costliest load; the buffer's copy the second).
+  if (!all_held) {
+    for (uint64_t ahead = summary.groups & (unheld | dirty); ahead; ahead &= ahead - 1) {
+      const u32 group = 63 - u32(std::countr_zero(ahead));
+      __builtin_prefetch(constants.Register(group * 4));
+      __builtin_prefetch(last.bytes + group * kConstantGroupBytes, 1);
+    }
+  }
   for (uint64_t check = all_held ? 0 : summary.groups & (unheld | dirty); check; check &= check - 1) {
     const u32 bit = u32(std::countr_zero(check));
     const u32 group = 63 - bit;
@@ -5919,6 +5961,8 @@ struct FetchPoolEntry {
   uint64_t chunk_bytes = 0;            // and its size (the binding's)
   uint64_t seen = UINT64_MAX;          // WholeRangeHeld's
   uint64_t looked = UINT64_MAX;        // the interval its range was last found not ready (once an interval)
+  uint64_t seen_frame = 0;             // fc4-nx (2026-12-22): g_stream_cache_frame when 'seen' last restarted
+  uint64_t looked_frame = UINT64_MAX;  // and the frame its range was last found not ready (FetchCacheFrames)
   uint64_t proven_flush = UINT64_MAX;  // the interval it was last proven in
   uint64_t hash = 0;                   // the guest bytes copied
   uint64_t exact_frame = UINT64_MAX;
@@ -5933,6 +5977,16 @@ bool g_fetch_from_pool = false;  // the last UploadVertexFetchData bound the poo
 bool FetchCacheOn(int ab) {
   static const bool on = REXCVAR_GET(banjo_renut_fetch_cache);
   return on && ab != 47;
+}
+
+// fc4-nx (2026-12-22, banjo_renut_fetch_cache_frames): Far Cry 4 kicks 112 times a frame and writes its fetch buffers every
+// frame, so "unwritten for kWholeStableFlushes kicks" held for buffers about to be written: 7.5 copies of 62 KB a frame
+// were made (copied and hashed), 1,353 of them dropped again in 10 s (hashed once more) for 1,448 draws, and each
+// buffer's cards were read again after every kick. Now a range must also be unwritten for this many frames, and one not
+// ready is looked at once a frame. The draws read the ring's copies meanwhile, the same bytes.
+u32 FetchCacheFrames() {
+  static const u32 frames = u32(std::max(REXCVAR_GET(banjo_renut_fetch_cache_frames), 0));
+  return frames;
 }
 
 FetchPoolEntry &FetchPoolFor(const u8 *src, u32 size) {
@@ -5983,8 +6037,16 @@ const FetchPoolEntry *FetchPoolCopy(const u8 *src, u32 size) {
   if (e.dynamic || e.looked == g_flush_serial || !banjo::renut_gpu::StoreCardsOn() ||
       !banjo::renut_gpu::ExactStreamsOn())
     return nullptr;
-  if (!WholeRangeHeld(src, size, e.seen)) {
+  const u32 frames = FetchCacheFrames();
+  if (frames && e.looked_frame == g_stream_cache_frame)
+    return nullptr;
+  const uint64_t seen = e.seen;
+  const bool held = WholeRangeHeld(src, size, e.seen);
+  if (e.seen != seen)
+    e.seen_frame = g_stream_cache_frame;
+  if (!held || g_stream_cache_frame - e.seen_frame < frames) {
     e.looked = g_flush_serial;
+    e.looked_frame = g_stream_cache_frame;
     return nullptr;
   }
   if (g_stream_cache_bytes + size > banjo::renut_gpu::StreamCacheMaxBytes(kStreamCacheMaxBytes)) {
@@ -6386,6 +6448,80 @@ bool AnyPendingExports();
 u32 PendingExportSlotsMemo(u32 which, u32 address, u32 size);
 constexpr u32 kExportAnswerFetch = 0, kExportAnswerCopy = 32, kExportAnswerIndex = 64;
 
+// ---------------------------------------------------------------------------
+// fc4-nx (2026-12-22, banjo_renut_unread_streams / A/B 241): the vertex streams a draw's vertex shader reads as inputs.
+// Far Cry 4 declares its instance data as a second or third stream (strides 36 and 32, TEXCOORD2-7), but its shaders
+// fetch it by an index they compute (DescribeBoundFetches: from the draw's copy of the buffer), never by the vertex
+// index: in all 365 of the 4,991 listed pipelines with such a stream, the shader's text takes none of its elements.
+// Renut converted that stream for every draw anyway, as long as the draw's vertex range (4.6 MB a frame of vertices, 6 to
+// 7 ms of the console's render thread at stock clocks), and as the game rewrites those buffers all the time, the draw's
+// real vertices never came from whole-buffer copies either ("stream written lately", 467 draws a frame in the village).
+// Exact: plume gives the pipeline attributes only for the inputs the shader's text has (Deko3DShaderVertexInputs), so no
+// variant of it can read another element; the slot of a stream left out holds the device's zero buffer.
+// 0 off, 1 such streams are not converted, 2 the whole-buffer draws do not ask for them either.
+// ---------------------------------------------------------------------------
+struct StreamsRead {
+  const ShaderCacheEntry *entry = nullptr;
+  uint64_t layout_hash = 0;
+  u32 streams = ~0u;
+};
+StreamsRead g_streams_read_memo[256];
+// The draw's: its vertex shader's streams, bit s = stream s (every bit: not known, or off).
+u32 g_draw_streams = ~0u;        // for the conversions and the binds
+u32 g_draw_whole_streams = ~0u;  // for the whole-buffer copies
+uint64_t g_unread_streams = 0;   // the 10 s line's: streams left out of draws
+
+u32 StreamsReadBy(const ShaderCacheEntry *entry, const plume::RenderShader *host_vs, const HostVertexLayout &layout,
+                  uint64_t layout_hash) {
+#if defined(PLUME_DEKO3D)
+  if (!entry || !host_vs || !IsDeko3D())
+    return ~0u;
+  // (The entry is static, unlike the shader objects, and stands for one text; the hash covers the elements' locations.)
+  const uint64_t h = (uint64_t(reinterpret_cast<uintptr_t>(entry)) ^ layout_hash) * 0x9E3779B97F4A7C15ull;
+  StreamsRead &m = g_streams_read_memo[h >> 56];
+  if (m.entry == entry && m.layout_hash == layout_hash)
+    return m.streams;
+  const uint64_t inputs = plume::Deko3DShaderVertexInputs(host_vs);
+  u32 streams = ~layout.used_mask;
+  for (u32 left = layout.used_mask; left; left &= left - 1) {
+    const u32 stream = u32(std::countr_zero(left));
+    for (const HostVertexElement &e : layout.streams[stream].elements) {
+      if (e.location >= 64 || ((inputs >> e.location) & 1)) {
+        streams |= 1u << stream;
+        break;
+      }
+    }
+  }
+  m = {entry, layout_hash, streams};
+  return streams;
+#else
+  return ~0u;
+#endif
+}
+
+// Sets the draw's masks from its shader's answer (StreamsReadBy).
+inline void SetDrawStreams(u32 streams, const HostVertexLayout &layout, int ab) {
+  static const int mode = REXCVAR_GET(banjo_renut_unread_streams);
+  const bool on = mode > 0 && ab != 241;
+  g_draw_streams = on ? streams : ~0u;
+  g_draw_whole_streams = on && mode > 1 ? streams : ~0u;
+  g_unread_streams += u32(std::popcount(layout.used_mask & ~g_draw_streams));
+}
+
+std::string UnreadStreamsReport() {
+  if (!g_unread_streams)
+    return {};
+  const uint64_t n = std::exchange(g_unread_streams, 0);
+  return fmt::format("\nunread streams (banjo_renut_unread_streams, A/B 241): {} streams of draws whose vertex shader reads "
+                     "none of their elements, not converted", n);
+}
+
+// The slots of the streams left out: the device's zero buffer (nothing reads them; no older binding stays behind).
+inline void BindUnreadStreams(plume::RenderCommandList *cmd, const HostVertexLayout &layout) {
+  for (u32 left = layout.used_mask & ~g_draw_streams; left; left &= left - 1)
+    SetVertexBuffer(cmd, plume::RenderVertexBufferView(plume::RenderBufferReference(), 0),
+                    plume::RenderInputSlot(u32(std::countr_zero(left)), 0));
+}
 
 // ---------------------------------------------------------------------------
 // banjo-nx (2026-10-27, the user's request: #8 of the CPU-gap table, render resource objects; banjo_renut_mesh_objects,
@@ -6470,7 +6606,7 @@ bool MeshProbeMake(const GuestDevice &device, const DrawCall &call, const Shader
   h = MeshMix(h, uint64_t(reinterpret_cast<uintptr_t>(&vs)));
   h = MeshMix(h, uint64_t(base) << 32 | call.count);
   h = MeshMix(h, uint64_t(call.start_index) << 1 | u32(call.indexed));
-  for (u32 left = layout.used_mask; left; left &= left - 1) {
+  for (u32 left = layout.used_mask & g_draw_whole_streams; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     if (!layout.streams[stream].used)
       continue;
@@ -6658,7 +6794,7 @@ inline bool GeometryObjectsOn(int ab) {
 bool GeometryObjectsHit(const DrawCall &call, const ShaderRecord &vs, const u32 *shader_strides,
                         const HostVertexLayout &layout, uint64_t layout_hash, int64_t base, bool exports_pending,
                         const DrawResources &res, Geometry &g, CachedStream *copies[kMaxVertexStreams]) {
-  for (u32 left = layout.used_mask; left; left &= left - 1) {
+  for (u32 left = layout.used_mask & g_draw_whole_streams; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     if (!layout.streams[stream].used)
       continue;
@@ -6821,7 +6957,7 @@ bool WholeGeometryTry(const GuestDevice &device, const DrawCall &call, const Sha
   StreamKey keys[kMaxVertexStreams];
   u32 key_streams[kMaxVertexStreams];
   u32 key_count = 0, memo_streams = 0;  // memo_streams: the keys (by their index) not their slot's last copy
-  for (u32 left = layout.used_mask; left; left &= left - 1) {
+  for (u32 left = layout.used_mask & g_draw_whole_streams; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
     if (!hs.used)
@@ -7012,7 +7148,7 @@ void VerifyWholeGeometry(const GuestDevice &device, const DrawCall &call, const 
     hi = u32(i64(hi) + g.base_vertex);
   }
   static std::vector<u8> fresh;
-  for (u32 left = layout.used_mask; left && ok; left &= left - 1) {
+  for (u32 left = layout.used_mask & g_draw_whole_streams; left && ok; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
     if (!hs.used || !copies[stream])
@@ -7047,7 +7183,8 @@ static void FillMissingInputDefaults(void *cpu) {
 bool BindWholeStreams(const HostVertexLayout &layout, CachedStream *const copies[kMaxVertexStreams], u32 base) {
   plume::RenderCommandList *cmd = State().command_list;
   g_bound_stream_count = 0;
-  for (u32 left = layout.used_mask; left; left &= left - 1) {
+  BindUnreadStreams(cmd, layout);
+  for (u32 left = layout.used_mask & g_draw_whole_streams; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
     if (!hs.used)
@@ -7082,7 +7219,9 @@ bool BindStreams(const GuestDevice &device, const DrawCall &call, const ShaderRe
   // banjo-nx (2026-10-20, from sa2-nx, banjo_renut_stream_mask): the used streams by their mask, in the same order (16 checks a draw
   // before, 1.3 % of the render thread in the second console run).
   static const bool stream_mask = REXCVAR_GET(banjo_renut_stream_mask);
-  for (u32 left = stream_mask ? layout.used_mask : (1u << kMaxVertexStreams) - 1u; left; left &= left - 1) {
+  BindUnreadStreams(cmd, layout);  // fc4-nx (banjo_renut_unread_streams)
+  for (u32 left = (stream_mask ? layout.used_mask : (1u << kMaxVertexStreams) - 1u) & g_draw_streams; left;
+       left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     const HostVertexStream &hs = layout.streams[stream];
     if (!hs.used)
@@ -7232,7 +7371,7 @@ u32 DrawStreamKeys(const GuestDevice &device, const DrawCall &call, const Shader
                    const HostVertexLayout &layout, uint64_t layout_hash, const Geometry &g,
                    StreamKey keys[kMaxVertexStreams], StreamSource sources[kMaxVertexStreams]) {
   u32 n = 0;
-  for (u32 left = layout.used_mask; left; left &= left - 1) {
+  for (u32 left = layout.used_mask & g_draw_streams; left; left &= left - 1) {
     const u32 stream = u32(std::countr_zero(left));
     if (!layout.streams[stream].used)
       continue;
@@ -7266,6 +7405,10 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
   const ShaderVertexInput *inputs = g_activeShaderVertexInputs + vs.entry->vertexInputOffset;
   const u32 count = std::min<u32>(vs.entry->vertexInputCount, kMaxBoundFetches);
   u32 mask = 0;
+  // fc4-nx (2026-12-22): the stream's source found once for the inputs in a row of the same stream (Far Cry 4's five
+  // instance elements are one stream's; each looked its buffer object up again).
+  StreamSource src;
+  u32 src_stream = ~0u;
   for (u32 i = 0; i < count; ++i) {
     if (!(inputs[i].flags & kVertexInputBoundFetch))
       continue;
@@ -7276,7 +7419,10 @@ u32 DescribeBoundFetches(const GuestDevice &device, const DrawCall &call, const 
       if (stream >= kMaxVertexStreams)
         break;
       const u32 fetch_index = d3d::kFirstVertexFetchIndex + d3d::StreamFetchIndex(stream);
-      const StreamSource src = GetStreamSource(device, call, vs, shader_strides, stream);
+      if (src_stream != stream) {
+        src = GetStreamSource(device, call, vs, shader_strides, stream);
+        src_stream = stream;
+      }
       sc.bound_fetch[i][0] = fetch_index;
       sc.bound_fetch[i][1] = u32(e.Offset) / 4;
       sc.bound_fetch[i][2] = src.stride / 4;
@@ -10592,6 +10738,8 @@ struct FastState {
   const VertexDeclarationRecord *declaration = nullptr;
   const u32 *shader_strides = nullptr;
   bool declaration_from_va = false;  // the device's declaration (not the shader's own), kept while kFieldDecl is not set
+  bool streams_known = false;        // fc4-nx (banjo_renut_unread_streams): streams_read is the kept shader's
+  u32 streams_read = ~0u;
   Targets targets;
   uint64_t surface_epoch = 0;
   uint64_t sasrt_write_seq = 0;  // sasrt-nx (2026-10-29): g_surface_write_seq after the last draw (the EDRAM depth restore)
@@ -11250,6 +11398,12 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   // (PrepareGeometry; Draw*UP's own vertices and indices among them). Nothing is recorded for either.
   Geometry geometry;
   CachedStream *whole_copies[kMaxVertexStreams] = {};
+  // fc4-nx (2026-12-22, banjo_renut_unread_streams): the streams the shader reads, again when it or the declaration
+  // changed.
+  const u32 streams_read = shaders_changed || (fields & kFieldDecl) || declaration != f.declaration || !f.streams_known
+                               ? StreamsReadBy(vs_entry_now, host_vs, declaration->layout, declaration->layout_hash)
+                               : f.streams_read;
+  SetDrawStreams(streams_read, declaration->layout, ab);
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
                                          declaration->layout_hash, geometry, whole_copies);
   if (!whole && !PrepareGeometry(device, call, geometry))
@@ -12059,6 +12213,8 @@ int FastDrawLocked(const u8 *device_state, const DrawCall &call, const ReplayCon
   f.host_ps = host_ps;
   f.declaration = declaration;
   f.shader_strides = shader_strides;
+  f.streams_read = streams_read;
+  f.streams_known = true;
   f.declaration_from_va = declaration_from_va;
   f.depth_only = depth_only;
   f.alpha_test_func = alpha_test_func;
@@ -12128,6 +12284,7 @@ void StoreFastStateLocked(const DrawCall &call, ShaderRecord *vs, ShaderRecord *
   ++g_full_draws;
   ++g_sasrt_order_draws;  // sasrt-nx (2026-11-08, sasrt_gpu_diag_export_order)
   f.fetch_kept = false;  // banjo-nx (2026-10-27): DrawStateLocked bound its own
+  f.streams_known = false;  // (banjo_renut_unread_streams: asked again at the next fast draw)
   g_last_draw_kind = DrawKindOf(targets, depth_only ? nullptr : device_ps);  // banjo-nx (2026-10-27): the census's
   g_last_draw_fields = g_chain_hint.fields;
   g_last_draw_fast = false;
@@ -13814,6 +13971,10 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   u32 tessellation[4] = {};
   // banjo-nx (2026-10-26, API-level stage 2): from whole-buffer copies when every stream and the indices have one.
   CachedStream *whole_copies[kMaxVertexStreams] = {};
+  // fc4-nx (2026-12-22, banjo_renut_unread_streams)
+  SetDrawStreams(StreamsReadBy(vs->entry, vs->entry ? GetHostShader(vs) : nullptr, declaration->layout,
+                               declaration->layout_hash),
+                 declaration->layout, banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed));
   const bool whole = WholeGeometryLocked(device, call, *vs, shader_strides, declaration->layout,
                                          declaration->layout_hash, geometry, whole_copies);
   whole_seq = whole ? index_hint.seq : 0;  // banjo-nx (2026-10-26, stage 4): see likely_whole
@@ -14966,7 +15127,7 @@ std::string WholeBuffersReport() {
                      whole, range, 100.0 * double(whole) / double(whole + range), base_draws, merged_draws, merged_ops, fetch_fill_mb, fetch_kept, literals_resident,
                      double(g_stream_cache_bytes) / 1048576.0, made_mb, dropped_mb, w[0], w[1], w[2], w[3], w[4], w[5],
                      w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13]) +
-         KindWhyReport() + FetchCensusReport() + FetchTailsReport();
+         KindWhyReport() + FetchCensusReport() + FetchTailsReport() + UnreadStreamsReport();
 }
 
 std::string RepeatCensusReport() {

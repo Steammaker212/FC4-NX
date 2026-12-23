@@ -3,6 +3,9 @@
  */
 #include "renut_engine/gpu/render/textures.h"
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -31,6 +34,11 @@
 
 #include <rex/cvar.h>
 
+REXCVAR_DEFINE_BOOL(banjo_renut_untile_direct, true, "Banjo/Enhancements",
+                    "fc4-nx (2026-12-22): 2D texture levels whose blocks are only copied are untiled and swapped straight "
+                    "into the upload memory, 16 bytes at a time, not by way of a row of their own. The same bytes. false: "
+                    "as before")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_resolve_any_size, true, "Banjo/Renut",
                     "fc4-nx (2026-11-10): a resolve destination keeps its image for a fetch of the same memory, format and "
                     "dimension at another size or pitch (Far Cry 4's dynamic resolution resolves into one texture at a "
@@ -392,6 +400,96 @@ struct LevelSource {
   uint32_t x_blocks = 0, y_blocks = 0, z_offset = 0;  // offset inside a packed tail
 };
 
+#if defined(__aarch64__)
+// fc4-nx (2026-12-22, banjo_renut_untile_direct): a 2D level whose blocks are only copied, untiled straight into the
+// staging memory. A tiled row is runs of 16 bytes: ReadLevel worked out each run's address, called memcpy for it into a
+// row of its own, swapped that row in place and copied it to the staging (1.8 ms a frame in the village with the calls).
+// Here the runs' offsets inside a 32 x 32 tile are made once a row (TiledOffset2D is the tile's part plus the inside's:
+// their bits are apart), and each run is loaded, swapped and stored in place, the next tile's lines asked for ahead.
+template <u32 kEndian>
+inline uint8x16_t SwapRun(uint8x16_t v) {
+  if constexpr (kEndian == 1)
+    return vrev16q_u8(v);
+  else if constexpr (kEndian == 2)
+    return vrev32q_u8(v);
+  else if constexpr (kEndian == 3)
+    return vreinterpretq_u8_u16(vrev32q_u16(vreinterpretq_u16_u8(v)));
+  else
+    return v;
+}
+
+template <u32 kEndian>
+void UntileRows(const LevelSource &src, u32 bpb_log2, uint32_t blocks_w, uint32_t blocks_h, uint8_t *dst,
+                uint32_t dst_row_pitch) {
+  const uint32_t run = 16u >> bpb_log2;              // blocks a run
+  const uint32_t tile_runs = 32u / run;              // runs a tile's row
+  const uint32_t first_run = src.x_blocks / run;     // of the storage's row
+  const uint32_t whole = blocks_w / run, left = (blocks_w % run) << bpb_log2;  // whole runs, then this many bytes
+  uint32_t inside[32];
+  for (uint32_t y = 0; y < blocks_h; ++y) {
+    const uint32_t sy = y + src.y_blocks;
+    for (uint32_t i = 0; i < tile_runs; ++i)
+      inside[i] = TiledOffset2D(i * run, sy & 31u, src.pitch_blocks, bpb_log2);
+    uint8_t *out = dst + size_t(y) * dst_row_pitch;
+    const bool ahead = (sy & 1u) == 0 || y == 0;  // (a line holds this row's runs and the next one's)
+    uint32_t r = first_run, done = 0;
+    while (done < whole || (done == whole && left)) {
+      const uint32_t tile_x = (r / tile_runs) * 32u, at = r % tile_runs;
+      const uint8_t *tile = src.base + TiledOffset2D(tile_x, sy & ~31u, src.pitch_blocks, bpb_log2);
+      const uint32_t n = std::min(tile_runs - at, whole - done);
+      if (ahead && done + n < whole) {
+        const uint8_t *next = src.base + TiledOffset2D(tile_x + 32u, sy & ~31u, src.pitch_blocks, bpb_log2);
+        for (uint32_t i = 0; i < tile_runs; i += 2)
+          __builtin_prefetch(next + inside[i]);
+      }
+      for (uint32_t i = 0; i < n; ++i, out += 16)
+        vst1q_u8(out, SwapRun<kEndian>(vld1q_u8(tile + inside[at + i])));
+      done += n;
+      r += n;
+      if (done == whole && at + n < tile_runs) {
+        if (left) {
+          uint8_t last[16];
+          vst1q_u8(last, SwapRun<kEndian>(vld1q_u8(tile + inside[at + n])));
+          std::memcpy(out, last, left);
+        }
+        break;
+      }
+      if (done == whole && !left)
+        break;
+    }
+  }
+}
+
+// Whether the level went this way (else ReadLevel's own: other sizes, 3D, linear and converted ones).
+bool UntileDirect(const TextureFormatInfo &info, const TextureFetch &fetch, const LevelSource &src, uint32_t blocks_w,
+                  uint32_t blocks_h, uint8_t *dst, uint32_t dst_row_pitch) {
+  static const bool on = REXCVAR_GET(banjo_renut_untile_direct);
+  const uint32_t gbpb = info.guest_block_bytes;
+  if (!on || info.conversion != TexelConversion::Copy || info.host_block_bytes != gbpb || !fetch.Tiled() ||
+      fetch.Dimension() == TextureDimension::Tex3D || (gbpb != 2 && gbpb != 4 && gbpb != 8 && gbpb != 16))
+    return false;
+  const u32 bpb_log2 = u32(std::countr_zero(gbpb));
+  // (The swap works on whole words from the row's start: a row not of whole words keeps its last bytes as they are.)
+  if (TiledRunBlocks(bpb_log2) * gbpb != 16 || src.x_blocks % (16u / gbpb) != 0 || (blocks_w * gbpb) % 4 != 0)
+    return false;
+  switch (fetch.Endian() & 3) {
+  case 1:
+    UntileRows<1>(src, bpb_log2, blocks_w, blocks_h, dst, dst_row_pitch);
+    break;
+  case 2:
+    UntileRows<2>(src, bpb_log2, blocks_w, blocks_h, dst, dst_row_pitch);
+    break;
+  case 3:
+    UntileRows<3>(src, bpb_log2, blocks_w, blocks_h, dst, dst_row_pitch);
+    break;
+  default:
+    UntileRows<0>(src, bpb_log2, blocks_w, blocks_h, dst, dst_row_pitch);
+    break;
+  }
+  return true;
+}
+#endif
+
 // Untiles/copies one subresource (level, slice) into 'dst' rows of host blocks.
 // Tiled rows are copied a run of blocks at a time where the tiling keeps
 // them together, as the game's UntileSurface does.
@@ -404,6 +502,10 @@ void ReadLevel(const TextureFormatInfo &info, const TextureFetch &fetch, const L
   const u32 endian = fetch.Endian();
   const bool is_3d = fetch.Dimension() == TextureDimension::Tex3D;
   const uint32_t run = is_3d ? 1 : TiledRunBlocks(bpb_log2);
+#if defined(__aarch64__)
+  if (depth == 1 && !src.z_offset && UntileDirect(info, fetch, src, blocks_w, blocks_h, dst, dst_row_pitch))
+    return;
+#endif
 
   std::vector<uint8_t> row(size_t(blocks_w) * gbpb);
   for (uint32_t z = 0; z < depth; ++z) {

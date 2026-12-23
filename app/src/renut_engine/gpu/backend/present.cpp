@@ -32,6 +32,7 @@
 #include "renut_engine/gpu/overlay/overlay_drawer.h"  // banjo-nx (2026-10-19): HasLatest
 #include "renut_engine/gpu/banjo_renut_tuning.h"
 #include "renut_engine/gpu/backend/render_thread.h"
+#include "renut_engine/gpu/backend/black_watch.h"
 #include "renut_engine/gpu/backend/video.h"
 #include "renut_engine/gpu/backend/video_internal.h"
 #include "renut_engine/gpu/banjo_renut_capture.h"
@@ -708,6 +709,8 @@ void PresentLocked(VideoState &s, const PresentImage *image) {
 
   if (scan_out)
     RecordScanOut(s, *image, out_w, out_h);
+  if (image && black_watch::On()) [[unlikely]]
+    black_watch::PresentLocked(s, *image);  // fc4-nx (2026-12-23)
 
   cmd->setViewports(plume::RenderViewport(0.0f, 0.0f, float(out_w), float(out_h)));
   cmd->setScissors(plume::RenderRect(0, 0, int32_t(out_w), int32_t(out_h)));

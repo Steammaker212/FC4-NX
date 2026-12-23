@@ -320,6 +320,10 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface) {
   const uint32_t source_height = surface->scale.Size(surface->height);
   const uint32_t width = ui->scale.Size(ui->width);
   const uint32_t height = ui->scale.Size(ui->height);
+  // fc4-nx (2026-12-22): one stop less sharpening at 540 lines of 720, none less at 720: at full strength a 540-line
+  // image's ground looked grainy (its fine contrast 10.3 against 8.7 at 720 lines).
+  const float sharpness =
+      std::exp2(-banjo::renut_gpu::FsrSharpness() - 4.0f * std::max(0.0f, 1.0f - float(source_height) / float(height)));
   // fc4-nx (2026-11-12, filter 3): EASU into the FSR texture, then RCAS from it into the UI target.
   const bool fsr = filter == 2 && FsrTexture(s, width, height, ui->format);
   if (filter == 2 && !fsr) {
@@ -337,7 +341,7 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface) {
   push.texture_index = source_slot;
   push.sampler_index = kLinearClampSamplerSlot;
   if (filter == 4)  // fc4-nx (2026-11-12, hw25): the one-pass FSR's detail gain
-    push.param0 = 1.0f + 0.5f * std::exp2(-banjo::renut_gpu::FsrSharpness());
+    push.param0 = 1.0f + 0.5f * sharpness;
   cmd->setGraphicsPipelineLayout(s.utility_layout.get());
   cmd->setGraphicsDescriptorSet(s.texture_set.get(), 0);
   cmd->setGraphicsDescriptorSet(s.sampler_set.get(), 1);
@@ -361,7 +365,7 @@ bool UiScaleAfterCompositeLocked(HostSurface *surface) {
     push.translate[0] = float(width);
     push.translate[1] = float(height);
     push.texture_index = p.fsr_slot;
-    push.param0 = std::exp2(-banjo::renut_gpu::FsrSharpness());
+    push.param0 = sharpness;
     cmd->setFramebuffer(p.framebuffer.get());
     cmd->setPipeline(rcas);
     cmd->setGraphicsPushConstants(0, &push, 0, sizeof(push));

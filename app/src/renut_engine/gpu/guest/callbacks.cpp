@@ -121,7 +121,7 @@ bool CallbackThreadOn() {
         for (;;) {
           {
             std::unique_lock lock(g_thread_mutex);
-            g_thread_cv.wait_for(lock, std::chrono::milliseconds(2), [] { return g_thread_wake; });
+            g_thread_cv.wait_for(lock, std::chrono::milliseconds(100), [] { return g_thread_wake; });  // (a safety net)
             g_thread_wake = false;
           }
           RunReadyCallbacksHere();
@@ -149,10 +149,10 @@ void NotifyCallbacksReached() {
 void RunReadyCallbacks() {
   if (HookFastPathsOn() && g_waiting.load(std::memory_order_acquire) == 0)
     return;  // banjo-nx (from sa2-nx): nothing inserted and not run
-  if (CallbackThreadOn()) {
-    NotifyCallbacksReached();
+  // fc4-nx (2026-12-22): the render thread wakes the thread when it reaches a callback (QueueCallbackMarker). Waking it here
+  // too, at every draw while one waited, cost 2.2 ms a frame.
+  if (CallbackThreadOn())
     return;
-  }
   RunReadyCallbacksHere();
 }
 

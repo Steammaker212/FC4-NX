@@ -24,6 +24,7 @@
 #include <rex/system/xthread.h>
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #if defined(__SWITCH__)
 #include <switch.h>  // blur-nx (2026-11-13, M-37): armGetSystemTick
@@ -305,14 +306,16 @@ int64_t NowNs() {
 #endif
 }
 
-void MarkPending(uint32_t context_id) {
+// The contexts of one kick register: 32 from 'first_context_id' on (fc4-nx, 2026-12-23: marked at once, was one by one).
+void MarkPending(uint32_t first_context_id, uint32_t bits) {
   // blur-nx (2026-11-13, #65): sequentially consistent, for g_worker_waiting's handshake (it was release).
-  g_pending[context_id / 32].fetch_or(1u << (context_id % 32), std::memory_order_seq_cst);
+  g_pending[first_context_id / 32].fetch_or(bits, std::memory_order_seq_cst);
 }
 
 // Returns true if this thread takes the context; only one can.
 bool TakePending(uint32_t context_id) {
   const uint32_t bit = 1u << (context_id % 32);
+  if (!(g_pending[context_id / 32].load(std::memory_order_acquire) & bit)) return false;  // (the usual case at a lock)
   return (g_pending[context_id / 32].fetch_and(~bit, std::memory_order_acquire) & bit) != 0;
 }
 
@@ -394,10 +397,8 @@ void XmaDecoder::WorkerThreadMain() {
     bool pending_was = false;
     for (uint32_t word = 0; word < kPendingWords && worker_running_; ++word) {
       uint32_t bits = g_pending[word].load(std::memory_order_acquire);
-      uint32_t index = 0;
-      while (rex::bit_scan_forward(bits, &index)) {
-        const uint32_t n = word * 32 + index;
-        bits &= ~(1u << index);
+      for (; bits; bits &= bits - 1) {
+        const uint32_t n = word * 32 + uint32_t(std::countr_zero(bits));
         if (!TakePending(n)) {
           continue;  // the kick thread took it (mode 2)
         }
@@ -407,7 +408,6 @@ void XmaDecoder::WorkerThreadMain() {
         const bool worked = context.Work();
         const uint64_t ns = FromNs(before);
         if (worked) {
-          context.SignalWorkDone();
           PROFILE_XMA_FRAME_DECODED();
           WorkerPeriod();  // blur-nx (2026-11-13, M-39): the worker's own counters
           AddOwn(g_measurement_xma_worker.contexts_worker, 1);
@@ -439,10 +439,8 @@ void XmaDecoder::WorkerThreadMain() {
 #if !defined(BLUR_XMA_SWEEP_ALL)
       for (uint32_t word = 0; word < kContextCount / 32 && worker_running_; ++word) {
         uint32_t bits = XmaEnabledWord(word);
-        uint32_t index = 0;
-        while (bits && rex::bit_scan_forward(bits, &index)) {
-          bits &= ~(1u << index);
-          XmaContext& context = contexts_[word * 32 + index];
+        for (; bits; bits &= bits - 1) {
+          XmaContext& context = contexts_[word * 32 + uint32_t(std::countr_zero(bits))];
 #else
       for (uint32_t n = 0; n < kContextCount && worker_running_; n++) {
         {
@@ -450,7 +448,6 @@ void XmaDecoder::WorkerThreadMain() {
 #endif
           bool worked = context.Work();
           if (worked) {
-            context.SignalWorkDone();
             PROFILE_XMA_FRAME_DECODED();
           }
           did_work = did_work || worked;
@@ -606,14 +603,13 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
 
     // The context ID is a bit in the range of the entire context array.
     uint32_t base_context_id = (r - XmaRegister::Context0Kick) * 32;
-    uint32_t kicked_value = value;
-    for (int i = 0; value && i < 32; ++i, value >>= 1) {
-      if (value & 1) {
-        uint32_t context_id = base_context_id + i;
-        auto& context = contexts_[context_id];
-        context.Enable();
-      }
-    }
+    // fc4-nx (2026-12-23): by set bit (the game kicks one context at a time, 6,000 a second; the loops walked up to 32
+    // bits each), and the lines the decode reads first are asked for here.
+    const uint32_t kicked_value = value;
+    for (uint32_t bits = kicked_value; bits; bits &= bits - 1)
+      contexts_[base_context_id + uint32_t(std::countr_zero(bits))].PrefetchForWork();
+    for (uint32_t bits = kicked_value; bits; bits &= bits - 1)
+      contexts_[base_context_id + uint32_t(std::countr_zero(bits))].Enable();
     /*
      * Who decodes (measured on the console).
      *
@@ -630,12 +626,7 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     const int64_t kick_before = NowNs();
     uint64_t kick_contexts = 0;
     if (worker_mode == 1 || worker_mode == 2) {
-      uint32_t marked = kicked_value;
-      for (int i = 0; marked && i < 32; ++i, marked >>= 1) {
-        if (marked & 1) {
-          MarkPending(base_context_id + i);
-        }
-      }
+      if (kicked_value) MarkPending(base_context_id, kicked_value);
       g_pending_from_ns.store(NowNs(), std::memory_order_release);
       // blur-nx (2026-11-13, #65): a worker that is not waiting finds the marks itself (g_worker_waiting).
       static const bool idle_only = REXCVAR_GET(audio_xma_kick_wake_idle_only);
@@ -645,25 +636,20 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         g_kick_wakes_skipped.fetch_add(1, std::memory_order_relaxed);
       }
     }
-    for (int i = 0; kicked_value && i < 32; ++i, kicked_value >>= 1) {
-      if (kicked_value & 1) {
-        uint32_t context_id = base_context_id + i;
+    // Mode 1: the worker does everything. Mode 2: only what the worker has not already taken is
+    // finished here, without waiting for it (useful on the PC, where it has priority over nobody).
+    if (worker_mode != 1) {
+      for (uint32_t bits = kicked_value; bits; bits &= bits - 1) {
+        const uint32_t context_id = base_context_id + uint32_t(std::countr_zero(bits));
         auto& context = contexts_[context_id];
-        // Mode 1: the worker does everything. Mode 2: only what the worker has not already taken is
-        // finished here, without waiting for it (useful on the PC, where it has priority over nobody).
-        if (worker_mode == 1) {
-          continue;
-        }
         if (worker_mode == 2 && !TakePending(context_id)) {
           continue;  // the worker has taken it
         }
         ++kick_contexts;
-        if (worker_mode == 1 || worker_mode == 2) {
+        if (worker_mode == 2) {
           g_measurement_xma.contexts_backup.fetch_add(1, std::memory_order_relaxed);
         }
-        if (context.Work()) {
-          context.SignalWorkDone();
-        }
+        context.Work();
       }
     }
     // Measurement only: how much decoding right here costs the thread requesting the kick.
@@ -687,25 +673,22 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
     const int64_t lock_before = NowNs();
     const int32_t worker_mode = REXCVAR_GET(audio_xma_in_worker);
     uint64_t lock_contexts = 0;
-    for (int i = 0; value && i < 32; ++i, value >>= 1) {
-      if (value & 1) {
-        uint32_t context_id = base_context_id + i;
+    {
+      for (uint32_t bits = value; bits; bits &= bits - 1) {
+        const uint32_t context_id = base_context_id + uint32_t(std::countr_zero(bits));
         auto& context = contexts_[context_id];
         ++lock_contexts;
         if (worker_mode == 1 || worker_mode == 2) {
           // Drain any pending kick before Disable() clears is_enabled_, including when the
           // worker just took the pending bit but hasn't acquired context.lock_ yet.
           const bool took = TakePending(context_id);
-          if (context.Work()) {
-            context.SignalWorkDone();
-            if (took) {
-              g_measurement_xma.contexts_backup.fetch_add(1, std::memory_order_relaxed);
-            }
+          if (context.Work() && took) {
+            g_measurement_xma.contexts_backup.fetch_add(1, std::memory_order_relaxed);
           }
         }
+        // [XMA fix] Disable takes the context's lock, so it waits for a decode in flight on the worker thread; a pass
+        // that begins after it finds the context disabled. (fc4-nx, 2026-12-23: the lock was taken once more after it.)
         context.Disable();
-        // [XMA fix] Wait for any in-flight decode on the worker thread before returning.
-        context.Block(false);
       }
     }
     // Measurement only: how long the thread requesting the lock waits for the worker to release the

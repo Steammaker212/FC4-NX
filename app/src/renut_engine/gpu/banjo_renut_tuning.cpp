@@ -1,4 +1,5 @@
 // banjo-nx (2026-10-17): see banjo_renut_tuning.h.
+#include "renut_engine/gpu/backend/black_watch.h"
 #include "renut_engine/gpu/backend/render_thread.h"
 #include "renut_engine/gpu/backend/video.h"
 #include <rex/frame_latency.h>
@@ -2321,6 +2322,10 @@ std::chrono::steady_clock::time_point g_trace_last{};
 }  // namespace
 
 void ResolveTraceFrameStart() {
+  if (renut::gpu::black_watch::Init()) {  // fc4-nx (2026-12-23): every frame, kept in memory
+    g_trace_frame.store(true, std::memory_order_relaxed);
+    return;
+  }
   if (!REXCVAR_GET(banjo_renut_diag_resolve_trace)) {
     g_trace_frame.store(false, std::memory_order_relaxed);
     return;

@@ -16,6 +16,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -292,6 +293,8 @@ uint32_t XmaEnabledWord(uint32_t word);
 size_t LimitXmaFrameCache(uint32_t percent);
 size_t XmaFrameCacheBytes();
 
+class XmaFrameDecoder;
+
 class XmaContext {
  public:
   static const uint32_t kBytesPerPacket = 2048;
@@ -340,15 +343,10 @@ class XmaContext {
   void SetEnabledBit();
   void ClearEnabledBit();
 
-  void SignalWorkDone() {
-    if (work_completion_event_) {
-      work_completion_event_->Set();
-    }
-  }
-  void WaitForWorkDone() {
-    if (work_completion_event_) {
-      rex::thread::Wait(work_completion_event_.get(), false);
-    }
+  // fc4-nx (2026-12-23): the lines a pass reads first, asked for by the kick (they were four misses one after the other).
+  void PrefetchForWork() const {
+    const char* const at = reinterpret_cast<const char*>(this);
+    for (size_t line = 0; line < 4; ++line) __builtin_prefetch(at + line * 64);
   }
 
  private:
@@ -384,7 +382,6 @@ class XmaContext {
   static void ConvertFrame(const uint8_t** samples, bool is_two_channel, uint8_t* output_buffer);
 
   memory::Memory* memory_ = nullptr;
-  std::unique_ptr<rex::thread::Event> work_completion_event_;
 
   uint32_t id_ = 0;
   uint32_t guest_ptr_ = 0;
@@ -404,17 +401,8 @@ class XmaContext {
   AVCodecContext* av_context_ = nullptr;
   AVFrame* av_frame_ = nullptr;
 
-  // Packet data buffer (two packets worth for split frame handling)
-  std::array<uint8_t, kBytesPerPacketData * 2> input_buffer_;
-  // First byte contains bit offset information
-  // pgr3-nx (2026-12-02, the XMA worker's crash): the largest packet PreparePacket makes is the padding byte and 4097
-  // data bytes (a 32,767-bit frame from bit 7 of its first byte; the array had 4096, so such a frame wrote one byte past
-  // it), then FFmpeg's AV_INPUT_BUFFER_PADDING_SIZE bytes, which its bit reader may read and ProcessFrame zeroes.
-  static constexpr size_t kXmaPacketMaxBytes = 1 + 4097;
-  static constexpr size_t kXmaPacketPadding = 64;  // AV_INPUT_BUFFER_PADDING_SIZE (static_assert in xma_context.cpp)
-  std::array<uint8_t, kXmaPacketMaxBytes + kXmaPacketPadding> xma_frame_;
-  // Conversion buffer for up to 2-channel frame
-  std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
+  // fc4-nx (2026-12-23): the frame's buffers (xma_frame_, raw_frame_, cache_prev_packet_, chain_raw_) are the last members,
+  // so what every pass reads lies together.
 
   // Output buffer tracking
   int32_t remaining_subframe_blocks_in_output_buffer_ = 0;
@@ -450,7 +438,6 @@ class XmaContext {
   bool cache_behind_ = false;
   uint32_t cache_prev_size_ = 0;
   uint64_t cache_prev_hash_ = 0;
-  std::array<uint8_t, kXmaPacketMaxBytes + kXmaPacketPadding> cache_prev_packet_;  // (a packet and FFmpeg's padding)
   void CacheKeepPrev(const uint8_t* data, uint32_t size, uint64_t hash);
   // blur-nx (2026-11-13, M-05 lazy open, xma_context.cpp PrepareDecoder): the format of the codec (0: none yet, or a
   // new sound: ResetDecoderState), whether it still has to be opened fresh for it (OpenCodec, which counts the opens
@@ -460,13 +447,20 @@ class XmaContext {
   bool codec_stale_ = false;
   bool codec_open_failed_ = false;
   bool OpenCodec();
+  // fc4-nx (2026-12-23, xma_frame_decoder): av_packet_'s frame decoded, its samples into 'out' (null: only the codec's state
+  // moves on, the frame cache's catch-up). By the decoder without FFmpeg's interface (rex/audio/xma/frame_decoder.h), by
+  // FFmpeg, or by both, compared.
+  bool RunCodec(bool stereo, uint8_t* out);
+  bool RunFfmpeg(bool stereo, uint8_t* out);
+  bool RunNative(bool stereo, uint8_t* out);
+  std::unique_ptr<XmaFrameDecoder> native_;
+  bool native_stale_ = false;  // a new sound or format: opened fresh before its next decode
   bool DecodeFrame(int prepared, int sample_rate, bool stereo);
   // blur-nx (2026-11-13, M-01's proof: banjo_xma_frame_cache_chain_verify): a second codec decoding every frame of
   // the context (the full chain), whose samples every frame the first one decodes or the cache answers is compared
   // with.
   AVCodecContext* chain_context_ = nullptr;
   AVFrame* chain_frame_ = nullptr;
-  std::array<uint8_t, kBytesPerFrameChannel * 2> chain_raw_;
 
   // culdcept-nx (2026-11-20, the user: the game's audio in Opus): a frame of a NAME.xmo (rex/filesystem/xmo.h: its
   // packet has a tag) gets its 512 samples from the sound's Opus stream instead of FFmpeg (xma_context.cpp). `packet` is
@@ -476,6 +470,17 @@ class XmaContext {
   XmoState* xmo_ = nullptr;
   int DecodeXmoFrame(const uint8_t* packet, uint32_t frame_offset, bool stereo);
 
+  // First byte contains bit offset information
+  // pgr3-nx (2026-12-02, the XMA worker's crash): the largest packet PreparePacket makes is the padding byte and 4097
+  // data bytes (a 32,767-bit frame from bit 7 of its first byte; the array had 4096, so such a frame wrote one byte past
+  // it), then FFmpeg's AV_INPUT_BUFFER_PADDING_SIZE bytes, which its bit reader may read and ProcessFrame zeroes.
+  static constexpr size_t kXmaPacketMaxBytes = 1 + 4097;
+  static constexpr size_t kXmaPacketPadding = 64;  // AV_INPUT_BUFFER_PADDING_SIZE (static_assert in xma_context.cpp)
+  // Conversion buffer for up to 2-channel frame
+  std::array<uint8_t, kBytesPerFrameChannel * 2> raw_frame_;
+  std::array<uint8_t, kXmaPacketMaxBytes + kXmaPacketPadding> xma_frame_;
+  std::array<uint8_t, kXmaPacketMaxBytes + kXmaPacketPadding> cache_prev_packet_;  // (a packet and FFmpeg's padding)
+  std::array<uint8_t, kBytesPerFrameChannel * 2> chain_raw_;
 };
 
 }  // namespace rex::audio

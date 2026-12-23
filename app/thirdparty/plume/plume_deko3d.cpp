@@ -2366,6 +2366,15 @@ namespace plume {
         return shader == nullptr || static_cast<const Deko3DShader *>(shader)->usage.readsVertexId;
     }
 
+    uint64_t Deko3DShaderVertexInputs(const RenderShader *shader) {
+        if (shader == nullptr)
+            return ~uint64_t(0);
+        uint64_t inputs = 0;
+        for (uint32_t location : static_cast<const Deko3DShader *>(shader)->usage.vertexInputs)
+            inputs |= location < 64 ? uint64_t(1) << location : ~uint64_t(0);
+        return inputs ? inputs : ~uint64_t(0);
+    }
+
     // banjo-nx (2026-10-28, render-thread round): see plume_deko3d.h.
     std::atomic<int> g_deko3dProvisionalPipelines{0};
     bool g_deko3dProvisionalCount = true;

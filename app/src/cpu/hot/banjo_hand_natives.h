@@ -3190,3 +3190,44 @@ template <class S>
 // ported by tools/port_natives.py (cpu/hot/sdk/katamari_sdk_natives.h; their lines are the end of hand.txt). Kill switch:
 // CMake RENUT_KATAMARI_SDK_NATIVES (ON); OFF leaves declining wrappers, so the recompiled originals run.
 #include "cpu/hot/sdk/katamari_sdk_natives.h"
+
+// fc4-nx (2026-12-22): passes that only read ahead of the scene's loops (native/fc4_scene.cpp, fc4_scene_prefetch).
+namespace fc4::scene {
+void PrefetchDrawItems(PPCContext&, uint8_t*);
+void PrefetchInstances(PPCContext&, uint8_t*);
+void PrefetchVegetation(PPCContext&, uint8_t*);
+void PrefetchElements(PPCContext&, uint8_t*);
+void PrefetchComponentWalk(PPCContext&, uint8_t*);
+}  // namespace fc4::scene
+#define FC4_READ_AHEAD(ID, PASS)                                                                                      \
+  namespace banjo::hot::n_##ID { BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& REX_CTX_NAME, uint8_t* base); } \
+  template <>                                                                                                         \
+  [[gnu::always_inline]] inline bool banjo::hot::TryCustomOverride<&banjo::hot::n_##ID::Native>(PPCContext & context, \
+                                                                                                uint8_t* memory) {    \
+    ::fc4::scene::PASS(context, memory);                                                                              \
+    return false;                                                                                                     \
+  }
+FC4_READ_AHEAD(827D8E60, PrefetchDrawItems)
+FC4_READ_AHEAD(828E17F8, PrefetchInstances)
+FC4_READ_AHEAD(829334E8, PrefetchVegetation)
+FC4_READ_AHEAD(829296D8, PrefetchElements)
+FC4_READ_AHEAD(829270A8, PrefetchComponentWalk)
+#undef FC4_READ_AHEAD
+
+// fc4-nx (2026-12-22): animation and physics (native/fc4_sim.cpp); false: the copy runs.
+namespace fc4::sim {
+bool PoseRotations(PPCContext&, uint8_t*);
+bool RayThroughBodies(PPCContext&, uint8_t*);
+bool BoxThroughBodies(PPCContext&, uint8_t*);
+}  // namespace fc4::sim
+#define FC4_SIM_NATIVE(ID, FUNCTION)                                                                                  \
+  namespace banjo::hot::n_##ID { BANJO_HOT_NATIVE_SPEC inline void Native(PPCContext& REX_CTX_NAME, uint8_t* base); } \
+  template <>                                                                                                         \
+  [[gnu::always_inline]] inline bool banjo::hot::TryCustomOverride<&banjo::hot::n_##ID::Native>(PPCContext & context, \
+                                                                                                uint8_t* memory) {    \
+    return ::fc4::sim::FUNCTION(context, memory);                                                                     \
+  }
+FC4_SIM_NATIVE(82525E78, PoseRotations)
+FC4_SIM_NATIVE(83B54608, RayThroughBodies)
+FC4_SIM_NATIVE(83B55198, BoxThroughBodies)
+#undef FC4_SIM_NATIVE

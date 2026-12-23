@@ -588,6 +588,14 @@ set(RENUT_SOURCES
     src/cpu/katamari_stage_diag.cpp
     src/fc4_options.cpp  # fc4-nx (2026-12-22): the port's rows in the game's own options screen
     src/fc4_boot.cpp  # fc4-nx (2026-12-22): the logo videos at 30 fps
+    src/native/fc4_native.cpp  # fc4-nx (2026-12-22): the game functions rewritten for the Switch
+    src/native/fc4_cull.cpp
+    src/native/fc4_d3d.cpp
+    src/native/fc4_dare.cpp
+    src/native/fc4_jobs.cpp
+    src/native/fc4_scene.cpp
+    src/native/fc4_xaudio.cpp
+    src/native/fc4_sim.cpp
     src/fc4_physics_step.cpp
     src/fc4_debug_watch.cpp
     src/fc4_switch_settings.cpp
@@ -1840,4 +1848,10 @@ endif()
 if(REXGLUE_PLATFORM_SWITCH AND BANJO_SWITCH_RENDERER_LINES)
     set_source_files_properties(src/me/me_native_system.cpp src/me/masseffect/masseffect_native_draws.cpp
         src/me/masseffect/masseffect_native_targets.cpp PROPERTIES COMPILE_OPTIONS "-g1")
+endif()
+
+# fc4-nx (2026-12-23): the renderer's lines can go to the black-frame watch (backend/black_watch.h). Development builds only.
+option(FC4_BLACK_WATCH "The black-frame watch gets the renderer's trace lines (banjo_renut_diag_black_watch)" OFF)
+if(FC4_BLACK_WATCH AND TARGET banjo_renut_gpu)
+    target_compile_definitions(banjo_renut_gpu PRIVATE FC4_BLACK_WATCH)
 endif()

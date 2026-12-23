@@ -181,6 +181,26 @@ REXCVAR_DEFINE_BOOL(banjo_renut_replay_group_pointers_verify, false, "Banjo/Debu
                     "every read through a group pointer is compared with the image's bytes; the count of reads that "
                     "differ is in the 10 s \"recording from marks\" line")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+// fc4-nx (2026-12-22, the recording threads' work; NewOp was 6.1 ms of CPU a frame in the first village).
+REXCVAR_DEFINE_BOOL(fc4_record_lean, true, "FC4/Renut",
+                    "Renut's renderer: a recorded op does not make what nothing reads. (1) The words changed since the "
+                    "recording's Begin (3.7 KB compared an op, 13 KB copied a recording) only with "
+                    "banjo_renut_replay_inherits, their only reader. (2) The device's private words 0x2B00-0x2FBF are "
+                    "neither compared nor kept (19 of 59 chunks), as banjo_renut_snapshot_deltas_narrow does for the "
+                    "immediate draws. (3) A chunk's changed words are looked for only in the chunks that changed. (4) An "
+                    "async call's copy of the title device holds what a replay reads of it, and is the previous "
+                    "call's when that is the same. Off: as before. In-run A/B target 250 (all but part 1)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fc4_record_memos, true, "FC4/Renut",
+                    "Renut's renderer: every recording device has the memos of its last texture extents, texture, stream "
+                    "and index objects and of its command buffer. They went by the setters' touch slots, which Far Cry 4's "
+                    "devices do not have, so every op worked the extents out and looked every object up again. The same "
+                    "answers. Off: as before. In-run A/B target 251")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+REXCVAR_DEFINE_BOOL(fc4_record_verify, false, "FC4/Debug",
+                    "Debug: a check of fc4_record_memos and fc4_record_lean at every recorded op: the memos' answers "
+                    "against the work done again, and the fields against every chunk's words. Differences are logged")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_BOOL(banjo_renut_shadow_sort_verify, false, "Banjo/Debug",
                     "Renut's renderer (banjo_renut_shadow_sort): each sorted run's ops are also applied as recorded "
                     "and the device each sorted draw (and the run's end) is drawn from is compared whole with the one "
@@ -226,6 +246,17 @@ constexpr u32 kTailChunks = (kTailBytes + kChunkBytes - 1) / kChunkBytes;
 constexpr u32 kPlainChunks = kFetchChunks + kTailChunks;
 static_assert(kFetchBytes % kChunkBytes == 0 && kPlainChunks <= 64);
 constexpr uint64_t kAllChunks = kPlainChunks == 64 ? ~uint64_t(0) : (uint64_t(1) << kPlainChunks) - 1;
+// fc4-nx (2026-12-22, fc4_record_lean): the private words the render thread never reads from a draw's device: the range
+// backend/queued.cpp leaves out of the immediate draws' deltas (kDeltaPrivateUnreadBegin / End: the creation thread, the
+// fences, the swap flags), whole chunks of the tail. The others are the chunks an op keeps.
+constexpr u32 kPrivateUnreadBegin = 11008, kPrivateUnreadEnd = 12224;
+static_assert((kPrivateUnreadBegin - kTailBegin) % kChunkBytes == 0 && (kPrivateUnreadEnd - kTailBegin) % kChunkBytes == 0 &&
+              kPrivateUnreadBegin >= kTailBegin && kPrivateUnreadEnd <= d3d::kDeviceOffsetVertexDeclaration);
+constexpr u32 kUnreadFirst = kFetchChunks + (kPrivateUnreadBegin - kTailBegin) / kChunkBytes;
+constexpr u32 kUnreadEnd = kFetchChunks + (kPrivateUnreadEnd - kTailBegin) / kChunkBytes;
+constexpr uint64_t kReadChunks =
+    kAllChunks & ~(((uint64_t(1) << (kUnreadEnd - kUnreadFirst)) - 1) << kUnreadFirst);
+static_assert(std::popcount(kReadChunks) == 40, "the chunks backend/queued.cpp compares (kDeltaReadChunks)");
 
 // Chunk i's offset in the device, and its size (the tail's last is short).
 // banjo-nx (2026-10-20, banjo_renut_chain_reuse_replays): an op's chunks (plain_dirty) as draw.h's ChainHint chunks:
@@ -545,6 +576,8 @@ struct DeviceRecording {
   // of the device's last op). Zero together at the start (the XOR of zeros); a buffer's first op copies every chunk.
   uint64_t chunk_key[64] = {};
   uint64_t state_key = 0;
+  // fc4-nx (2026-12-22, fc4_record_lean): the device's last op had a target surface on a guest stack (CaptureStackHeaders).
+  bool stack_targets = true;
 };
 
 // A RunCommandBuffer's buffer and every buffer it runs in turn, as they were
@@ -677,11 +710,21 @@ std::unordered_map<u32, DeviceRecording> g_recording_devices;
 std::vector<PendingVertices> g_pending_vertices;
 
 // banjo-nx (2026-10-19, CPU proposal 3, banjo_renut_cpu_memos): NewOp's lookups remembered per recording thread, so an
-// op takes g_record_mutex only when something changed. g_record_generation is bumped (under the mutex) whenever a
+// op takes g_record_mutex only when something changed. g_record_generations is bumped (under the mutex) whenever a
 // buffer is made, replaced or released; a DeviceRecording never moves (map nodes, never erased). g_pending_count
 // mirrors g_pending_vertices.size(): with anything pending, NewOp takes the lock to copy it in first.
-std::atomic<uint64_t> g_record_generation{1};
-std::atomic<size_t> g_pending_count{0};
+// fc4-nx (2026-12-22): by the command buffer's address, a line each: one number for all was bumped at every Begin of any
+// thread, which sent every other recording thread's next op through g_record_mutex and two map lookups. A buffer's
+// number is bumped whenever g_buffers' entry for that address changes; two addresses that share one only look again.
+struct alignas(64) RecordGeneration {
+  std::atomic<uint64_t> n{1};
+};
+constexpr u32 kRecordGenerationBits = 6;
+RecordGeneration g_record_generations[1u << kRecordGenerationBits];
+inline std::atomic<uint64_t> &RecordGenerationOf(u32 command_buffer_va) {
+  return g_record_generations[(command_buffer_va * 0x9E3779B1u) >> (32 - kRecordGenerationBits)].n;
+}
+alignas(64) std::atomic<size_t> g_pending_count{0};
 struct RecordCache {
   u32 device_va = 0, command_buffer = 0;
   uint64_t generation = 0;
@@ -696,6 +739,25 @@ struct alignas(64) SlotRecordCache {
   RecordCache c;
 };
 SlotRecordCache g_record_cache_slots[native::kTouchSlots];
+
+// fc4-nx (2026-12-22, fc4_record_memos): a recording device's slot (1 to kTouchSlots - 1) for the memos below, its own at
+// the first op recorded on it; 0 when all are taken (no memos). Far Cry 4 records on 8 devices and never gives one a
+// touch slot (d3d_native.h: its setters run as the game's own code), so the memos were never used. A device records on
+// one thread at a time (its buffer's ops are that thread's alone), and hands over with the game's own synchronisation.
+std::atomic<u32> g_record_slot_va[native::kTouchSlots] = {};
+inline u32 RecordSlotOf(u32 device_va) {
+  constexpr u32 kSlots = native::kTouchSlots - 1;
+  u32 at = (device_va * 0x9E3779B1u >> 16) % kSlots;
+  for (u32 n = 0; n < kSlots; ++n, at = at + 1 == kSlots ? 0 : at + 1) {
+    u32 va = g_record_slot_va[at + 1].load(std::memory_order_acquire);
+    if (va == device_va)
+      return at + 1;
+    if (va == 0 && (g_record_slot_va[at + 1].compare_exchange_strong(va, device_va, std::memory_order_acq_rel) ||
+                    va == device_va))
+      return at + 1;
+  }
+  return 0;
+}
 
 // sasrt-nx (2026-11-12, batch C/D, item C11; port 93): a changed count only (the sole writer holds g_record_mutex):
 // the line every op's memo check reads is not written at each op with the same value. A reader that sees the count
@@ -817,6 +879,32 @@ uint64_t DifferingChunks(const u8 *device, const u8 *shadow) {
     changed |= uint64_t(differs) << i;
   }
   return changed;
+#endif
+}
+
+// fc4-nx (2026-12-22, fc4_record_lean): DifferingChunks for kReadChunks alone: the tail before the private words and the
+// tail after them, whole chunks four at a time.
+uint64_t DifferingReadChunks(const u8 *device, const u8 *shadow) {
+#if defined(__aarch64__)
+  uint64_t changed = 0;
+  const auto run = [&](u32 first, u32 end) {  // whole chunks at consecutive offsets
+    u32 i = first;
+    for (; i + 4 <= end; i += 4)
+      changed |= FourChunksDiffer(device + ChunkOffset(i), shadow + ChunkOffset(i)) << i;
+    for (; i < end; ++i)
+      changed |= uint64_t(ChunkDiffers(device + ChunkOffset(i), shadow + ChunkOffset(i))) << i;
+  };
+  run(0, kFetchChunks);
+  run(kFetchChunks, kUnreadFirst);
+  run(kUnreadEnd, kPlainChunks - 1);
+  static_assert(kLastChunkBytes == 32, "the last chunk: two loads a side");
+  constexpr u32 kLastAt = ChunkOffset(kPlainChunks - 1);
+  const uint8x16_t d0 = veorq_u8(vld1q_u8(device + kLastAt), vld1q_u8(shadow + kLastAt));
+  const uint8x16_t d1 = veorq_u8(vld1q_u8(device + kLastAt + 16), vld1q_u8(shadow + kLastAt + 16));
+  changed |= uint64_t(vmaxvq_u8(vorrq_u8(d0, d1)) != 0) << (kPlainChunks - 1);
+  return changed;
+#else
+  return DifferingChunks(device, shadow) & kReadChunks;
 #endif
 }
 
@@ -1075,9 +1163,9 @@ size_t CopyState(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dir
   // banjo-nx (2026-10-23, the recording threads' NewOp): the op's bytes counted first and the arena grown once, then
   // fixed-size copies (inline) for whole chunks and constant groups, instead of a vector insert (a capacity test and a
   // C library copy) for each chunk and each run of groups. The same bytes in the same order.
-  size_t bytes = 0;
-  for (uint64_t chunks = plain_dirty; chunks; chunks &= chunks - 1)
-    bytes += ChunkSize(u32(std::countr_zero(chunks)));
+  size_t bytes = size_t(std::popcount(plain_dirty)) * kChunkBytes;
+  if ((plain_dirty >> (kPlainChunks - 1)) & 1)  // the only chunk that is not whole
+    bytes -= kChunkBytes - kLastChunkBytes;
   bytes += size_t(std::popcount(vs_dirty) + std::popcount(ps_dirty)) * kConstantGroupBytes;
   GrowArena(arena, offset + bytes);
   u8 *to = arena.data() + offset;
@@ -1170,6 +1258,13 @@ bool SetWordsSelfTest() {
   return ok;
 }
 #endif
+
+// fc4-nx (2026-12-22, fc4_record_lean): whether a recording's set words are made: BuildInheritRuns is their only reader,
+// and it runs only with banjo_renut_replay_inherits (off here: 2.1 ms of CPU a frame compared for nothing).
+inline bool SetWordsWanted() {
+  static const bool wanted = REXCVAR_GET(banjo_renut_replay_inherits) || !REXCVAR_GET(fc4_record_lean);
+  return wanted;
+}
 
 inline void NoteSetWords(HostCommandBuffer &buffer, const DeviceRecording &set, const u8 *device) {
   const auto scan_words = [&](u32 from, u32 to) {
@@ -1454,6 +1549,13 @@ inline u32 SlotsOfFetchChunks(uint64_t chunks) {
 }
 static_assert(sizeof(d3d::TextureFetchConstant) == 24 && d3d::kTextureFetchSlots * 24 <= kFetchBytes);
 
+// fc4-nx (2026-12-22, fc4_record_verify).
+inline bool RecordVerifyOn() {
+  static const bool on = REXCVAR_GET(fc4_record_verify);
+  return on;
+}
+void NoteRecordDiffer(const char *what, uint64_t a, uint64_t b);
+
 // The op's extents record in the arena: the slots its chunks changed, those of them that hold a texture's words, then
 // each of those slots' SlotExtent, in slot order.
 u32 RecordExtents(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_dirty, u32 touch_slot) {
@@ -1467,6 +1569,11 @@ u32 RecordExtents(HostCommandBuffer &buffer, const u8 *device, uint64_t plain_di
   for (u32 bits = changed; bits; bits &= bits - 1) {
     const u32 r = u32(std::countr_zero(bits));
     if (SlotExtentOf(fetch[r], memo, r, found[count])) {
+      if (RecordVerifyOn()) [[unlikely]] {
+        SlotExtent want;
+        if (!SlotExtentOf(fetch[r], nullptr, r, want) || std::memcmp(&want, &found[count], sizeof(want)) != 0)
+          NoteRecordDiffer("a texture slot's extents", found[count].pages[0], want.pages[0]);
+      }
       slots |= 1u << r;
       ++count;
     }
@@ -1760,6 +1867,23 @@ u32 FinishResources(HostCommandBuffer &buffer, ResourcePlan &p) {
     if (const u32 tables = u32(std::popcount(stream_lookups) + std::popcount(tex_lookups)) + (index_lookup ? 1u : 0u))
       BumpOwn(memo->tables, tables);
   }
+  if (RecordVerifyOn() && memo) [[unlikely]] {  // fc4-nx (2026-12-22): the memos' objects against the tables'
+    for (u32 bits = object_mask; bits; bits &= bits - 1) {
+      const u32 s = u32(std::countr_zero(bits));
+      if (GeometryObject *want = FindStreamObject(p.stream_keys[s]); want != p.stream_objects[s])
+        NoteRecordDiffer("a stream's object", uintptr_t(p.stream_objects[s]), uintptr_t(want));
+    }
+    if (index_object)
+      if (GeometryObject *want = FindIndexObject(head.ib); want != index_object)
+        NoteRecordDiffer("the index buffer's object", uintptr_t(index_object), uintptr_t(want));
+    for (u32 bits = slots; bits; bits &= bits - 1) {
+      const u32 r = u32(std::countr_zero(bits));
+      if (!p.tex_objects[r])
+        continue;
+      if (TextureObject *want = FindTextureObject(p.tex_va[r], p.tex_words[r]); want != p.tex_objects[r])
+        NoteRecordDiffer("a texture's object", uintptr_t(p.tex_objects[r]), uintptr_t(want));
+    }
+  }
   if (object_mask)
     head.flags |= 2;
   if (index_object)
@@ -1989,6 +2113,26 @@ const StackHeaderSet *StackHeadersOf(const HostCommandBuffer &buffer, size_t op_
   return it != list.end() && it->first == op_index ? &it->second : nullptr;
 }
 
+// fc4-nx (2026-12-22, fc4_record_verify): the narrow compare against the whole one.
+std::atomic<uint64_t> g_record_verified{0}, g_record_differ{0};
+void NoteRecordDiffer(const char *what, uint64_t a, uint64_t b) {
+  const uint64_t n = g_record_differ.fetch_add(1, std::memory_order_relaxed) + 1;
+  if (n <= 16 || (n & (n - 1)) == 0)
+    RGPU_ERROR("fc4_record_verify: {} differ (#{}): {:X}, expected {:X}", what, n, a, b);
+}
+void VerifyNarrow(const u8 *device, const u8 *shadow, uint64_t differ, u32 fields) {
+  const uint64_t want = DifferingChunks(device, shadow) & kReadChunks;
+  if (want != differ)
+    NoteRecordDiffer("the changed chunks", differ, want);
+  const u32 want_fields = MixedChunkFields(device, shadow, kReadChunks);
+  if (want_fields != fields)
+    NoteRecordDiffer("the changed fields", fields, want_fields);
+  const uint64_t n = g_record_verified.fetch_add(1, std::memory_order_relaxed) + 1;
+  if ((n & 0x3FFFF) == 0)
+    RGPU_WARN("fc4_record_verify: {} recorded ops checked, {} differences", n,
+              g_record_differ.load(std::memory_order_relaxed));
+}
+
 Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   const u32 command_buffer = RecordingBuffer(device_va);
   auto *device = GuestPtr<d3d::Device>(device_va);
@@ -1996,11 +2140,14 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
     return nullptr;
   HostCommandBuffer *found = nullptr;
   DeviceRecording *found_set = nullptr;
-  const u32 touch_slot = native::TouchSlotOf(device_va);
+  // fc4-nx (2026-12-22, fc4_record_memos / A/B 251): the memos' slot: the recording's own, not the setters' touch slot.
+  static const bool own_slots = REXCVAR_GET(fc4_record_memos);
+  const int ab_off = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
+  const u32 touch_slot = own_slots && ab_off != 251 ? RecordSlotOf(device_va) : native::TouchSlotOf(device_va);
   RecordCache &cache = touch_slot - 1 < native::kTouchSlots - 1 ? g_record_cache_slots[touch_slot].c : t_record_cache;
   const bool memo = banjo::renut_gpu::CpuMemosOn();
   if (memo && cache.device_va == device_va && cache.command_buffer == command_buffer &&
-      cache.generation == g_record_generation.load(std::memory_order_acquire) &&
+      cache.generation == RecordGenerationOf(command_buffer).load(std::memory_order_acquire) &&
       g_pending_count.load(std::memory_order_acquire) == 0) {
     found = cache.buffer;
     found_set = cache.set;
@@ -2010,12 +2157,13 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
     auto &slot = g_buffers[command_buffer];
     if (!slot) {
       slot = NewBuffer();
-      g_record_generation.fetch_add(1, std::memory_order_acq_rel);
+      RecordGenerationOf(command_buffer).fetch_add(1, std::memory_order_acq_rel);
     }
     found = slot.get();
     found_set = &g_recording_devices[device_va];
     if (memo)
-      cache = {device_va, command_buffer, g_record_generation.load(std::memory_order_relaxed), found, found_set};
+      cache = {device_va, command_buffer, RecordGenerationOf(command_buffer).load(std::memory_order_relaxed), found,
+               found_set};
   }
   HostCommandBuffer &buffer = *found;
   DeviceRecording &set = *found_set;
@@ -2037,13 +2185,11 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   // The first op of a buffer follows ops of other buffers: nothing known.
   const bool first = buffer.ops.size() == 1;
   const auto *bytes = reinterpret_cast<const u8 *>(device);
-  NoteSetWords(buffer, set, bytes);  // halo3-nx (2026-11-03)
-  {
-    StackHeaderSet headers;  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers)
-    CaptureStackHeaders(bytes, headers);
-    if (headers.count)
-      buffer.stack_headers.emplace_back(u32(buffer.ops.size() - 1), headers);
-  }
+  // fc4-nx (2026-12-22, fc4_record_lean / A/B 250): not with the inherited words, whose first op keeps every chunk.
+  static const bool lean_on = REXCVAR_GET(fc4_record_lean) && !REXCVAR_GET(banjo_renut_replay_inherits);
+  const bool lean = lean_on && ab_off != 250;
+  if (SetWordsWanted())
+    NoteSetWords(buffer, set, bytes);  // halo3-nx (2026-11-03)
   if (kind == OpKind::Draw) {
     u32 vs_word;
     std::memcpy(&vs_word, bytes + d3d::kDeviceOffsetVertexShader, 4);
@@ -2075,8 +2221,17 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
       __builtin_prefetch(set.shadow + ChunkOffset(u32(std::countr_zero(bits))));
   }
   // banjo-nx (2026-10-26, Unleashed-style step 1): the mixed chunks' changed words, before the shadow takes them.
-  u32 fields = MixedChunkFields(bytes, set.shadow, from_marks ? marked & kAllChunks : kAllChunks);
-  if (from_marks) {
+  // fc4-nx (2026-12-22, fc4_record_lean): the chunks a draw reads, and the words of those that differ (a chunk that does
+  // not differ has none): the mixed chunks' word masks were 0.6 ms a frame, most of them of unchanged chunks.
+  const bool narrow = lean && !from_marks && fast_chunks;
+  const uint64_t differ = narrow ? DifferingReadChunks(bytes, set.shadow) : 0;
+  u32 fields = MixedChunkFields(bytes, set.shadow, narrow ? differ : from_marks ? marked & kAllChunks : kAllChunks);
+  if (narrow) {
+    if (RecordVerifyOn())
+      VerifyNarrow(bytes, set.shadow, differ, fields);
+    CopyChunks(bytes, set.shadow, differ);
+    changed = differ;
+  } else if (from_marks) {
     changed = ChangedChunksMarked(bytes, set.shadow, marked & kAllChunks);
     if (check_period && ++set.unchecked >= check_period) {
       set.unchecked = 0;
@@ -2116,8 +2271,18 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   counts.changed += uint64_t(std::popcount(changed));
   if (counts.ops >= kTagFlushOps)
     FlushTagCounts(counts);
-  op.plain_dirty = first ? kAllChunks : changed;
+  op.plain_dirty = first ? (narrow ? kReadChunks : kAllChunks) : changed;
   op.fields = first ? kFieldsAll : fields | WholeChunkFields(changed & ~kPlainFields.mixed);
+  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers). fc4-nx (2026-12-22, fc4_record_lean):
+  // looked for when a target word changed, or while one is on a stack (its header may have changed): the same five
+  // words answer the same otherwise.
+  if (!lean || first || set.stack_targets || (op.fields & kFieldTargets)) {
+    StackHeaderSet headers;
+    CaptureStackHeaders(bytes, headers);
+    set.stack_targets = headers.count != 0;
+    if (headers.count)
+      buffer.stack_headers.emplace_back(u32(buffer.ops.size() - 1), headers);
+  }
   // banjo-nx (2026-10-28, host packets): the packet key over what this op copies (CopyState below takes the same chunks
   // from the same bytes), so it is the key of the state the replay rebuilds for this op; only the packet words
   // (kPacketWords: the chunks without any are not hashed).
@@ -3089,7 +3254,7 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   });
   // A queued run may still hold the old recording.
   auto &slot = g_buffers[command_buffer_va];
-  g_record_generation.fetch_add(1, std::memory_order_acq_rel);  // banjo-nx: NewOp's per-thread lookups
+  RecordGenerationOf(command_buffer_va).fetch_add(1, std::memory_order_acq_rel);  // banjo-nx: NewOp's per-thread lookups
   if (!slot || slot.use_count() > 1) {
     slot = NewBuffer();
   } else {
@@ -3103,13 +3268,16 @@ void BeginRecording(u32 device_va, u32 command_buffer_va) {
   DeviceRecording &set = g_recording_devices[device_va];
   set.vs = 0;
   set.ps = 0;
-  std::memset(slot->set_words, 0, sizeof(slot->set_words));  // halo3-nx (2026-11-03)
+  const bool set_words = SetWordsWanted();  // fc4-nx (2026-12-22)
+  if (set_words)
+    std::memset(slot->set_words, 0, sizeof(slot->set_words));  // halo3-nx (2026-11-03)
   slot->inherit_runs.clear();
   slot->inherit_built = false;
   if (const auto *device = GuestPtr<const d3d::Device>(device_va)) {
     set.vs = u64(device->m_Pending[0]);
     set.ps = u64(device->m_Pending[1]);
-    std::memcpy(set.begin_image, device, sizeof(set.begin_image));
+    if (set_words)
+      std::memcpy(set.begin_image, device, sizeof(set.begin_image));
   }
 }
 
@@ -3893,7 +4061,7 @@ void QueueRunCommandBuffer(u32 device_va, u32 command_buffer_va) {
 void ReleaseCommandBuffer(u32 command_buffer_va) {
   std::lock_guard lock(g_record_mutex);
   if (g_buffers.erase(command_buffer_va)) {
-    g_record_generation.fetch_add(1, std::memory_order_acq_rel);  // banjo-nx: NewOp's per-thread lookups
+    RecordGenerationOf(command_buffer_va).fetch_add(1, std::memory_order_acq_rel);  // banjo-nx: NewOp's per-thread lookups
     for (size_t i = 0; i < g_pending_vertices.size();) {
       if (g_pending_vertices[i].command_buffer == command_buffer_va) {
         g_pending_vertices[i] = g_pending_vertices.back();
@@ -4044,6 +4212,33 @@ std::mutex g_async_mutex;
 std::unordered_map<u32, std::deque<std::shared_ptr<AsyncCall>>> g_async_calls;  // not both inserted and fixed up yet
 std::atomic<uint32_t> g_async_timeouts{0};
 
+// The running device an async call's buffers inherit from, in the device's layout.
+using RunningDevice = std::vector<u8, DefaultInitAllocator<u8>>;
+std::mutex g_last_running_mutex;
+std::shared_ptr<const RunningDevice> g_last_running;  // the last call's
+
+// fc4-nx (2026-12-22, fc4_record_lean): a replay reads of its running device the float constants (the groups its buffer
+// did not set: ReplayConstants::running, MergeInherited) and the predication word; the whole 13 KB only for
+// banjo_renut_replay_inherits and banjo_renut_diag_replay_state. A call with the same
+// constants and predication as the one before shares its copy (read only from then on).
+std::shared_ptr<const RunningDevice> RunningDeviceOf(const u8 *device) {
+  static const bool lean = REXCVAR_GET(fc4_record_lean) && !REXCVAR_GET(banjo_renut_replay_inherits) &&
+                           !REXCVAR_GET(banjo_renut_diag_replay_state);
+  if (!lean || banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) == 250)
+    return std::make_shared<RunningDevice>(device, device + d3d::kDeviceSnapshotSize);
+  static_assert(d3d::kDeviceOffsetPredication + 4 <= d3d::kDeviceSnapshotSize);
+  std::lock_guard lock(g_last_running_mutex);
+  if (g_last_running &&
+      std::memcmp(g_last_running->data() + d3d::kDeviceOffsetPredication, device + d3d::kDeviceOffsetPredication, 4) == 0 &&
+      std::memcmp(g_last_running->data() + kVertexShaderF, device + kVertexShaderF, kFloatBytes) == 0)
+    return g_last_running;
+  auto copy = std::make_shared<RunningDevice>(d3d::kDeviceSnapshotSize);  // (its other bytes are not set, nor read)
+  std::memcpy(copy->data() + kVertexShaderF, device + kVertexShaderF, kFloatBytes);
+  std::memcpy(copy->data() + d3d::kDeviceOffsetPredication, device + d3d::kDeviceOffsetPredication, 4);
+  g_last_running = copy;
+  return copy;
+}
+
 void DropAsyncLocked(std::deque<std::shared_ptr<AsyncCall>> &queue, const std::shared_ptr<AsyncCall> &call) {
   queue.erase(std::remove(queue.begin(), queue.end(), call), queue.end());
 }
@@ -4054,7 +4249,7 @@ void QueueAsyncCommandBufferCall(u32 device_va, u32 async_call_va) {
   const u8 *device = GuestPtr<const u8>(device_va);
   if (!device || !async_call_va)
     return;
-  auto running = std::make_shared<std::vector<u8>>(device, device + d3d::kDeviceSnapshotSize);
+  const std::shared_ptr<const RunningDevice> running = RunningDeviceOf(device);
   std::shared_ptr<AsyncCall> call;
   {
     std::lock_guard lock(g_async_mutex);

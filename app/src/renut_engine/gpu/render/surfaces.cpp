@@ -171,6 +171,8 @@ uint64_t TargetKey(const d3d::SurfaceDesc &desc, bool depth, plume::RenderFormat
 }
 
 std::unordered_map<uint64_t, std::unique_ptr<HostSurface>> g_targets;
+// fc4-nx (2026-12-22): raised by every target put into g_targets or taken out; ColorAliasesLocked's flat copy of it.
+uint64_t g_targets_generation = 1;
 // Surface VA -> its target's key, and how many surfaces use each target.
 std::unordered_map<u32, uint64_t> g_surface_keys;
 std::unordered_map<uint64_t, uint32_t> g_target_users;
@@ -1146,6 +1148,7 @@ void UnuseTarget(uint64_t key) {
     }
     RetireTarget(*it->second);
     g_targets.erase(it);
+    ++g_targets_generation;
   }
 }
 
@@ -1167,6 +1170,7 @@ void ReapUnusedTargetsLocked(bool pressure) {
     if (frame - t->unused_frame >= idle) {
       RetireTarget(*t);
       it = g_targets.erase(it);
+      ++g_targets_generation;
       ++reaped;
       ++g_surface_epoch;
       continue;
@@ -1199,21 +1203,35 @@ void ColorAliasesLocked(const HostSurface *surface, std::vector<HostSurface *> &
     return;
   // TargetKey: the view in the low 32 bits, the host format above.
   constexpr uint64_t kViewMask = 0xFFFFFFFFull;
+  // fc4-nx (2026-12-22): the map walked once when its targets changed, into an array in the same order (each clear and
+  // resolve walked its nodes twice, every node and target a cache miss: 0.8 ms a frame in the village).
+  struct Row {
+    uint64_t key;
+    HostSurface *target;
+  };
+  static std::vector<Row> rows;
+  static uint64_t rows_generation = 0;
+  if (rows_generation != g_targets_generation) {
+    rows_generation = g_targets_generation;
+    rows.clear();
+    for (const auto &[key, target] : g_targets)
+      if (target)
+        rows.push_back({key, target.get()});
+  }
   uint64_t own = 0;
   bool found = false;
-  for (const auto &[key, target] : g_targets) {
-    if (target.get() == surface) {
-      own = key;
+  for (const Row &row : rows) {
+    if (row.target == surface) {
+      own = row.key;
       found = true;
       break;
     }
   }
   if (!found)
     return;
-  for (const auto &[key, target] : g_targets) {
-    if (target && target.get() != surface && target->texture && !target->depth &&
-        (key & kViewMask) == (own & kViewMask))
-      out.push_back(target.get());
+  for (const Row &row : rows) {
+    if ((row.key & kViewMask) == (own & kViewMask) && row.target != surface && row.target->texture && !row.target->depth)
+      out.push_back(row.target);
   }
 }
 
@@ -1917,6 +1935,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
     RetireTarget(*slot);
   } else if (!slot) {
     slot = std::make_unique<HostSurface>();
+    ++g_targets_generation;
     slot->guest_va = surface_va;
   }
   ++g_surface_epoch;

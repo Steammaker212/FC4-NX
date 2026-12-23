@@ -12,6 +12,9 @@ banjo_shader_misses = ""
 log_level = "off"
 log_file_writer = false
 switch_software_keyboard = true
+# fc4-nx (2026-12-23): a second controller that pressed A at the title was player 2, without a profile: "Far Cry 4 requires
+# you to be signed in to a profile". Every controller plays with the one profile (the game has no local second player).
+xam_all_users_signed_in = true
 banjo_show_profiler = false
 banjo_show_fps = false
 banjo_stall_watch_seconds = 0

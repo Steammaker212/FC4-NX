@@ -1006,6 +1006,9 @@ namespace plume {
     bool Deko3DRefreshPipelineSlow(RenderPipeline *pipeline);
     // banjo-nx (2026-10-27): whether a shader may read gl_VertexID (Deko3DShaderUsage::readsVertexId); true for null.
     bool Deko3DShaderReadsVertexId(const RenderShader *shader);
+    // fc4-nx (2026-12-22): the locations of the vertex inputs a vertex shader's text takes (bit l = location l): the only
+    // ones a pipeline with it gets attributes for (Deko3DGraphicsPipeline: vin). Every bit when it names none.
+    uint64_t Deko3DShaderVertexInputs(const RenderShader *shader);
     // vivapinata-nx (2026-11-03): whether a vertex shader has the kill's constant 914 (Deko3DShaderUsage::writesVertexKill).
     bool Deko3DShaderWritesVertexKill(const RenderShader *shader);
     // banjo-nx (2026-10-21, asyncVariants): this thread does not draw (Renut's pipeline prebuild workers): the variants it

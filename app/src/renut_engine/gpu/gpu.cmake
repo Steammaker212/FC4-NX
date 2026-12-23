@@ -245,6 +245,7 @@ function(renut_gpu_setup TARGET)
         ${RENUT_GPU_DIR}/backend/gpu_profile.cpp
         ${RENUT_GPU_DIR}/backend/memory_report.cpp
         ${RENUT_GPU_DIR}/backend/native_window.cpp
+        ${RENUT_GPU_DIR}/backend/black_watch.cpp
         ${RENUT_GPU_DIR}/backend/present.cpp
         ${RENUT_GPU_DIR}/backend/queued.cpp
         ${RENUT_GPU_DIR}/backend/render_thread.cpp

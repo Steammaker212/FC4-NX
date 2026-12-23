@@ -38,6 +38,7 @@
 #include <rex/filesystem.h>
 #include <cmath>
 
+#include <rex/audio/xma/frame_decoder.h>  // fc4-nx (2026-12-23)
 #include <rex/audio/xma/frame_guard.h>  // port 810
 #include <rex/filesystem/xmo.h>  // culdcept-nx (2026-11-20)
 
@@ -75,6 +76,13 @@ REXCVAR_DEFINE_BOOL(xma_frame_guard, true, "Audio",
                     "packet header, or a frame shorter than its own header: the copy's unsigned count and source wrap) "
                     "is skipped like 'no bits to copy', never copied: valid audio is unchanged, a corrupt stream no "
                     "longer crashes in memcpy. false: copied as before");
+// fc4-nx (2026-12-23): xma_frame_decoder.cpp.
+REXCVAR_DEFINE_INT32(xma_frame_decoder, 1, "Audio",
+                     "Who decodes an XMA frame: 0 = FFmpeg through its codec interface, as before; 1 = the same decoder without "
+                     "that interface (the same samples, no allocations and copies a frame, no codec opened a sound); 2 = both, "
+                     "compared (the samples of 1 are played; the log counts the differences)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 REXCVAR_DEFINE_INT32(audio_dump_xma_s, 0, "Audio",
                      "Diagnostic: seconds of each XMA context that are saved to "
                      "xma_<context>_frames/output_<hz>.wav next to the executable; 0 = none");
@@ -405,8 +413,6 @@ bool ContextWordUpdates() {  // port 775 (context.h)
   static const bool on = REXCVAR_GET(xma_context_word_updates);
   return on;
 }
-
-using stream::BitStream;
 
 const uint32_t XmaContext::kBitsPerPacketHeader;
 const uint32_t XmaContext::kOutputMaxSizeBytes;
@@ -818,8 +824,7 @@ int XmaContext::DecodeXmoFrame(const uint8_t* packet, uint32_t frame_offset, boo
   return 1;
 }
 
-XmaContext::XmaContext()
-    : work_completion_event_(rex::thread::Event::CreateAutoResetEvent(false)) {}
+XmaContext::XmaContext() = default;
 
 XmaContext::~XmaContext() {
   if (xmo_) {  // culdcept-nx (2026-11-20)
@@ -1193,17 +1198,8 @@ bool XmaContext::DecodeFrame(int prepared, int sample_rate, bool stereo) {
     cache_prev_ = CachePrev::kFresh;
     cache_behind_ = false;
   }
-  auto decode = [&]() {
-    if (!OpenCodec()) {
-      codec_open_failed_ = true;  // (ProcessFrame: error_status 4, as PrepareDecoder's failure was)
-      return false;
-    }
-    if (!DecodePacket(av_context_, av_packet_, av_frame_)) return false;
-    ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), stereo, raw_frame_.data());
-    // pgr3-nx (2026-12-02): released as soon as its samples are copied (DecodePacket says why).
-    av_frame_unref(av_frame_);
-    return true;
-  };
+  // fc4-nx (2026-12-23): FFmpeg or the decoder without its interface (RunCodec).
+  const auto decode = [&]() { return RunCodec(stereo, raw_frame_.data()); };
   if (!on) return decode();
   // banjo_xma_frame_cache_chain_verify: the second codec, opened when the first one is (the same fresh chain), decodes
   // every frame, answered or not.
@@ -1286,8 +1282,7 @@ bool XmaContext::DecodeFrame(int prepared, int sample_rate, bool stereo) {
     // depends on it alone, above): the context's copy of its packet, output discarded.
     av_packet_->data = cache_prev_packet_.data();
     av_packet_->size = int(cache_prev_size_);
-    const bool ok = OpenCodec() && DecodePacket(av_context_, av_packet_, av_frame_);
-    av_frame_unref(av_frame_);  // pgr3-nx (2026-12-02): its output is discarded (DecodePacket)
+    const bool ok = RunCodec(stereo, nullptr);
     av_packet_->data = data;
     av_packet_->size = size;
     cache_behind_ = false;
@@ -1331,6 +1326,74 @@ bool XmaContext::DecodeFrame(int prepared, int sample_rate, bool stereo) {
   return true;
 }
 
+// fc4-nx (2026-12-23): xma_frame_decoder.
+namespace {
+int FrameDecoderMode() {
+  static const int mode = REXCVAR_GET(xma_frame_decoder);
+  return mode;
+}
+}  // namespace
+
+bool XmaContext::RunFfmpeg(bool stereo, uint8_t* out) {
+  if (!OpenCodec()) {
+    codec_open_failed_ = true;  // (ProcessFrame: error_status 4, as PrepareDecoder's failure was)
+    return false;
+  }
+  const bool ok = DecodePacket(av_context_, av_packet_, av_frame_);
+  if (ok && out) ConvertFrame(reinterpret_cast<const uint8_t**>(&av_frame_->data), stereo, out);
+  // pgr3-nx (2026-12-02): released as soon as its samples are copied (DecodePacket says why).
+  av_frame_unref(av_frame_);
+  return ok;
+}
+
+bool XmaContext::RunNative(bool stereo, uint8_t* out) {
+  if (!native_) {
+    native_ = std::make_unique<XmaFrameDecoder>();
+    native_stale_ = true;
+  }
+  if (native_stale_) {
+    native_->Open(codec_rate_, codec_channels_);
+    native_stale_ = false;
+  }
+  // PreparePacket's first byte: the bits before the frame (3), the bits behind it (3).
+  static_assert(kXmaPacketPadding >= XmaFrameDecoder::kPaddingBytes);
+  const uint8_t* const data = av_packet_->data;
+  const uint32_t before = data[0] >> 5, behind = (data[0] >> 2) & 7;
+  const uint32_t frame_bits = uint32_t(av_packet_->size - 1) * 8 - before - behind;
+  if (!native_->Decode(data + 1, before, frame_bits)) {
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+      REXAPU_WARN("XmaContext {}: a broken XMA frame ({} bits, {} Hz, {} channels): no samples", id(), frame_bits,
+                  codec_rate_, codec_channels_);
+    return false;
+  }
+  if (out) {
+    const uint8_t* planes[2] = {reinterpret_cast<const uint8_t*>(native_->Plane(0)),
+                                reinterpret_cast<const uint8_t*>(native_->Plane(1))};
+    ConvertFrame(planes, stereo, out);
+  }
+  native_->Carry();
+  return true;
+}
+
+bool XmaContext::RunCodec(bool stereo, uint8_t* out) {
+  if (FrameDecoderMode() == 0) return RunFfmpeg(stereo, out);
+  const bool ok = RunNative(stereo, out);
+  if (FrameDecoderMode() == 2) [[unlikely]] {
+    std::array<uint8_t, kBytesPerFrameChannel * 2> theirs;
+    const bool their_ok = RunFfmpeg(stereo, theirs.data());
+    codec_open_failed_ = false;
+    static std::atomic<uint64_t> frames{0}, differ{0};
+    const bool same = ok == their_ok && (!ok || !out || std::memcmp(out, theirs.data(), size_t(kBytesPerFrameChannel) << uint32_t(stereo)) == 0);
+    if (!same && differ.fetch_add(1, std::memory_order_relaxed) < 16)
+      REXAPU_ERROR("xma_frame_decoder 2: context {}: a frame differs from FFmpeg's (decoded: here {}, FFmpeg {}; {} bytes, {} Hz, "
+                   "{} channels)", id(), ok, their_ok, av_packet_->size, codec_rate_, codec_channels_);
+    if (const uint64_t n = frames.fetch_add(1, std::memory_order_relaxed) + 1; (n & 8191) == 0)
+      REXAPU_INFO("xma_frame_decoder 2: {} frames decoded with both, {} differ", n, differ.load(std::memory_order_relaxed));
+  }
+  return ok;
+}
+
 int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
   id_ = id;
   memory_ = memory;
@@ -1339,7 +1402,9 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
   // Allocate ffmpeg stuff:
   av_packet_ = av_packet_alloc();
   assert_not_null(av_packet_);
-  av_packet_->buf = av_buffer_alloc(128 * 1024);
+  // Only its presence counts: FFmpeg then refers to the caller's bytes and does not copy them. fc4-nx (2026-12-23): it was
+  // 128 KB a context, 40 MB of the heap that nothing read or wrote.
+  av_packet_->buf = av_buffer_alloc(64);
 
   // find the XMA2 audio decoder
   av_codec_ = avcodec_find_decoder(AV_CODEC_ID_XMAFRAMES);
@@ -1348,15 +1413,9 @@ int XmaContext::Setup(uint32_t id, memory::Memory* memory, uint32_t guest_ptr) {
     return 1;
   }
 
-  av_context_ = avcodec_alloc_context3(av_codec_);
-  if (!av_context_) {
-    REXAPU_ERROR("XmaContext {}: Couldn't allocate context", id);
-    return 1;
-  }
-
-  // Initialize these to 0. They'll actually be set later.
-  av_context_->channels = 0;
-  av_context_->sample_rate = 0;
+  // fc4-nx (2026-12-23): no codec context here. OpenCodec makes a fresh one before the first decode anyway; the 320 made
+  // here held 458 KB each, 143 MB of the heap for contexts that mostly never decode.
+  if (id == 0 && FrameDecoderMode() != 0) XmaFrameDecoder::Prepare();
 
   av_frame_ = av_frame_alloc();
   if (!av_frame_) {
@@ -1892,9 +1951,15 @@ memory::RingBuffer XmaContext::PrepareOutputRingBuffer(XMA_CONTEXT_DATA* data) {
 kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
   kPacketInfo packet_info = {};
 
+  // fc4-nx (2026-12-23): the walk over the packet's frame headers, done for each decoded frame, reads a frame's trailer bit
+  // and the next header with plain loads (it was BitStream, several calls a step). The same steps and results.
   const uint32_t first_frame_offset = xma::GetPacketFrameOffset(packet);
-  BitStream stream(packet, kBitsPerPacket);
-  stream.SetOffset(first_frame_offset);
+  uint32_t at = std::min(first_frame_offset, uint32_t(kBitsPerPacket));
+  const auto bits_at = [packet](uint32_t offset, uint32_t count) {  // count + 7 bits: within the packet's bytes and 3 more
+    uint32_t w;
+    std::memcpy(&w, packet + (offset >> 3), sizeof(w));
+    return (rex::byte_swap(w) << (offset & 7)) >> (32 - count);
+  };
 
   if (frame_offset < first_frame_offset) {
     packet_info.current_frame_ = 0;
@@ -1903,14 +1968,15 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
 
   bool terminated = false;
   while (true) {
-    if (stream.BitsRemaining() < kBitsPerFrameHeader) {
+    const uint32_t remaining = kBitsPerPacket - at;
+    if (remaining < kBitsPerFrameHeader) {
       // A header that starts here may continue in the next packet. Counting it
       // avoids marking the previous frame as the last one and skipping this one.
       // Decode will join both fragments to get its full size.
-      if (stream.BitsRemaining() &&
+      if (remaining &&
           (!xma::IsPacketXma2Type(packet) ||
            packet_info.frame_count_ < xma::GetPacketFrameCount(packet))) {
-        if (stream.offset_bits() == frame_offset) {
+        if (at == frame_offset) {
           packet_info.current_frame_ = packet_info.frame_count_;
         }
         packet_info.frame_count_++;
@@ -1918,26 +1984,25 @@ kPacketInfo XmaContext::GetPacketInfo(uint8_t* packet, uint32_t frame_offset) {
       break;
     }
 
-    const uint64_t frame_size = stream.Peek(kBitsPerFrameHeader);
+    const uint32_t frame_size = bits_at(at, kBitsPerFrameHeader);
     if (frame_size == 0 || frame_size == xma::kMaxFrameLength) {
       terminated = true;
       break;
     }
 
-    if (stream.offset_bits() == frame_offset) {
+    if (at == frame_offset) {
       packet_info.current_frame_ = packet_info.frame_count_;
-      packet_info.current_frame_size_ = static_cast<uint32_t>(frame_size);
+      packet_info.current_frame_size_ = frame_size;
     }
 
     packet_info.frame_count_++;
 
-    if (frame_size > stream.BitsRemaining()) {
+    if (frame_size > remaining) {
       break;
     }
 
-    stream.Advance(frame_size - 1);
-
-    if (stream.Read(1) == 0) {
+    at += frame_size;
+    if (bits_at(at - 1, 1) == 0) {
       terminated = true;
       break;
     }
@@ -2064,7 +2129,9 @@ int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
     codec_rate_ = sample_rate;
     codec_channels_ = channels;
     codec_stale_ = true;
-    static const bool lazy = REXCVAR_GET(banjo_xma_frame_cache) && REXCVAR_GET(banjo_xma_codec_lazy_open);
+    native_stale_ = true;  // fc4-nx (2026-12-23): opened by RunNative; FFmpeg's codec then never is
+    static const bool lazy = FrameDecoderMode() != 0 ||
+                             (REXCVAR_GET(banjo_xma_frame_cache) && REXCVAR_GET(banjo_xma_codec_lazy_open));
     if (!lazy && !OpenCodec()) return -1;
     return 1;
   }
@@ -2154,6 +2221,22 @@ bool XmaContext::DecodePacket(AVCodecContext* av_context, const AVPacket* av_pac
   return true;
 }
 
+namespace {
+// 'count' bytes of the stream from byte 'first' of a packet's data on (behind its header), then the next packet's data (null:
+// zeros).
+void CopyPacketBytes(uint8_t* out, const uint8_t* packet, const uint8_t* next, size_t first, size_t count) {
+  constexpr size_t kHeader = XmaContext::kBytesPerPacketHeader, kData = XmaContext::kBytesPerPacketData;
+  const size_t here = first < kData ? std::min(count, kData - first) : 0;
+  std::memcpy(out, packet + kHeader + first, here);
+  if (count <= here) return;
+  const size_t more = std::min(count - here, kData);
+  if (next)
+    std::memcpy(out + here, next + kHeader, more);
+  else
+    std::memset(out + here, 0, more);
+}
+}  // namespace
+
 void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   SCOPE_profile_cpu_f("apu");
 
@@ -2174,10 +2257,9 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   uint8_t* current_input_buffer = GetCurrentInputBuffer(data);
 
-  // blur-nx (2026-11-13, M-03): no whole fill of input_buffer_ here. Its first half is always copied over before it is
-  // read (below); its second half is copied over when a frame runs into the next packet, and zeroed below otherwise, as
-  // the fill left it.
-  bool input_second_half = false;
+  // fc4-nx (2026-12-23): only the frame's own bytes are copied (below), from this packet and, when it runs on, the next one
+  // (null until then). It was both packets' 4 KB into a buffer and the frame out of it.
+  const uint8_t* continuation = nullptr;
 
   // Loop-end frame: decode it here (output limited to loop_subframe_end),
   // jump to loop_start afterwards in the next-offset step.
@@ -2265,15 +2347,13 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       SwapInputBuffer(data);
       return;
     }
-    std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
-    std::memcpy(input_buffer_.data() + kBytesPerPacketData, next_packet + kBytesPerPacketHeader,
-                kBytesPerPacketData);
-    input_second_half = true;
+    continuation = next_packet;
 
-    BitStream combined(input_buffer_.data(), (kBitsPerPacket - kBitsPerPacketHeader) * 2);
-    combined.SetOffset(relative_offset - kBitsPerPacketHeader);
-
-    uint64_t frame_size = combined.Peek(kBitsPerFrameHeader);
+    const uint32_t header_bit = relative_offset - kBitsPerPacketHeader;
+    uint8_t head[3];  // the 15 bits of the header, from bit 0..7 of the first byte
+    CopyPacketBytes(head, packet, continuation, header_bit >> 3, sizeof(head));
+    const uint32_t frame_size =
+        ((uint32_t(head[0]) << 16 | uint32_t(head[1]) << 8 | head[2]) >> (9 - (header_bit & 7))) & 0x7FFF;
     if (frame_size == 0 || frame_size == xma::kMaxFrameLength) {
       if (frame_size == xma::kMaxFrameLength &&
           kBitsPerPacket - relative_offset >= kBitsPerFrameHeader) {
@@ -2288,11 +2368,10 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     packet_info.current_frame_size_ = static_cast<uint32_t>(frame_size);
   }
 
-  BitStream stream(current_input_buffer, (packet_index + 1) * kBitsPerPacket);
-  stream.SetOffset(data->input_buffer_read_offset);
+  const uint32_t packet_end = (uint32_t(packet_index) + 1) * kBitsPerPacket;
+  const uint32_t bits_remaining = packet_end - std::min(uint32_t(data->input_buffer_read_offset), packet_end);
 
-  const uint64_t bits_to_copy = GetAmountOfBitsToRead(static_cast<uint32_t>(stream.BitsRemaining()),
-                                                      packet_info.current_frame_size_);
+  const uint64_t bits_to_copy = GetAmountOfBitsToRead(bits_remaining, packet_info.current_frame_size_);
 
   if (bits_to_copy == 0) {
     REXAPU_ERROR("XmaContext {}: There are no bits to copy!", id());
@@ -2303,7 +2382,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   }
 
   if (packet_info.isLastFrameInPacket()) {
-    if (stream.BitsRemaining() < packet_info.current_frame_size_) {
+    if (bits_remaining < packet_info.current_frame_size_) {
       const uint8_t* next_packet =
           GetNextPacket(data, next_packet_index, current_input_packet_count);
       if (!next_packet) {
@@ -2314,9 +2393,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
         data->error_status = 4;
         return;
       }
-      std::memcpy(input_buffer_.data() + kBytesPerPacketData, next_packet + kBytesPerPacketHeader,
-                  kBytesPerPacketData);
-      input_second_half = true;
+      continuation = next_packet;
     }
   }
 
@@ -2336,29 +2413,19 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
     return;
   }
 
-  std::memcpy(input_buffer_.data(), packet + kBytesPerPacketHeader, kBytesPerPacketData);
-  if (!input_second_half)
-    std::memset(input_buffer_.data() + kBytesPerPacketData, 0, kBytesPerPacketData);  // M-03: as the fill left it
-
-  stream = BitStream(input_buffer_.data(), (kBitsPerPacket - kBitsPerPacketHeader) * 2);
-  stream.SetOffset(relative_offset - kBitsPerPacketHeader);
-
-  // blur-nx (2026-11-13, M-03): not the whole 4 KB. BitStream::Copy keeps the bits of its first and last byte outside
-  // the frame (the padding, which is part of the packet's bytes: the cache's key and compare) and copies the bytes
-  // between whole; FFmpeg may read AV_INPUT_BUFFER_PADDING_SIZE bytes past the packet. So those bytes are zeroed, as the
-  // fill left them: the packet's data bytes (the frame's, within 8 of its ends rewritten whole) and 64 past them.
+  // The frame's bytes behind xma_frame_'s first one, at the bit they have in the packet: the bits outside the frame in its
+  // first and last byte and FFmpeg's padding behind it zero (the frame cache compares these bytes).
+  const uint32_t start_bit = relative_offset - kBitsPerPacketHeader;
+  const uint32_t padding_start = start_bit & 7;
   {
-    const uint32_t frame_bits = ((relative_offset - kBitsPerPacketHeader) & 7) + packet_info.current_frame_size_;
-    const size_t data_bytes = (frame_bits + 7) / 8;
-    const size_t head = std::min<size_t>(data_bytes, 8);
-    std::memset(xma_frame_.data() + 1, 0, head);
-    const size_t tail_begin = 1 + (data_bytes > 8 ? data_bytes - 8 : 0);
-    const size_t tail_end = std::min<size_t>(xma_frame_.size(), 1 + data_bytes + AV_INPUT_BUFFER_PADDING_SIZE);
-    if (tail_end > tail_begin) std::memset(xma_frame_.data() + tail_begin, 0, tail_end - tail_begin);
+    const uint32_t frame_bits = padding_start + packet_info.current_frame_size_;
+    const size_t bytes = (frame_bits + 7) / 8;  // (4097 at most: xma_frame_ has room for them and the padding)
+    uint8_t* const out = xma_frame_.data() + 1;
+    CopyPacketBytes(out, packet, continuation, start_bit >> 3, bytes);
+    out[0] &= uint8_t(0xFF >> padding_start);
+    out[bytes - 1] &= uint8_t(0xFF << (bytes * 8 - frame_bits));
+    std::memset(out + bytes, 0, AV_INPUT_BUFFER_PADDING_SIZE);
   }
-
-  const uint32_t padding_start =
-      static_cast<uint8_t>(stream.Copy(xma_frame_.data() + 1, packet_info.current_frame_size_));
 
   // blur-nx (2026-11-13, M-03): no raw_frame_.fill(0): DecodeFrame writes every byte that is read (ConvertFrame the
   // whole 512 samples of each channel, an answer the node's same bytes), and a frame that fails is not output.
@@ -2549,25 +2616,25 @@ void XmaContext::ConvertFrame(const uint8_t** samples, bool is_two_channel,
   const float32x4_t lo = vdupq_n_f32(-1.0f);
   const float32x4_t hi = vdupq_n_f32(1.0f);
   const float32x4_t scale_v = vdupq_n_f32(scale);
-  const auto convert4 = [&](const float* in) {
-    float32x4_t x = vld1q_f32(in);
-    x = vbslq_f32(vcgtq_f32(x, lo), x, lo);  // std::isgreater(x, lo) ? x : lo
-    x = vbslq_f32(vcltq_f32(x, hi), x, hi);  // std::isless(x, hi) ? x : hi
-    return vmovn_s32(vcvtq_s32_f32(vmulq_f32(x, scale_v)));
+  // fc4-nx (2026-12-23): the two selects are one maxnm and one minnm (a NaN gives the other operand: the lower bound, as
+  // before), eight samples a step.
+  const auto convert8 = [&](const float* in) {
+    const float32x4_t a = vminnmq_f32(vmaxnmq_f32(vld1q_f32(in), lo), hi);
+    const float32x4_t b = vminnmq_f32(vmaxnmq_f32(vld1q_f32(in + 4), lo), hi);
+    const int16x8_t s = vcombine_s16(vmovn_s32(vcvtq_s32_f32(vmulq_f32(a, scale_v))),
+                                     vmovn_s32(vcvtq_s32_f32(vmulq_f32(b, scale_v))));
+    return vreinterpretq_s16_u8(vrev16q_u8(vreinterpretq_u8_s16(s)));
   };
+  static_assert(kSamplesPerFrame % 8 == 0);
   const auto in_channel_0 = reinterpret_cast<const float*>(samples[0]);
   if (is_two_channel) {
     const auto in_channel_1 = reinterpret_cast<const float*>(samples[1]);
-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
-      const int16x4x2_t z = vzip_s16(convert4(&in_channel_0[i]), convert4(&in_channel_1[i]));
-      const int16x8_t both = vcombine_s16(z.val[0], z.val[1]);
-      vst1q_u8(reinterpret_cast<uint8_t*>(&out[i * 2]), vrev16q_u8(vreinterpretq_u8_s16(both)));
+    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) {
+      const int16x8x2_t both = {{convert8(&in_channel_0[i]), convert8(&in_channel_1[i])}};
+      vst2q_s16(&out[i * 2], both);
     }
   } else {
-    for (uint32_t i = 0; i < kSamplesPerFrame; i += 4) {
-      vst1_u8(reinterpret_cast<uint8_t*>(&out[i]),
-              vrev16_u8(vreinterpret_u8_s16(convert4(&in_channel_0[i]))));
-    }
+    for (uint32_t i = 0; i < kSamplesPerFrame; i += 8) vst1q_s16(&out[i], convert8(&in_channel_0[i]));
   }
 #else
   uint32_t o = 0;
