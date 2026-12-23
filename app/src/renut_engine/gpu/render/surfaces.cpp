@@ -10,6 +10,7 @@
 #include <numeric>
 #include <string>
 #include <mutex>  // blur-nx (2026-11-10, port 76; its key 215): g_stack_headers_mutex
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -65,6 +66,14 @@ REXCVAR_DEFINE_BOOL(banjo_renut_surface_registers, true, "Banjo/Renut",
                     "lowered resolution through its own D3D code before Renut's render thread gets there: their "
                     "headers were zeros or strings, the HDR picture resolved from an empty target (the purple / "
                     "yellow herringbone frames), and garbage sizes grew targets");
+REXCVAR_DEFINE_BOOL(banjo_renut_real_sizes, true, "Banjo/Renut",
+                    "fc4-nx (2026-12-23): a surface header whose size contradicts its own pitch, or does not fit into the "
+                    "EDRAM, is one the game has reused before the render thread read it (1x2049 over the 1280-wide scene): "
+                    "the size its view was last bound with counts. By the header's size the scene's target grew to "
+                    "1280x2049: its image was lost (a black frame) and each of its resolves a copy from then on");
+REXCVAR_DEFINE_BOOL(banjo_renut_grow_keeps_image, true, "Banjo/Renut",
+                    "fc4-nx (2026-12-23): a target that has to grow keeps what it held (copied into the larger one). "
+                    "false: lost, as before");
 REXCVAR_DEFINE_BOOL(banjo_renut_grow_tested_depth, true, "Banjo/Renut",
                     "fc4-nx (2026-11-11): a depth target that a draw tests, bound with larger colour targets, grows to "
                     "their size (Maxwell renders no further than the smallest attachment)");
@@ -1129,6 +1138,77 @@ void SetTilingExtentLocked(uint32_t width, uint32_t height) {
   g_tiling_height = height;
 }
 
+// fc4-nx (2026-12-23, banjo_renut_real_sizes): the size word each view (EDRAM base, pitch, depth or colour) was last bound
+// with by a header that agrees with itself: D3D makes the pitch from the width (rounded up to tiles of 80), and the rows of
+// tiles end within the EDRAM's 2048. Multisampled views are left as they are.
+std::unordered_map<uint32_t, u32> g_real_sizes;
+const d3d::SurfaceDesc *RealSizeLocked(u32 surface_va, const d3d::SurfaceDesc *desc, d3d::SurfaceDesc &real) {
+  static const bool on = REXCVAR_GET(banjo_renut_real_sizes);
+  const u32 info = desc->SurfaceInfo, pitch = info & 0x3FFF;
+  if (!on || !pitch || ((info >> 16) & 3))
+    return desc;
+  const u32 width = d3d::SurfaceWidth(desc->Size), height = d3d::SurfaceHeight(desc->Size);
+  const bool depth = d3d::IsDepthFormat(desc->Format);
+  const u32 base = u32(desc->ColorInfo) & 0xFFF, color_format = (u32(desc->ColorInfo) >> 16) & 0xF;
+  const u32 wide = !depth && (color_format == 5 || color_format == 7 || color_format == 15) ? 2 : 1;  // 64 bits a pixel
+  const uint32_t view = base | pitch << 12 | uint32_t(depth) << 26;
+  if ((width + 79) / 80 * 80 == (pitch + 79) / 80 * 80 && base + (pitch + 79) / 80 * wide * ((height + 15) / 16) <= 2048) {
+    g_real_sizes[view] = desc->Size;
+    return desc;
+  }
+  const auto known = g_real_sizes.find(view);
+  static uint32_t logged = 0;
+  if (logged++ < 32)
+    RGPU_INFO("[renut] surface {:08X}: its header reads {}x{} (size word {:08X}) over pitch {}, EDRAM {:03X}: not a size of "
+              "that view; {}x{} counts (banjo_renut_real_sizes)", surface_va, width, height, u32(desc->Size), pitch, base,
+              known != g_real_sizes.end() ? d3d::SurfaceWidth(known->second) : width,
+              known != g_real_sizes.end() ? d3d::SurfaceHeight(known->second) : height);
+  if (known == g_real_sizes.end())
+    return desc;
+  real = *desc;
+  real.Size = known->second;
+  return &real;
+}
+
+// fc4-nx (2026-12-23, banjo_renut_grow_keeps_image): a target's image over its growth. Taken before RetireTarget (which
+// keeps the texture until the GPU has finished the frame), copied into the new one.
+struct GrownImage {
+  plume::RenderTexture *texture = nullptr;
+  uint32_t width = 0, height = 0;
+  plume::RenderFormat format = plume::RenderFormat::UNKNOWN;
+  plume::RenderSampleCounts samples = plume::RenderSampleCount::COUNT_1;
+  RenderScale scale;
+  bool stencil_used = false;
+  explicit GrownImage(const HostSurface &s)
+      : texture(s.writes ? s.texture.get() : nullptr), width(s.width), height(s.height), format(s.format),
+        samples(s.samples), scale(s.scale), stencil_used(s.stencil_used) {}
+  void IntoLocked(HostSurface &to) const {
+    static const bool on = REXCVAR_GET(banjo_renut_grow_keeps_image);
+    plume::RenderCommandList *cmd = Video::CommandListLocked();
+    const bool copied = on && texture && cmd && to.texture && to.format == format && to.samples == samples &&
+                        to.scale == scale;
+    static uint32_t logged = 0;
+    if (logged++ < 64)
+      RGPU_INFO("[renut] {} target {:08X} (EDRAM {:03X}) grown from {}x{} to {}x{}: its image {}",
+                to.depth ? "depth" : "colour", to.guest_va, u32(to.key & 0xFFF), width, height, to.width, to.height,
+                copied ? "copied" : texture ? "LOST" : "was empty");
+    if (!copied)
+      return;
+    cmd->barriers(plume::RenderBarrierStage::COPY,
+                  plume::RenderTextureBarrier(texture, plume::RenderTextureLayout::COPY_SOURCE));
+    TransitionSurfaceLocked(&to, plume::RenderTextureLayout::COPY_DEST);
+    const plume::RenderBox box(0, 0, int32_t(scale.Size(std::min(width, to.width))),
+                               int32_t(scale.Size(std::min(height, to.height))));
+    cmd->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(to.texture.get(), 0, 0),
+                           plume::RenderTextureCopyLocation::Subresource(texture, 0, 0), 0, 0, 0, &box);
+#if defined(PLUME_DEKO3D)
+    if (to.depth)
+      plume::Deko3DInvalidateZcull(cmd);
+#endif
+    to.stencil_used = stencil_used;
+  }
+};
+
 // A surface stops using its target (destroyed, or its header now describes
 // another view); the last user retires it.
 void UnuseTarget(uint64_t key) {
@@ -1836,6 +1916,8 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
                 surface_va, d3d::SurfaceWidth(desc->Size), d3d::SurfaceHeight(desc->Size));
     return nullptr;
   }
+  d3d::SurfaceDesc real_desc;
+  desc = RealSizeLocked(surface_va, desc, real_desc);  // fc4-nx (2026-12-23)
   const bool depth = d3d::IsDepthFormat(desc->Format);
   plume::RenderFormat format = depth ? DepthTargetFormat(desc->Format) : SurfaceColorFormat(*desc);
   // The render resolution, or the finer one graphics_options gives it.
@@ -1909,6 +1991,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
   uint32_t min_width = std::max(g_tiling_width, d3d::SurfaceWidth(desc->Size));
   uint32_t min_height = std::max(g_tiling_height, d3d::SurfaceHeight(desc->Size));
   bool tiled = false;
+  std::optional<GrownImage> grown;  // fc4-nx (2026-12-23)
   if (!g_resolve_extents.empty()) {
     if (auto e = g_resolve_extents.find(key & kViewShapeMask); e != g_resolve_extents.end()) {
       min_width = std::max(min_width, e->second.first);
@@ -1932,6 +2015,7 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
     // another target: TargetKey.)
     min_width = std::max(min_width, slot->width);
     min_height = std::max(min_height, slot->height);
+    grown.emplace(*slot);
     RetireTarget(*slot);
   } else if (!slot) {
     slot = std::make_unique<HostSurface>();
@@ -1951,6 +2035,8 @@ HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc) {
                                                     : plume::RenderTextureLayout::COLOR_WRITE);
     cmd->discardTexture(slot->texture.get());
   }
+  if (grown)
+    grown->IntoLocked(*slot);
   return slot.get();
 }
 
@@ -1966,6 +2052,7 @@ HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_
   const uint32_t min_width = std::max(width, depth->width), min_height = std::max(height, depth->height);
   RGPU_INFO("Depth target {:08X}: {}x{} grown to {}x{}, the colour target over it (rr6_depth_covers_colour)", surface_va,
             depth->width, depth->height, min_width, min_height);
+  const GrownImage grown(*depth);  // fc4-nx (2026-12-23)
   RetireTarget(*depth);
   ++g_surface_epoch;
   ++g_sasrt_table_epoch;  // sasrt-nx (2026-11-09, sasrt_rt_restore_candidates; port 54)
@@ -1975,6 +2062,7 @@ HostSurface *GrowDepthToColourLocked(u32 surface_va, HostSurface *depth, uint32_
     TransitionSurfaceLocked(depth, plume::RenderTextureLayout::DEPTH_WRITE);
     cmd->discardTexture(depth->texture.get());
   }
+  grown.IntoLocked(*depth);
   return depth;
 }
 
