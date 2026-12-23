@@ -2315,6 +2315,9 @@ void ReportNvk() {
 }
 
 
+REXCVAR_DEFINE_BOOL(fc4_diag_capture, false, "Banjo/Diagnostics",
+                    "fc4-nx (2026-12-23): both sticks pressed in (L3 + R3): the next two frames' draws go to the log, each "
+                    "with its constants and first vertices ([capture] lines); with fc4_debug_menu");
 REXCVAR_DEFINE_INT32(banjo_renut_diag_resolve_trace_every_s, 30, "Banjo/Diagnostics",
                      "fc4-nx (2026-11-11): banjo_renut_diag_resolve_trace traces one frame this often (seconds)")
     .range(1, 3600);
@@ -2323,7 +2326,24 @@ namespace {
 std::chrono::steady_clock::time_point g_trace_last{};
 }  // namespace
 
+std::atomic<bool> g_capture_frame{false};
+static std::atomic<int> g_capture_request{0};
+void RequestCapture() { g_capture_request.store(2, std::memory_order_relaxed); }
+bool CaptureWanted() { return REXCVAR_GET(fc4_diag_capture); }
+
 void ResolveTraceFrameStart() {
+  if (const int left = g_capture_request.load(std::memory_order_relaxed); left > 0) [[unlikely]] {
+    g_capture_request.store(left - 1, std::memory_order_relaxed);
+    g_capture_frame.store(true, std::memory_order_relaxed);
+    g_trace_frame.store(true, std::memory_order_relaxed);
+    REXLOG_WARN("[capture] frame {} of 2", 3 - left);
+    return;
+  }
+  if (CaptureOn()) [[unlikely]] {
+    g_capture_frame.store(false, std::memory_order_relaxed);
+    g_trace_frame.store(false, std::memory_order_relaxed);
+    REXLOG_WARN("[capture] end");
+  }
   if (renut::gpu::black_watch::Init()) {  // fc4-nx (2026-12-23): every frame, kept in memory
     g_trace_frame.store(true, std::memory_order_relaxed);
     return;

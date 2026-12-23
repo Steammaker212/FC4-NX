@@ -88,6 +88,25 @@ The pause menu and the title's Game Profile page have a tile of their own, **FAR
 upscaling, field of view, anti-aliasing, shadows, frame rate limit and counter, swapped A/B and X/Y, gyro aiming with its
 sensitivity, and an optional clock boost (needs sys-clk). They are saved in `katamari.toml`.
 
+### Debug settings
+
+For anyone who wants to help find a bug or a slow scene. They are hidden: in the game, **press both sticks in (L3 + R3)
+five times in a row, quickly**. A message confirms it, and the FAR CRY 4 NX page then has these rows at its end:
+
+| Row | What it does |
+| --- | --- |
+| Debug: These Settings | Off hides the debug settings again. |
+| Debug: Log | *Detailed* writes much more to `fc4.log`. The GPU profile needs it. |
+| Debug: Frame Capture | On: pressing both sticks in writes every draw of the next two frames to the log, with its lights and values. For wrong lights, black or white blocks and missing objects. |
+| Debug: GPU Profile | Every 10 seconds the log says what the graphics chip's time went into. |
+| Debug: Profile by Effect | The GPU profile names each shader. After a restart. |
+| Debug: Black Frame Recorder | Saves single black frames as `black_001.txt` and `.ppm`. After a restart. |
+
+They cost frame rate, so switch them off to play. The files are in `sdmc:/switch/fc4-nx/`: `fc4.log`, the older
+`fc4.1.log` and so on, and `logs/rex/rex_crash.log` after a crash. For a bug report, please add the log, a screenshot or a
+clip, and where in the game it happened. Attach nothing else that is made from the game (see
+[Contributing](#contributing)).
+
 ## Building
 
 [docs/building.md](docs/building.md): the game, code generation, the PC build, the shaders, the Switch build and a
@@ -95,7 +114,7 @@ release.
 
 ## Contributing
 
-Issues and pull requests are welcome. Never commit anything from the game or made from it (the disc, `game.xex`,
+Issues and pull requests are welcome. The [debug settings](#debug-settings) give the logs a report needs. Never commit anything from the game or made from it (the disc, `game.xex`,
 extracted files, generated code, shader packages, pipeline caches, NROs, icons made from game art) or any console keys
 or firmware: `.gitignore` covers the known ones.
 

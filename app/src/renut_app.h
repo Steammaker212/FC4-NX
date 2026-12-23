@@ -23,6 +23,7 @@
 #include "profiler/profiler.h"
 #include "profiler/profiler_overlay.h"
 #include "fc4_options.h"  // fc4-nx (2026-12-22)
+#include "fc4_note_dialog.h"  // fc4-nx (2026-12-23); after Fps.h (AppImGuiReady)
 #include "game_menu.h"  // blur-nx (2026-11-18): the game menu (A+B+X+Y+L+R, F8)
 #include "me/me_native_system.h"
 // banjo-nx (2026-10-16): Renut's Direct3D-level renderer, the boot choice banjo_renderer = "renut"
@@ -180,8 +181,9 @@ public:
         fpsManager.GetCreateCounter("Shown");  // port 196 (S4ep1-nx's): made here, before the display thread ticks it
         drawer->AddDialog(fps_dialog_.get());
         drawer->AddDialog(new RenuLogOverlayDialog(drawer));
+        drawer->AddDialog(new Fc4NoteDialog(drawer));  // fc4-nx (2026-12-23)
 #if REX_PLATFORM_SWITCH
-        // fc4-nx (2026-12-20): no L3 + R3 frame capture with hw50's renderer (no S4CaptureRequest).
+        rex_switch_capture_combo = [] { fc4::SticksPressed(); };  // fc4-nx (2026-12-23): L3 + R3, the debug settings
 #endif
         // CPU/GPU profiler window ported from UnleashedRecomp (F5 / banjo_show_profiler).
         profiler_dialog_ = std::make_unique<ProfilerOverlayDialog>(drawer);

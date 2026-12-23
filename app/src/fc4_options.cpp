@@ -9,7 +9,9 @@
 #include "fc4_options.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 
@@ -41,7 +43,15 @@ REXCVAR_DECLARE(int32_t, fc4_clock_mem_mhz);
 extern "C" void RexSwitchClocksForce(unsigned cpu_mhz, unsigned gpu_mhz, unsigned mem_mhz);  // switch_sysclk.cpp
 #endif
 
+REXCVAR_DEFINE_BOOL(fc4_debug_menu, false, "FC4/Debug",
+                    "The port's settings page in the game's menu also has its debug rows. Pressing both sticks in five times "
+                    "in a row, quickly, switches it on; its own row switches it off");
+
 void BlurSetFrameCapLive(int fps);  // katamari_keys.cpp
+namespace banjo::renut_gpu {  // banjo_renut_tuning.cpp
+bool CaptureWanted();
+void RequestCapture();
+}
 namespace renut::gpu {
 bool ConsoleDocked();
 }
@@ -53,6 +63,22 @@ constexpr uint32_t kFirstId = 900;         // our rows' ids; the game's end at 9
 constexpr const char* kTileName = "FAR CRY 4 NX";
 
 bool IsCredit(const Option& o) { return !*o.key; }
+bool Shown(const Option& o) { return !o.debug || REXCVAR_GET(fc4_debug_menu); }
+
+int64_t NowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+std::atomic<const char*> g_note{nullptr};
+std::atomic<int64_t> g_note_until{0};
+
+// "10" and "10.0" are the same number.
+bool SameValue(const std::string& a, const char* b) {
+  if (a == b)
+    return true;
+  char *end_a = nullptr, *end_b = nullptr;
+  const double x = std::strtod(a.c_str(), &end_a), y = std::strtod(b, &end_b);
+  return !a.empty() && *b && !*end_a && !*end_b && x == y;
+}
 
 std::string KeyOf(const Option& o) {
   std::string key = o.key;
@@ -66,7 +92,7 @@ int Current(const Option& o) {
     return 0;
   const std::string now = rex::cvar::GetFlagByName(KeyOf(o));
   for (size_t i = 0; i < o.choices.size(); ++i)
-    if (now == o.choices[i].raw)
+    if (SameValue(now, o.choices[i].raw))
       return int(i);
   return o.default_choice;
 }
@@ -95,6 +121,41 @@ bool Changed(uint32_t id, uint32_t value) {
 }
 
 }  // namespace
+
+void Note(const char* text) {
+  g_note_until.store(NowMs() + 4000, std::memory_order_relaxed);
+  g_note.store(text, std::memory_order_release);
+}
+
+const char* NoteNow() {
+  const char* text = g_note.load(std::memory_order_acquire);
+  return text && NowMs() < g_note_until.load(std::memory_order_relaxed) ? text : nullptr;
+}
+
+void SticksPressed() {
+  if (REXCVAR_GET(fc4_debug_menu)) {
+    if (banjo::renut_gpu::CaptureWanted()) {
+      banjo::renut_gpu::RequestCapture();
+      Note("Frame capture: two frames written to fc4.log");
+    }
+    return;
+  }
+  static int64_t first = 0;
+  static int presses = 0;
+  const int64_t now = NowMs();
+  if (now - first > 4000) {
+    first = now;
+    presses = 0;
+  }
+  if (++presses < 5)
+    return;
+  presses = 0;
+  if (rex::cvar::SetFlagByName("fc4_debug_menu", "true")) {
+    blur::SaveSetting("fc4_debug_menu", "true");
+    REXLOG_WARN("options: the debug settings are shown (both sticks pressed five times)");
+    Note("Debug settings unlocked: pause menu, FAR CRY 4 NX, at the end of the page");
+  }
+}
 
 void ApplyClocks() {
 #if REX_PLATFORM_SWITCH
@@ -152,6 +213,22 @@ const std::vector<Option>& Options() {
        "Far Cry 4 NX, the Nintendo Switch port, by Steammaker212 (Discord: Steam_DuB). Built on reNut Ultimate by "
        "ChanseyIsTheBest, reNut's renderer by masterspike52 and ReXGlue by Tom Clay.",
        {{"Steam_DuB", ""}, {"Steammaker212", ""}}, 0},
+      // The debug settings (fc4_debug_menu). What they write goes to fc4.log beside the NRO.
+      {"fc4_debug_menu", "Debug: These Settings", "Off: hides the debug settings again the next time this page opens.",
+       on_off, 0, false, true},
+      {"log_level", "Debug: Log", "What fc4.log beside the port holds. Detailed is needed for the GPU profile.",
+       {{"NORMAL", "warn"}, {"DETAILED", "info"}}, 0, true, true},
+      {"fc4_diag_capture", "Debug: Frame Capture",
+       "On: pressing both sticks in writes every draw of the next two frames to fc4.log, with its lights and values. "
+       "The game stops for a moment.", on_off, 0, false, true},
+      {"renut_gpu_profile", "Debug: GPU Profile",
+       "Writes to fc4.log every 10 seconds what the graphics chip's time went into. Costs some frame rate.",
+       {{"OFF", "0"}, {"ON", "10"}}, 0, false, true},
+      {"banjo_renut_diag_gpu_shaders", "Debug: Profile by Effect",
+       "The GPU profile names each effect. After a restart of the game.", on_off, 0, false, true},
+      {"banjo_renut_diag_black_watch", "Debug: Black Frame Recorder",
+       "Saves single black frames as black_001.txt and .ppm beside the port. After a restart. Costs frame rate.", on_off, 0,
+       false, true},
   };
   return options;
 }
@@ -161,7 +238,7 @@ void InstallMenuRows() {
     // Nothing of this game to set: it draws to no multisampled target.
     std::erase_if(rows, [](const auto& row) { return row.key.rfind("msaa_level", 0) == 0; });
     for (const Option& o : Options()) {
-      if (IsCredit(o) || std::string_view(o.key).back() == '_')
+      if (IsCredit(o) || !Shown(o) || std::string_view(o.key).back() == '_')
         continue;  // the overlay has a row for each mode
       blur::GameMenuDialog::Setting row;
       row.label = o.name;
@@ -372,7 +449,8 @@ REX_HOOK_RAW(sub_82FECC98) {
   __imp__sub_82E5C608(call.c, base);
   __imp__sub_82E5CB68(call.c, base);
   for (size_t i = 0; i < fc4::Options().size(); ++i)
-    call.AddRow(fc4::kFirstId + uint32_t(i), fc4::Options()[i], defaults);
+    if (fc4::Shown(fc4::Options()[i]))
+      call.AddRow(fc4::kFirstId + uint32_t(i), fc4::Options()[i], defaults);
 }
 
 REX_HOOK_RAW(sub_82FCB5E8) {

@@ -474,6 +474,11 @@ void BeforePipelineBind(plume::RenderPipeline *pipeline);
 [[gnu::always_inline]] inline bool PoisonSlotsOn() { return Latch().poison_slots; }
 int DiagBuildDelayMs();
 void ResolveTraceFrameStart();  // banjo_renut_diag_resolve_trace: the render thread's frame boundary
+// fc4-nx (2026-12-23, fc4_diag_capture): both sticks pressed in: the next two frames' draws, each with its constants and
+// vertices, go to the log ([capture] lines).
+extern std::atomic<bool> g_capture_frame;
+inline bool CaptureOn() { return g_capture_frame.load(std::memory_order_relaxed); }
+void RequestCapture();
 // banjo-nx (2026-10-19, render-thread proposal 22): inline (read per resolve, per bind and per target change).
 extern std::atomic<bool> g_trace_frame;
 inline bool ResolveTraceOn() { return g_trace_frame.load(std::memory_order_relaxed); }  // this frame is traced  // banjo_renut_diag_build_delay_ms (a test): a wait before every pipeline build

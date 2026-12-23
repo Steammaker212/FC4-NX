@@ -241,10 +241,11 @@ def sasrt_guess(hashes, spec):
     return g
 
 
-def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
+def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS, primary_only=False):
     """blend_skip_on: keep the keys' blend skip (constant 900); off (Renut's renderer since package 30,
     banjo_renut_blend_skip) the pipelines are built without it, whatever the list recorded. alpha_guess: the
-    alpha functions (903 values) also made for a pipeline with a pixel shader whose record has none."""
+    alpha functions (903 values) also made for a pipeline with a pixel shader whose record has none. primary_only: the
+    recorded pipelines alone, none of the forms derived from them (tools/deko3d_variant_predict.py's sample)."""
     data = open(path, 'rb').read()
     magic, version, key_size, streams = struct.unpack_from('<4sIII', data, 0)
     if magic != b'RNPL' or LIST_KEY_SIZES.get(version) != key_size:
@@ -333,6 +334,8 @@ def read_list(path, blend_skip_on, alpha_guess=ALPHA_GUESS):
                     spec[1000 + w * 32 + b] = values[w] >> b & 1
         hashes = (f'{vs:016X}', f'{ps:016X}')
         out.append((hashes, spec))
+        if primary_only:
+            continue
         if no_clip:
             # sasrt-nx (2026-11-08): the same pipeline with sasrt_gpu_clip_spec off (its A/B's off half, the round-off
             # configs): the vertex shader keeps its clip distance
@@ -421,6 +424,8 @@ def main():
                          "configuration's A/B ones as for the pipelines)")
     ap.add_argument('--variants', action='append', default=[])
     ap.add_argument('--list', action='append', default=[], help="a Renut pipeline list (renut_pipeline_list)")
+    ap.add_argument('--predicted', action='append', default=[],
+                    help="tools/deko3d_variant_predict.py's pipelines (fc4-nx, 2026-12-23), each also as its bare twin")
     ap.add_argument('--glsl', default=os.path.join(ROOT, 'out', 'deko3d_shaders', 'glsl_opt'))
     ap.add_argument('--out', default=os.path.join(ROOT, 'out', 'deko3d_shaders', 'deko3d_shaders.bin'))
     ap.add_argument('--merge', default=None, help='an existing cache whose entries are kept')
@@ -494,6 +499,12 @@ def main():
         pipelines += [(h, {**sp, 977: 1}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 977 not in sp]
     if a.round_ab:  # vivapinata-nx (2026-11-12): each pixel shader's variant also with 975 = 0 (A/B 150's off half)
         pipelines += [(h, {**sp, 975: 0}) for h, sp in list(pipelines) if h[1] != '0' * 16 and 975 not in sp]
+    for path in a.predicted:  # "vs H ps H score=S id=value ...", the pseudo constants (negative ids) among them
+        for line in open(path, encoding='utf-8'):
+            parts = line.split()
+            spec = {int(k): int(v) for k, _, v in (p.partition('=') for p in parts[4:]) if k.lstrip('-').isdigit()}
+            pipelines.append(((parts[1], parts[3]), spec))
+            pipelines.append(((parts[1], parts[3]), {k: v for k, v in spec.items() if k < 0 or k in (901, 929)}))
     for path in a.variants:
         for line in open(path, encoding='utf-8', errors='replace'):
             parts = line.split()

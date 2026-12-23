@@ -30,6 +30,9 @@
 // for tools/deko3d_variant_cache.py (the DKSH cache of the deko3d back end, compiled on the PC). Any back end: the
 // constants are the renderer's. Written next to the executable.
 // sasrt-nx (2026-11-08, the user's request: "replace fxaa with banjo's optimised SMAA").
+REXCVAR_DEFINE_BOOL(fc4_diag_early_all, false, "Banjo/Diagnostics",
+                    "fc4-nx (2026-12-23), a measurement with a WRONG picture: the depth test before every discarding pixel "
+                    "shader, also where the draw writes depth: what the hidden surfaces of the G-buffer cost");
 REXCVAR_DEFINE_BOOL(sasrt_smaa_replaces_fxaa, true, "SASRT/Graphics",
                     "deko3d renderer, with banjo_renut_smaa on (NOT the game's picture: SMAA's anti-aliasing instead of "
                     "the game's FXAA): the game's FXAA pass (pixel shader 6C215354C35798B8, the 1152x544 image after the "
@@ -532,10 +535,12 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // shaders without a discard do not have it and get no define). 2026-10-20: a stencil test that writes nothing (write
   // mask 0, or every op of both faces KEEP: bits 11-19 front, 23-31 back with bit 7) counts as no stencil writes; the
   // early tests only skip the shader for pixels the tests would have dropped after it (no occlusion queries here).
-  if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() && !(dc & 4u)) {
+  // fc4-nx (2026-12-23, fc4_diag_early_all): a measurement, every discarding shader; cut-outs get their holes' depth.
+  static const bool early_all = REXCVAR_GET(fc4_diag_early_all);
+  if (key.pixel_shader && banjo::renut_gpu::EarlyZOn() && (!(dc & 4u) || early_all)) {
     const bool stencil_ops = ((dc >> 11) & 0x1FF) != 0 || ((dc & 0x80) && ((dc >> 23) & 0x1FF) != 0);
     const bool stencil_writes = (dc & 1u) && ((key.stencil_ref_mask >> 16) & 0xFF) != 0 && stencil_ops;
-    if (!stencil_writes)
+    if (!stencil_writes || early_all)
       spec[spec_count++] = plume::RenderSpecConstant(909, 1);
   }
   // banjo-nx (2026-10-19, GPU, A/B): the listed pixel shaders compiled with 32 GPRs at most (constant 910).

@@ -124,7 +124,8 @@ void Report(double interval) {
                            z[5] / g_frames, z[6] / g_frames, z[7] / g_frames);
     }
   }
-  RGPU_INFO("GPU profile: {:.3f} ms per frame over {} frames{}", double(total) / per_frame,
+  // (REXLOG: the black-frame recorder keeps the renderer's own lines in memory, fc4-nx 2026-12-23)
+  REXLOG_INFO("GPU profile: {:.3f} ms per frame over {} frames{}", double(total) / per_frame,
             g_frames, lines);
   std::fill(g_totals.begin(), g_totals.end(), 0);
   std::fill(g_draws.begin(), g_draws.end(), 0);

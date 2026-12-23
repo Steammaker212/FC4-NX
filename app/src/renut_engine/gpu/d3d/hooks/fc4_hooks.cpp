@@ -7,6 +7,9 @@
 // spins in guest code. renut1-8 hung there at frame ~78: the frees come from work that only runs after the GPU's
 // callbacks, which Renut runs on a game thread at its next D3D call (guest/callbacks.h) - and the spinning thread makes
 // none. The hook waits here instead, running the callbacks the render thread has reached, then calls the original.
+#include <bit>
+#include <cmath>
+#include <string>
 #include <chrono>
 #include <vector>
 #include <thread>
@@ -125,10 +128,54 @@ BANJO_RENUT_HOOK_RAW(sub_838B6DE8) {
 REXCVAR_DEFINE_BOOL(fc4_skip_hidden_views, true, "Far Cry 4",
                     "A view that a later view of the same frame draws over completely (the loading screen draws two, each "
                     "with the whole 3D pipeline and its mist) is not drawn. Off: as the game asks");
+// fc4-nx (2026-12-23, a test): "offset=value" pairs (decimal offset from the renderer's config, [renderer + 16]; the value as
+// 0x hex, a float with a point, or an integer), written before each view; the shadow part (1776..1968) is logged when it changes.
+REXCVAR_DEFINE_STRING(fc4_diag_config_poke, "", "Banjo/Diagnostics",
+                      "Test: values written into the game's render config before each view, \"1908=1,1816=80.0\"; "
+                      "\"log\" only logs the shadow part");
+static void ConfigPoke(u32 config) {
+  static const std::string spec = REXCVAR_GET(fc4_diag_config_poke);
+  if (spec.empty() || !config)
+    return;
+  static const std::vector<std::pair<u32, u32>> pokes = [] {
+    std::vector<std::pair<u32, u32>> out;
+    for (size_t at = 0; at < spec.size();) {
+      const size_t comma = std::min(spec.find(',', at), spec.size()), eq = spec.find('=', at);
+      if (eq < comma) {
+        const std::string v = spec.substr(eq + 1, comma - eq - 1);
+        const u32 word = v.find('.') != std::string::npos ? std::bit_cast<u32>(std::strtof(v.c_str(), nullptr))
+                                                          : u32(std::strtoul(v.c_str(), nullptr, 0));
+        out.push_back({u32(std::strtoul(spec.substr(at, eq - at).c_str(), nullptr, 0)), word});
+      }
+      at = comma + 1;
+    }
+    return out;
+  }();
+  static u32 last[52] = {};
+  static uint32_t logged = 0;
+  bool changed = false;
+  std::string line;
+  for (u32 i = 0; i < 52; ++i) {
+    const auto *p = GuestPtr<const be_u32>(config + 1752 + i * 4);
+    const u32 w = p ? u32(*p) : 0;
+    changed |= w != last[i];
+    last[i] = w;
+    const float f = std::bit_cast<float>(w);
+    line += std::abs(f) > 1e-4f && std::abs(f) < 1e6f ? fmt::format(" +{}:{:g}", i * 4, f) : fmt::format(" +{}:{:X}", i * 4, w);
+  }
+  if (changed && logged < 12) {
+    ++logged;
+    REXLOG_INFO("[fc4] render config {:08X}, from 1752:{}", config, line);
+  }
+  for (const auto &[offset, value] : pokes)
+    if (auto *p = GuestPtr<be_u32>(config + offset))
+      *p = value;
+}
 BANJO_RENUT_HOOK_RAW(sub_828EC960) {
   const auto word = [](u32 va) { const auto *p = GuestPtr<const be_u32>(va); return p ? u32(*p) : 0u; };
   static const bool on = REXCVAR_GET(fc4_skip_hidden_views);
   const u32 renderer = ctx.r3.u32, view = ctx.r4.u32;
+  ConfigPoke(word(renderer + 16));
   const u32 first = word(renderer + 1184), views = word(renderer + 1188) >> 14, end = first + views * 224;
   bool hidden = false;
   if (on && views > 1 && views < 64 && view >= first && view < end && word(word(view + 4) + 76) == 0) {
@@ -141,7 +188,7 @@ BANJO_RENUT_HOOK_RAW(sub_828EC960) {
   if (view == first && hidden != was && logged < 40) {
     ++logged;
     was = hidden;
-    RGPU_INFO("[fc4] {} views, the first of {}x{}: {}; {} draws and {} resolves of hidden views left out so far", views,
+    REXLOG_INFO("[fc4] {} views, the first of {}x{}: {}; {} draws and {} resolves of hidden views left out so far", views,
               word(view + 48), word(view + 52), hidden ? "drawn over by a later one, left out" : "drawn",
               g_hidden_view_draws, g_hidden_view_resolves);
   }

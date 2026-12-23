@@ -98,6 +98,13 @@ REXCVAR_DEFINE_STRING(banjo_renut_diag_snapshot, "", "Banjo/Diagnostics",
 REXCVAR_DEFINE_STRING(banjo_renut_diag_skip_ps, "", "Banjo/Diagnostics",
                       "fc4-nx (2026-11-10): draws with these pixel shaders (comma-separated hex hashes, as the trace's "
                       "'shaders:' lines name them) are not drawn");
+REXCVAR_DEFINE_BOOL(fc4_waste_census, false, "Banjo/Diagnostics",
+                    "fc4-nx (2026-12-23): for every resolve (by its source, its destination and its turn in the frame) how "
+                    "often anything samples what it wrote before it is written over, in the log every 10 s ([waste] lines), "
+                    "and, with the GPU profile, its own time. Costs CPU: a measurement");
+REXCVAR_DEFINE_INT32(fc4_waste_census_every_s, 0, "Banjo/Diagnostics",
+                     "With fc4_waste_census: it counts one second in this many, for a play session at full speed (0: always)")
+    .range(0, 3600);
 REXCVAR_DEFINE_STRING(banjo_renut_diag_trace_ps, "", "Banjo/Diagnostics",
                       "fc4-nx (2026-12-23): with banjo_renut_diag_resolve_trace, every draw of a traced frame with one of these "
                       "pixel shaders (comma-separated hex hashes, * for all into a 1280x720 target): its size, blend, texture "
@@ -2507,6 +2514,15 @@ void DropSmallerDepth(const GuestDevice &device, Targets &t, uint64_t vs_hash, u
 // gpu_profile: draws into 't', by their host size and attachments.
 uint32_t TargetsProfileLabel(const Targets &t) {
   HostSurface *first = t.color_count ? t.colors[0] : t.depth;
+  static const bool census = REXCVAR_GET(fc4_waste_census);
+  if (t.color_count > 1 && census) [[unlikely]] {  // fc4-nx (2026-12-23): the G-buffer on its own
+    static std::unordered_map<uint64_t, uint32_t> labels;
+    auto [it, made] = labels.try_emplace(uint64_t(first->width) << 32 | first->height << 4 | t.color_count, 0u);
+    if (made)
+      it->second = gpu_profile::Label(fmt::format("draws {}x{} {} colours", first->scale.Size(first->width),
+                                                  first->scale.Size(first->height), t.color_count));
+    return it->second;
+  }
   const uint32_t variant = t.color_count ? (t.depth ? 1 : 0) : 2;
   uint32_t &label = first->profile_labels[variant];
   if (label == UINT32_MAX) {
@@ -12812,6 +12828,129 @@ HostTexture *DiagSnapshotTextureLocked() {
 uint64_t g_restore_draws_skipped = 0;
 void NoteGbufferVsDraw(const GuestDevice &device, const DrawCall &call);
 bool DiagGbufferVsOn();
+// fc4-nx (2026-12-23, fc4_waste_census): what each resolve wrote and whether a draw sampled it. By guest pages, from the
+// fetch constants of every draw's own shaders, not from the renderer's binds (its memos skip most of them).
+namespace waste {
+struct Site {
+  std::string name;
+  uint32_t label = 0;
+  uint64_t writes = 0, read = 0, unread = 0;  // this period
+  double mpx = 0.0;
+};
+struct Written {
+  u32 site = 0;
+  ClearRect rect{};
+  bool read = false;
+};
+struct Dest {
+  u32 page = 0, pages = 0, turn = 0;
+  std::vector<Written> written;  // since each part was written last
+};
+std::vector<Site> g_sites;
+std::unordered_map<uint64_t, u32> g_site_of;
+std::vector<Dest> g_dests;
+bool g_counting = false;  // Frame(), on the render thread
+bool On() { return g_counting; }
+u32 BytesPerPixel(u32 format) {
+  switch (format) {
+  case 2: return 1;
+  case 3: case 4: case 5: case 10: case 15: case 24: case 30: return 2;
+  case 26: case 32: case 37: return 8;
+  case 38: return 16;
+  default: return 4;
+  }
+}
+// A header may name its memory by the CPU's address (0xF4DBF000) where a draw's fetch constant has the GPU's (0x14DC0000).
+u32 GpuPage(u32 fetch_dword1) { return d3d::CpuToGpuAddress(fetch_dword1 & ~0xFFFu) >> 12; }
+void Read(u32 page) {
+  for (Dest &d : g_dests)
+    if (page >= d.page && page < d.page + d.pages)
+      for (Written &w : d.written)
+        w.read = true;
+}
+void ReadsOfDraw(const GuestDevice &device) {
+  const ShaderRecord *vs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  const ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  const u32 mask = (vs && vs->entry ? vs->entry->textureFetchMask : 0u) | (ps && ps->entry ? ps->entry->textureFetchMask : 0u);
+  for (u32 bits = mask; bits; bits &= bits - 1) {
+    const TextureFetch f = TextureFetch::FromGuest(device.dev().m_Constants.TextureFetch[std::countr_zero(bits)]);
+    if (f.IsTexture() && (f.dword[1] >> 12))
+      Read(GpuPage(f.dword[1]));
+  }
+}
+// The label for the resolve's GPU time.
+uint32_t Resolve(const HostSurface &s, const d3d::TextureFetchConstant &dest, const ClearRect *rect, i32 dx, i32 dy, u32 slice) {
+  const u32 format = u32(dest.dword[1]) & 0x3F, page = GpuPage(u32(dest.dword[1]));
+  const u32 w = (u32(dest.dword[2]) & 0x1FFF) + 1, h = ((u32(dest.dword[2]) >> 13) & 0x1FFF) + 1;
+  auto d = std::find_if(g_dests.begin(), g_dests.end(), [&](const Dest &x) { return x.page == page; });
+  if (d == g_dests.end())
+    d = g_dests.insert(g_dests.end(), Dest{page});
+  d->pages = std::max(1u, w * h * BytesPerPixel(format) / 4096);
+  ClearRect r = rect ? *rect : ClearRect{0, 0, i32(s.width), i32(s.height)};
+  r = {dx + i32(slice) * 65536, dy, dx + i32(slice) * 65536 + r.x2 - r.x1, dy + r.y2 - r.y1};
+  // What it writes over: read, or never.
+  bool over = false;
+  std::erase_if(d->written, [&](const Written &o) {
+    if (o.rect.x1 >= r.x2 || r.x1 >= o.rect.x2 || o.rect.y1 >= r.y2 || r.y1 >= o.rect.y2)
+      return false;
+    ++(o.read ? g_sites[o.site].read : g_sites[o.site].unread);
+    return over = true;
+  });
+  d->turn += over;
+  const uint64_t key = (uint64_t(page) << 44) ^ (uint64_t(s.width) << 30) ^ (uint64_t(s.height) << 16) ^
+                       (uint64_t(u32(s.format)) << 8) ^ (uint64_t(d->turn) << 4) ^ (uint64_t(s.depth) << 1) ^ (uint64_t(format) << 56);
+  auto [it, made] = g_site_of.try_emplace(key, u32(g_sites.size()));
+  if (made) {
+    Site site;
+    site.name = fmt::format("{}x{} {} f{} s{} -> {:05X} f{} {}x{} turn {}", s.width, s.height, s.depth ? "depth" : "colour",
+                            u32(s.format), u32(s.samples), page, format, w, h, d->turn);
+    site.label = gpu_profile::Label("copy " + site.name);
+    g_sites.push_back(std::move(site));
+  }
+  Site &site = g_sites[it->second];
+  ++site.writes;
+  site.mpx += double(r.x2 - r.x1) * double(r.y2 - r.y1) / 1e6;
+  d->written.push_back({it->second, r, false});
+  return site.label;
+}
+void Frame() {
+  static const bool on = REXCVAR_GET(fc4_waste_census);
+  if (!on)
+    return;
+  static const int every = REXCVAR_GET(fc4_waste_census_every_s);
+  static uint32_t frames = 0;
+  static const auto start = std::chrono::steady_clock::now();
+  static auto since = start;
+  const auto now = std::chrono::steady_clock::now();
+  const bool count = every <= 1 || std::chrono::duration_cast<std::chrono::seconds>(now - start).count() % every == 0;
+  if (count && !g_counting)
+    g_dests.clear();  // what was written while it did not count is not known
+  frames += g_counting;
+  g_counting = count;
+  for (Dest &d : g_dests)
+    d.turn = 0;
+  if (now - since < std::chrono::seconds(every > 1 ? 60 : 10) || !frames)
+    return;
+  std::vector<const Site *> order;
+  for (const Site &x : g_sites)
+    if (x.writes)
+      order.push_back(&x);
+  std::sort(order.begin(), order.end(), [](const Site *a, const Site *b) { return a->mpx > b->mpx; });
+  uint64_t read = 0, unread = 0;
+  for (const Site *x : order)
+    read += x->read, unread += x->unread;
+  REXLOG_INFO("[waste] {} frames, {} kinds of copies; {} copies read, {} never{}", frames, order.size(), read, unread,
+              read < unread ? " (MORE UNREAD THAN READ: check the census itself)" : "");
+  for (const Site *x : order)
+    REXLOG_INFO("[waste] {:.2f} a frame, {:.3f} Mpx a frame, read {}, never read {}: {}", double(x->writes) / frames,
+                x->mpx / frames, x->read, x->unread, x->name);
+  for (Site &x : g_sites)
+    x.writes = x.read = x.unread = 0, x.mpx = 0.0;
+  frames = 0;
+  since = now;
+}
+}  // namespace waste
+
 // fc4-nx (2026-12-23, fc4_skip_hidden_views; render/draw.h): the main view's targets are 1280 or 640 wide at every step;
 // shadow maps and the small luminance and glow steps are drawn as before.
 bool g_view_hidden = false;
@@ -12932,6 +13071,52 @@ void NoteGbufferVsDraw(const GuestDevice &device, const DrawCall &call) {
             "{} indexed; primitives 1-6: {} {} {} {} {} {}; memory fetch mask {:08X}; this draw's fetch constants{}",
             hash, draws, double(elements) / double(draws), most, indexed, prims[1], prims[2], prims[3], prims[4],
             prims[5], prims[6], mm, fetches);
+}
+
+// fc4-nx (2026-12-23, fc4_diag_capture): one draw of a captured frame: shaders, state, the pixel shader's constants that are
+// not 0, and the first vertices of each stream (a light's tiles). A NaN or an infinity among the constants is named.
+template <class Replay>
+void CaptureDrawLocked(const GuestDevice &device, const DrawCall &call, const Replay *replay) {
+  const d3d::Device &dev = device.dev();
+  const ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  const ShaderRecord *vs = FindShaderLocked(device.U32(d3d::kDeviceOffsetVertexShader), RecordKind::VertexShader);
+  std::string constants, streams;
+  bool odd = false;
+  for (u32 c = 0; ps && c < 256; ++c) {
+    const u32 group = 64 + c / 4;
+    const u8 *bytes = (replay && replay->groups && replay->groups[group])
+                          ? replay->groups[group] + (c % 4) * 16
+                          : reinterpret_cast<const u8 *>(&dev.m_Constants.PixelShaderF[c][0]);
+    float v[4];
+    for (int k = 0; k < 4; ++k) {
+      u32 w;
+      std::memcpy(&w, bytes + k * 4, 4);
+      v[k] = std::bit_cast<float>(std::byteswap(w));
+      odd |= !std::isfinite(v[k]);
+    }
+    if (v[0] != 0 || v[1] != 0 || v[2] != 0 || v[3] != 0)
+      constants += fmt::format(" c{}={:.6g},{:.6g},{:.6g},{:.6g}", c, v[0], v[1], v[2], v[3]);
+  }
+  for (u32 k = 0; k < d3d::kVertexFetchConstants; ++k) {
+    const u32 w0 = u32(dev.m_Constants.VertexFetch[k].dword[0]), w1 = u32(dev.m_Constants.VertexFetch[k].dword[1]);
+    const u8 *p = (w0 & 3) == 3 && (w0 & ~3u) ? GuestPhysicalPtr<const u8>(w0 & ~3u) : nullptr;
+    if (!p)
+      continue;
+    streams += fmt::format(" s{}:{:08X}.{:08X}", k, w0, w1);
+    for (u32 i = 0; i < std::min<u32>(12, (w1 & 0x3FFFFFF) >> 2); ++i) {
+      u32 w;
+      std::memcpy(&w, p + i * 4, 4);
+      streams += fmt::format("{}{:08X}", i ? "," : "=", std::byteswap(w));
+    }
+  }
+  Targets targets;
+  const HostSurface *t = GatherTargets(device, targets) && targets.color_count ? targets.colors[0] : nullptr;
+  REXLOG_WARN("[capture] draw {} into {}x{} {} colours: ps {:016X} vs {:016X} {} of primitive {} from {} base {}, blend {:08X} depth "
+              "{:08X} scissor {:08X}-{:08X}{};{};{}", g_trace_draws, t ? t->width : 0, t ? t->height : 0, targets.color_count,
+              ps ? ps->hash : 0, vs ? vs->hash : 0, call.count, u32(call.primitive), call.start_vertex, call.base_vertex,
+              u32(dev.m_ControlPacket.BlendControl0), u32(dev.m_ControlPacket.DepthControl),
+              u32(dev.m_WindowPacket.WindowScissorTL), u32(dev.m_WindowPacket.WindowScissorBR),
+              odd ? " NOT FINITE" : "", constants, streams);
 }
 
 bool DiagSkipDraw(const GuestDevice &device) {
@@ -13258,6 +13443,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     const GuestDevice skipping(device_state);
     if (skipping.valid() && DiagSkipDraw(skipping))
       return true;  // fc4-nx (2026-11-10, banjo_renut_diag_skip_ps): not drawn
+    if (waste::On() && skipping.valid()) [[unlikely]]
+      waste::ReadsOfDraw(skipping);
     if (g_view_hidden && skipping.valid() && HiddenViewDrawLocked(skipping)) [[unlikely]]
       return true;  // fc4-nx (2026-12-23, fc4_skip_hidden_views)
     if (skipping.valid() && SkipRestoreDrawLocked(skipping, call))
@@ -13292,6 +13479,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
   const GuestDevice device(device_state);
   if (!device.valid())
     return false;
+  if (banjo::renut_gpu::CaptureOn()) [[unlikely]]
+    CaptureDrawLocked(device, call, replay);
   if (banjo::renut_gpu::ResolveTraceOn() && !REXCVAR_GET(banjo_renut_diag_trace_ps).empty()) [[unlikely]] {
     const d3d::Device &dev = device.dev();
     const ShaderRecord *tps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
@@ -15352,6 +15541,7 @@ void AgeRanges() {
 }
 
 void AdvanceStreamCacheFrameLocked() {
+  waste::Frame();
   banjo::renut_gpu::ResolveTraceFrameStart();
   if (!g_frame_resolve_dests.empty()) {
     g_last_frame_resolve_dests.swap(g_frame_resolve_dests);
@@ -17830,6 +18020,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
 
   // fc4-nx (2026-12-23, fc4_skip_hidden_views): the copy only; the clears after it are done.
   const bool hidden = g_view_hidden && surface && HiddenViewWidth(surface->width);
+  if (waste::On() && surface && dest_format && dest_level == 0 && !hidden) [[unlikely]]
+    gpu_profile::Mark(s, waste::Resolve(*surface, *dest_format, source_rect, dest_x, dest_y, dest_slice));
   if (hidden)
     ++g_hidden_view_resolves;
   if (surface && dest_texture_va && !hidden) {

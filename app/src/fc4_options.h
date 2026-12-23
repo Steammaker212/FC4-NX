@@ -15,8 +15,12 @@ struct Option {
   std::vector<OptionChoice> choices;
   int default_choice;
   bool text = false;  // a string key: quoted in the file
+  bool debug = false;  // shown only with fc4_debug_menu
 };
 const std::vector<Option>& Options();
 void ApplyClocks();  // the clocks asked for (fc4_clock_*, fc4_boost), when they are not the ones held
+void SticksPressed();  // both sticks pressed in: five times in a row show the debug settings; with them, a frame capture
+void Note(const char* text);  // a literal, over the picture for a few seconds (fc4_note_dialog.h)
+const char* NoteNow();        // the one to show now, or null
 void InstallMenuRows();  // the same options in the overlay (before the menu is first drawn)
 }  // namespace fc4

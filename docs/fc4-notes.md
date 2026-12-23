@@ -2001,3 +2001,36 @@ the default settings on the base on as they are tuned for accuracy and performan
 - **The black start**: LoadCache sought to each of the 14,793 records of deko3d_shaders.bin: 8.35 s. The base's index
   (deko3d_shaders.bin.idx, renut-nx's), lost when the beta renderer was restored: 2.8 s for the walk that writes it, 29 ms
   from the next start on.
+
+## A new game played through, and the effects of the whole game (2026-12-23)
+- **The session** (stock clocks unless said; bus, dinner, palace, escape, drive, forest, avalanche, Banapur; 50 min). fps and
+  what limits: dinner 7-9 (GPU, 120 ms), palace 15-18 (CPU), run to the car 8-10 (GPU, 114 ms), drive with shooting 9-13 (CPU,
+  the GPU never waited for), forest 13-17 (GPU), avalanche 10.6-12 (GPU), arrival in Banapur 8-9 (GPU, 105 ms), the new
+  save's village 14.5-15 (CPU). No slowdown over time.
+- **Why the scenes are slow**: character lighting shaders that were never trimmed (878B41D6, 0782817E, 5D002EEE and others,
+  3,300-5,900 instructions, 47-61 ns a pixel).
+- **Trimmed for the whole game**: the glsl_opt49 text of 1,046 of the 6,523 shaders is in the package (deko3d_glsl.bin) instead
+  of in overrides. Each was compared with the old text (own_variants.py): exact or rounding only. 26 differ and keep the old
+  text (5 of the first 159, 21 of the 876 of the lighting family). The variants are built on the PC beforehand:
+  tools/deko3d_variant_cache.py from the console's pipeline_list.bin (variant_list.txt lacks the constants only the trimmed
+  text knows, 951), and with --predicted the likely ones of scenes not played yet: 34,291 variants, 488 MB, none failed.
+- **Measured at stock, trimmed and prebuilt**: arrival 10.7 -> 13.2-13.4 fps (93 -> 73-75 ms); palace cutscene 67 -> 59 ms,
+  16.8 fps. In play nothing changed: palace 21.5 -> 21.3, village 19.9 -> 20.8, mission 20.4. The console built no variant in
+  any of the runs.
+- **What those runs do not show**: pt-avalanche loads into the arrival's cutscene, so the avalanche was not measured; the
+  drive's run stood on a tutorial page; both village saves start at the same spot. Dinner, run to the car, drive, forest and
+  avalanche have no value with the new package yet.
+- **Unread resolves** (fc4_waste_census): 1.2 ms a frame in the village, mostly the water's copy. Not worth a change.
+- **Open: light blocks**, black (palace beam, door) and white (gunfire), on the 16-pixel tile grid, in the outline of a
+  spotlight's cone. Not reproduced from a save, also not with the user's settings. Ruled out: the tile lists' buffer. Less
+  likely: readback_grid_open = 2 (no difference switching it in the palace, but no block appeared either way); the generic
+  variants (all that were checked were exact). Next: fc4_diag_capture at the moment a block shows.
+- **Open**: coloured 16-pixel strips for two frames on the bus; the helicopter's shadow pure black on the bus; black deep
+  water (DA303EE2).
+- **Debug settings** (fc4_debug_menu, app/src/fc4_options.cpp, README): both sticks pressed in five times show them at the end
+  of the FAR CRY 4 NX page; fc4_diag_capture logs the next two frames' draws on L3 + R3. Compiles and links (n20), NOT tried
+  on the console yet.
+- **Prepared, not measured**: fc4_diag_early_all (wrong picture: what hidden surfaces cost; 3.4-6.4 world layers a pixel in the
+  village) and the game's static shadow cache (fc4_diag_config_poke = "1908=1").
+- **Saves**: not compressed; bytes 8-19 are x, y, z as big-endian floats, with little-endian copies further back. A teleport
+  by save has not been tried.
