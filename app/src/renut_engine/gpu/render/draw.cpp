@@ -136,6 +136,13 @@ REXCVAR_DEFINE_BOOL(banjo_renut_readback_grid_denormals, true, "Banjo/Renut",
                     "sub_838B6B48 takes a 0 / 0 tile for a uniform one: those tiles were drawn black (hw33's grid dumps: "
                     "the 0 / 0 tiles are the gun's silhouette, 190-780 a grid). The largest value that becomes 0 keeps "
                     "the tile's range at least as wide as the true one. 0: as hw33");
+REXCVAR_DEFINE_INT32(banjo_renut_readback_grid_open, 2, "Banjo/Renut",
+                     "fc4-nx (2026-12-23): Far Cry 4's read-back tile grid is 2-3 frames old, and a tile lights only what "
+                     "lies within its old range: a mountain or a hill that moved into tiles of sky was black in 16x16 "
+                     "steps (looking up and down, after a menu or a cut). 1 (A/B 252): empty tiles (1 / 0) get the grid's "
+                     "whole range (the sky is drawn over them later). 2 (A/B 253): and every tile reaches to the grid's "
+                     "farthest. 0: as before")
+    .range(0, 2);
 REXCVAR_DEFINE_BOOL(banjo_renut_readback_grid_conservative, true, "Banjo/Renut",
                     "fc4-nx (2026-11-16, hw33; A/B 234): after banjo_renut_readback_grid_widen, each tile's nearest is "
                     "at most the nearest of the whole grid (this one and the one before) halved, and a near tile's "
@@ -2699,6 +2706,10 @@ bool BindTargets(const Targets &t, bool depth_writes = true) {
                 t.colors[0]->info_word, t.colors[0]->format_word, t.colors[0]->size_word, u32(t.colors[0]->key & 0xFFF),
                 t.color_count > 1 ? fmt::format(" {:03X}", u32(t.colors[1]->key & 0xFFF)) : std::string(),
                 t.depth ? fmt::format("{:03X}", u32(t.depth->key & 0xFFF)) : std::string("-"));
+    if (t.color_count)  // fc4-nx (2026-12-23): which image it is (the black frames: an image lost within the frame)
+      RGPU_INFO("[trace]   colour 0 key {:016X} generation {} writes {} handed {} scale {}, depth generation {} writes {}",
+                t.colors[0]->key, t.colors[0]->generation, t.colors[0]->writes, t.colors[0]->handed,
+                u32(t.colors[0]->scale.code), t.depth ? t.depth->generation : 0, t.depth ? t.depth->writes : 0);
     g_trace_draws = 0;
   }
   if (g_bound.framebuffer != framebuffer) {
@@ -16034,6 +16045,9 @@ bool TakeImageLocked(HostTexture &d, HostSurface &s) {
       return false;
     d.held = std::move(image);
   }
+  if (banjo::renut_gpu::ResolveTraceOn()) [[unlikely]]
+    RGPU_INFO("[trace] TAKEN: texture {:08X} takes the image of {} {:08X} ({}x{}, generation {}, {} writes, tile to {})",
+              d.guest_va, s.depth ? "depth" : "colour", s.guest_va, s.width, s.height, s.generation, s.writes, d.tile_x2);
   UnhandLocked(d);
   SwapDepthImageLocked(s, *d.held);
   d.held_current = true;
@@ -17309,15 +17323,18 @@ void ConservativeGridLocked(std::vector<uint8_t> &texels, std::vector<uint8_t> &
     return;
   const uint16_t floor = nearest >= 0x0800u ? uint16_t(nearest - 0x0400u) : uint16_t(nearest >> 1);
   const uint16_t near_tile = farthest >= 0x0800u ? uint16_t(farthest - 0x0800u) : 0;  // under a quarter of the farthest
+  static const int32_t open = REXCVAR_GET(banjo_renut_readback_grid_open);
+  const int ab = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
+  const bool open_sky = open >= 1 && ab != 252, open_far = open >= 2 && ab != 253;
   uint64_t changed = 0;
   for (size_t i = 0; i < n; ++i) {
     uint16_t c[2];
     std::memcpy(c, texels.data() + i * 4, 4);
     const uint16_t sign = c[0] & 0x8000u, lo = c[0] & 0x7FFFu, hi = c[1] & 0x7FFFu;
-    if (uniform(lo, hi) || lo >= 0x7C00u || hi >= 0x7C00u)
+    if (lo >= 0x7C00u || hi >= 0x7C00u || (uniform(lo, hi) && !open_sky))
       continue;
     const uint16_t nlo = std::min(lo, floor);
-    const uint16_t nhi = hi < near_tile ? std::min<uint16_t>(uint16_t(hi + 0x0100u), farthest) : hi;
+    const uint16_t nhi = open_far || uniform(lo, hi) ? farthest : hi < near_tile ? std::min<uint16_t>(uint16_t(hi + 0x0100u), farthest) : hi;
     if (uniform(nlo, nhi) || (nlo == lo && nhi == hi))
       continue;
     const uint16_t out[2] = {uint16_t(sign | nlo), nhi};
@@ -17370,7 +17387,15 @@ void StoreReadbackLocked(ResolveReadback &r) {
     for (size_t i = 0, n = size_t(r.w) * r.h; i < n; ++i) {
       uint16_t c[2];
       std::memcpy(c, l.texels.data() + i * 4, 4);
-      if ((c[0] & 0x7FFFu) == 0 && (c[1] & 0x7FFFu) == 0) {
+      // fc4-nx (2026-12-23): the farthest alone flushed to 0 beside a nearest of 0.0003 (0CEA / 0000: the first-person arms):
+      // a tile with nothing but the arm within the widening's reach kept a range with nothing in it and was black (the
+      // sleeves at the picture's lower edge). Its true values are under FP16's smallest normal: from 0 to its nearest.
+      if ((c[1] & 0x7FFFu) == 0 && (c[0] & 0x7FFFu) != 0 && (c[0] & 0x7FFFu) != 0x3C00u) {
+        c[1] = std::max<uint16_t>(c[0] & 0x7FFFu, 0x03FFu);
+        c[0] &= 0x8000u;
+        std::memcpy(l.texels.data() + i * 4, c, 4);
+        ++fixed;
+      } else if ((c[0] & 0x7FFFu) == 0 && (c[1] & 0x7FFFu) == 0) {
         c[1] = uint16_t((c[1] & 0x8000u) | 0x03FFu);
         std::memcpy(l.texels.data() + i * 4, c, 4);
         ++fixed;
@@ -17598,6 +17623,26 @@ void QueueResolveReadbackLocked(HostTexture *dest, const d3d::TextureFetchConsta
   }
   if (latest)
     PlaceReadbackLocked(*latest, r.base, r.pitch_texels, r.tiled, r.endian, r.x, r.y, w, h);
+  if (latest && w == 80 && banjo::renut_gpu::ResolveTraceOn()) [[unlikely]] {
+    // fc4-nx (2026-12-23, the black frames): the tile grid the game gets, as read back and as widened.
+    const auto line = [&](const char *name, const std::vector<uint8_t> &g) {
+      uint32_t empty = 0, zero = 0, n = 0, lo = 0x7FFF, hi = 0;
+      for (size_t i = 0; i + 4 <= g.size(); i += 4, ++n) {
+        uint16_t c[2];
+        std::memcpy(c, g.data() + i, 4);
+        c[0] &= 0x7FFF, c[1] &= 0x7FFF;
+        empty += c[0] == 0x3C00 && (c[1] == 0 || c[1] == 0x3C00);
+        zero += c[1] == 0;
+        lo = std::min<uint32_t>(lo, c[0]), hi = std::max<uint32_t>(hi, c[1]);
+      }
+      RGPU_INFO("[trace] tile grid {}: {} tiles, {} empty, {} with a farthest of 0, nearest {:04X}, farthest {:04X}", name, n,
+                empty, zero, lo, hi);
+    };
+    RGPU_INFO("[trace] tile grid for page {:05X}: {}x{}, readback {} (the newest {})", fetch.dword[1] >> 12, w, h, latest->seq,
+              g_readback_seq);
+    line("as read", latest->previous);
+    line("given", latest->texels);
+  }
   static uint32_t logged = 0;
   if (logged++ < 8)
     RGPU_INFO("[renut] resolve readback: {}x{} at ({},{}) of page {:05X} (guest format {}, host {}, {}tiled, endian {}) "

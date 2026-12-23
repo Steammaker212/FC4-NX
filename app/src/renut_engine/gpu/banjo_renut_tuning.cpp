@@ -1150,6 +1150,8 @@ const char *AbName(int target) {
   case 235: return "a fetch range inside an earlier copy read there (banjo_renut_fetch_tails)";
   case 240: return "a kick's vertex conversions and fetch copies shared with a worker core (banjo_renut_parallel_fills)";
   case 239: return "idle textures released after 8 frames only when the heap is critical (banjo_renut_texture_urgency_by_heap)";
+  case 252: return "the tile grid's empty tiles lit (banjo_renut_readback_grid_open 1)";
+  case 253: return "every tile of the grid up to its farthest (banjo_renut_readback_grid_open 2)";
   case 238: return "FC4's depth restore draw left out when the kept image restores it (banjo_renut_restore_skip_draw)";
   case 237: return "FC4's tiled G-buffer resolves handed over whole (banjo_renut_tile_handover)";
   case 236: return "FC4's depth restore copied from its unchanged source depth (banjo_renut_color_to_depth_copy)";

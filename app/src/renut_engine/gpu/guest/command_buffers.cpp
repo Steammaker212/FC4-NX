@@ -2103,14 +2103,15 @@ inline uint64_t PacketKeyOf(const OpCall &c) {
 }
 
 // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers): the headers recorded with op 'op_index',
-// or nullptr.
+// or nullptr. fc4-nx (2026-12-23, banjo_renut_heap_surface_headers): or with the last op before it that had any: they are
+// recorded where a target changes (a surface on a stack: with each op).
 const StackHeaderSet *StackHeadersOf(const HostCommandBuffer &buffer, size_t op_index) {
   const auto &list = buffer.stack_headers;
   if (list.empty())
     return nullptr;
-  const auto it = std::lower_bound(list.begin(), list.end(), op_index,
-                                   [](const std::pair<u32, StackHeaderSet> &e, size_t i) { return e.first < i; });
-  return it != list.end() && it->first == op_index ? &it->second : nullptr;
+  const auto it = std::upper_bound(list.begin(), list.end(), op_index,
+                                   [](size_t i, const std::pair<u32, StackHeaderSet> &e) { return i < e.first; });
+  return it != list.begin() ? &std::prev(it)->second : nullptr;
 }
 
 // fc4-nx (2026-12-22, fc4_record_verify): the narrow compare against the whole one.
@@ -2279,7 +2280,7 @@ Op *NewOp(u32 device_va, OpKind kind, HostCommandBuffer **out_buffer) {
   if (!lean || first || set.stack_targets || (op.fields & kFieldTargets)) {
     StackHeaderSet headers;
     CaptureStackHeaders(bytes, headers);
-    set.stack_targets = headers.count != 0;
+    set.stack_targets = headers.stack;
     if (headers.count)
       buffer.stack_headers.emplace_back(u32(buffer.ops.size() - 1), headers);
   }

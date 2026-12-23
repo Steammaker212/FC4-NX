@@ -66,6 +66,12 @@ REXCVAR_DEFINE_BOOL(banjo_renut_surface_registers, true, "Banjo/Renut",
                     "lowered resolution through its own D3D code before Renut's render thread gets there: their "
                     "headers were zeros or strings, the HDR picture resolved from an empty target (the purple / "
                     "yellow herringbone frames), and garbage sizes grew targets");
+REXCVAR_DEFINE_BOOL(banjo_renut_heap_surface_headers, true, "Banjo/Renut",
+                    "fc4-nx (2026-12-23, the black frames): a draw, clear or resolve keeps the headers of the surfaces bound "
+                    "when the game made it, wherever they are. false: only those on a stack, the others read when the render "
+                    "thread gets there. Far Cry 4 resolves its lit scene through a surface it makes on its heap and frees "
+                    "right after; read late, its format was garbage (00000007), the scene was not carried over into that "
+                    "view (SyncColorViewLocked) and a cleared image was resolved over it: a single black frame");
 REXCVAR_DEFINE_BOOL(banjo_renut_real_sizes, true, "Banjo/Renut",
                     "fc4-nx (2026-12-23): a surface header whose size contradicts its own pitch, or does not fit into the "
                     "EDRAM, is one the game has reused before the render thread read it (1x2049 over the 1280-wide scene): "
@@ -1475,7 +1481,12 @@ void ColorEdramWipedLocked(const HostSurface *surface, const plume::RenderRect &
 HostSurface *GetHostSurfaceSlow(u32 surface_va, const d3d::SurfaceDesc *desc);
 
 // fc4-nx (2026-11-11): see surfaces.h.
+const StackHeaderSet *g_replay_stack_headers = nullptr;  // the operation being replayed (render thread): its headers
 const void *SurfaceHeaderLocked(u32 surface_va) {
+  if (const StackHeaderSet *set = g_replay_stack_headers)
+    for (u32 i = 0; i < set->count; ++i)
+      if (set->va[i] == surface_va)
+        return &set->desc[i];
   return GuestPtr<const d3d::SurfaceDesc>(surface_va + sizeof(d3d::Resource));
 }
 
@@ -1608,11 +1619,11 @@ HostSurface *SampleGridAliasLocked(const HostSurface *s) {
   return it->second.get();
 }
 
-// blur-nx (2026-11-10, port 76; its key 215; see surfaces.h): the operation being replayed (render thread).
-const StackHeaderSet *g_replay_stack_headers = nullptr;
-
+// blur-nx (2026-11-10, port 76; its key 215; see surfaces.h).
 void CaptureStackHeaders(const u8 *device, StackHeaderSet &out) {
   out.count = 0;
+  out.stack = false;
+  static const bool heap = REXCVAR_GET(banjo_renut_heap_surface_headers);
   if (!device || !banjo::renut_gpu::StackSurfaceHeadersOn())
     return;
   const auto be = [device](u32 off) {
@@ -1622,11 +1633,13 @@ void CaptureStackHeaders(const u8 *device, StackHeaderSet &out) {
                       be(d3d::kDeviceOffsetRenderTargets + 8), be(d3d::kDeviceOffsetRenderTargets + 12),
                       be(d3d::kDeviceOffsetDepthStencil)};
   for (const u32 va : vas) {
-    if (!StackVa(va) || out.count >= 5)
+    const bool stack = StackVa(va);
+    if (!va || !(stack || heap) || out.count >= 5)
       continue;
     if (const auto *desc = GuestPtr<const d3d::SurfaceDesc>(va + sizeof(d3d::Resource))) {
       out.va[out.count] = va;
       out.desc[out.count] = *desc;
+      out.stack |= stack;
       ++out.count;
     }
   }
@@ -1655,17 +1668,8 @@ HostSurface *GetHostSurfaceLocked(u32 surface_va) {
     return nullptr;
   d3d::SurfaceDesc stack_copy;  // blur-nx (2026-11-10, port 76; its key 215: blur_renut_stack_surface_headers)
   if (StackVa(surface_va) && banjo::renut_gpu::StackSurfaceHeadersOn()) {
-    bool found = false;
-    if (const StackHeaderSet *set = g_replay_stack_headers) {  // the replayed operation's own
-      for (u32 i = 0; i < set->count; ++i) {
-        if (set->va[i] == surface_va) {
-          stack_copy = set->desc[i];
-          desc = &stack_copy;
-          found = true;
-          break;
-        }
-      }
-    }
+    // the replayed operation's own (SurfaceHeaderLocked)
+    const bool found = desc != GuestPtr<const d3d::SurfaceDesc>(surface_va + sizeof(d3d::Resource));
     if (!found) {  // a path that captured none: as last bound (counted: none is expected)
       std::lock_guard lock(g_stack_headers_mutex);
       if (const auto it = g_stack_headers.find(surface_va); it != g_stack_headers.end()) {

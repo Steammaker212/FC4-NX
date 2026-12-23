@@ -1959,3 +1959,22 @@ the default settings on the base on as they are tuned for accuracy and performan
 - About 8 minutes (walking, driving, the paraglider); crash 2359-0001 at the present: the GPU channel had failed. The
   dump of every 2 minutes survived. ninja does not see a new profile: the use step needs a fresh build folder.
 - Not fixed: a warm light over shaded walls ends at a vertical line, x = 224 of 1280, in the village's stairs.
+
+## The single black frames, and the light tiles (2026-12-23)
+- **Black frames** (one frame, at every resolution, more often while the world loads): FC4 resolves its lit scene twice into
+  the same texture, from its 2_10_10_10_FLOAT view and from a second, 16-bit view of the same EDRAM, whose surface it makes
+  on its heap and frees right after. SyncColorViewLocked carries the scene over into the second view if the surface's format
+  is 0x36. The render thread read that header late: in 4 of 4 caught frames its format word was 00000007 (1A2001B6 in every
+  good one), nothing was carried over, and a cleared image was resolved over the scene. Now each draw, clear and resolve keeps
+  the headers of its surfaces as they were when the game made it (banjo_renut_heap_surface_headers; before: only surfaces on
+  a stack). The same run: 3 black frames before, 0 after (3,600 frames).
+- Not the cause, measured in the black frames: shader variants (none swapped in, compiled or read), the tile lists' buffer
+  (179 KB free, no list dropped; sub_838B6DE8 drops a list that does not fit), the tile grid, the images' growth.
+- The recorder: banjo_renut_diag_black_watch = true (development build), black_<n>.txt and .ppm beside the game.
+- **Black 16x16 tiles and patches without haze** (looking up and down, turning, the sleeves at the lower edge): the game lights
+  each tile only within the depth range of a grid that is 3 frames old here. Checked on a clip: a patch without haze lay
+  where the hut had been 3 frames before (4 frames, within one tile). banjo_renut_readback_grid_open = 2: every tile reaches to
+  the grid's farthest, empty tiles are lit; a farthest that the GPU flushed to 0 (the arms) counts as near. Cost in the
+  village: none measured (52.1 ms on, 52.2 off).
+- **The cutscene after loading a save**: 13-14 fps at stock, GPU 70-78 ms (village 52). Two lighting shaders, C240E19B and
+  56B2C93B (33 fetches, ~20 ns a pixel), take 14.4 ms there and 2.5 in the village.

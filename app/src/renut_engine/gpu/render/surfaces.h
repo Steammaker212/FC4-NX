@@ -271,8 +271,11 @@ void NoteSurfaceHeader(u32 surface_va);
 // draw, clear or resolve is queued or recorded (game thread), and the render thread's use of them while it replays that
 // operation: the game thread runs ahead, and a stack slot can hold another surface's header by the time the operation
 // is replayed (one global copy per address gave a clear the wrong EDRAM).
+// fc4-nx (2026-12-23, banjo_renut_heap_surface_headers): and of every other surface bound then. Far Cry 4 makes temporary
+// surfaces on its heap (the second view its lit scene is resolved through) and frees them in the same frame.
 struct StackHeaderSet {
   u32 count = 0;
+  bool stack = false;  // one of them is on a stack
   u32 va[5] = {};
   d3d::SurfaceDesc desc[5] = {};
 };

@@ -20,6 +20,7 @@
 #include "renut_engine/gpu/guest/command_buffers.h"
 #include "renut_engine/gpu/guest/guest_memory.h"
 #include "renut_engine/gpu/log.h"
+#include "renut_engine/gpu/backend/black_watch.h"
 
 #include <rex/cvar.h>
 
@@ -96,6 +97,24 @@ BANJO_RENUT_HOOK_RAW(sub_838B8998) {
   AsyncNote(1, "unlock job", job, ctx.r3.u32);
 }
 BANJO_RENUT_HOOK_RAW(sub_838B8598) { AsyncNote(2, "unlock body", ctx.r3.u32, 0); __imp__sub_838B8598(ctx, base); }
+// fc4-nx (2026-12-23, the black frames): the job's tile lists go into a buffer all of them share (position [job + 688], end
+// [job + 692]). A list that no longer fits is dropped by the game (its count [dest + 72] = 0): those tiles are not lit.
+BANJO_RENUT_HOOK_RAW(sub_838B6DE8) {
+  const auto word = [](u32 va) { const auto *p = GuestPtr<const be_u32>(va); return p ? u32(*p) : 0u; };
+  const u32 job = ctx.r3.u32, count = word(ctx.r4.u32 + 8), dest = ctx.r5.u32, end = word(job + 692);
+  const u32 position = word(word(job + 688));
+  __imp__sub_838B6DE8(ctx, base);
+  const u32 kept = word(dest + 72);
+  if (count && !kept) {
+    static std::atomic<uint32_t> dropped{0};
+    const uint32_t n = dropped.fetch_add(1) + 1;
+    if (n <= 40 || (n & (n - 1)) == 0)
+      RGPU_WARN("[fc4] tile list dropped (#{}): {} entries at {:08X}, the buffer ends at {:08X}", n, count, position, end);
+  }
+  if (black_watch::On()) [[unlikely]]
+    RGPU_INFO("[trace] tile list {:08X}: {} entries, {} kept; {:08X} of {:08X}, {} KB free", dest, count, kept, position, end,
+              int32_t(end - position) >> 10);
+}
 BANJO_RENUT_HOOK_RAW(sub_83F18790) { AsyncNote(3, "slot free", ctx.r3.u32, ctx.r4.u32); __imp__sub_83F18790(ctx, base); }
 
 // fc4-nx (2026-11-09, debug, fc4_renut_cb_trace): command buffer creation and Begin, with their callers.
