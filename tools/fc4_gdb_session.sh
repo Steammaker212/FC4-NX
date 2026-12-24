@@ -19,12 +19,12 @@ sh tools/fc4_console_launch.sh "$D" >/dev/null
 $SW press DDOWN >/dev/null; sleep 0.6; $SW press B >/dev/null; sleep ${FC4_SETTLE:-80}
 $SW get switch/fc4-nx/logs/rex/rex_profile.log "$D/rex_profile.log" >/dev/null
 BASE=$(sed -n 2p "$D/rex_profile.log" | grep -o '0x[0-9a-f]*' | head -1)
-PID=$($GDB -nx -batch -ex "target extended-remote 192.168.50.201:22225" -ex "info os processes" 2>&1 | awk '$2=="banjo-nx"{print $1}' | tail -1)
+PID=$($GDB -nx -batch -ex "target extended-remote "${SWITCH_IP:?the address of the Switch}":22225" -ex "info os processes" 2>&1 | awk '$2=="banjo-nx"{print $1}' | tail -1)
 LAST=$(grep -c '^====' "$D/rex_profile.log")
 awk -v L=$LAST '/^====/{n++} n==L' "$D/rex_profile.log" | grep '^-- thread' | sed -E 's/^-- thread ([0-9]+) "([^"]*)": CPU ([0-9.]+)%.*/\1 \3 \2/' \
   | sort -k2 -rn | head -$THREADS > "$D/threads.txt"
 grep '^====' "$D/rex_profile.log" | tail -1 | grep -o 'game [0-9.]* fps'
 while read tid cpu name; do
-  C:/Python315/python.exe -I tools/fc4_gdb_sample.py 192.168.50.201 "$PID" "$BASE" "$tid" "$N" "$D/t$tid.txt"
+  C:/Python315/python.exe -I tools/fc4_gdb_sample.py "${SWITCH_IP:?the address of the Switch}" "$PID" "$BASE" "$tid" "$N" "$D/t$tid.txt"
   echo "$tid $cpu% $name: $(wc -l < "$D/t$tid.txt") samples"
 done < "$D/threads.txt"

@@ -48,6 +48,8 @@ D3D12).
 - The 3D image renders at 720p, handheld and docked, or lower if you choose so in the game's menu.
 - At the Switch's stock clocks gameplay runs at about 16 to 22 fps, menus and videos at 30. A stable 30 is the goal.
 - Known problems: dark water surfaces, frame rate below 30.
+- Online play does not work yet. Planned: co-op between two consoles, one hosts and the other joins with a code, on the
+  same network or over the internet, without a public server. What is known so far is at the end of the notes.
 
 [docs/fc4-notes.md](docs/fc4-notes.md) has what has been found and decided (newest sections at the end); its
 "Feasibility" section explains the frame rate.
@@ -87,6 +89,13 @@ sdmc:/switch/fc4-nx/
 The pause menu and the title's Game Profile page have a tile of their own, **FAR CRY 4 NX**: 3D resolution (540p to 720p),
 upscaling, field of view, anti-aliasing, shadows, frame rate limit and counter, swapped A/B and X/Y, gyro aiming with its
 sensitivity, and an optional clock boost (needs sys-clk). They are saved in `katamari.toml`.
+
+### Extras
+
+- **Teleport**, in the pause menu's FAR CRY 4 NX page: 34 outposts, villages and safehouses, and 17 bell towers. Use it
+  while you roam freely; during a mission it can break the mission. It opens the map's borders (**Map Borders** sets them
+  back), as the story otherwise sends you out of areas it has not reached.
+- **Uplay rewards**: the three that Ubisoft's service gave for playing are unlocked. Paid content is not.
 
 ### Debug settings
 
