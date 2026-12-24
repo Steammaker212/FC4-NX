@@ -427,18 +427,7 @@ bool BuildTarget(HostSurface &surface, const d3d::SurfaceDesc &desc, uint32_t mi
   RGPU_DEBUG("Surface {:08X}: {}x{} (x{:.3g} scale) {} format {} x{} samples", surface.guest_va,
              surface.width, surface.height, surface.scale.Factor(), surface.depth ? "depth" : "color",
              u32(surface.format), u32(surface.samples));
-  // sasrt-nx (2026-10-20, sasrt_renut_deko3d_clear_new): a new colour target starts at 0 on deko3d too.
-  if (IsDeko3D() && !surface.depth && banjo::renut_gpu::Deko3DClearNewOn()) {
-    if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
-      HostSurface *self = &surface;
-      if (plume::RenderFramebuffer *fb = GetFramebufferLocked(&self, 1, nullptr)) {
-        TransitionSurfaceLocked(self, plume::RenderTextureLayout::COLOR_WRITE);
-        cmd->setFramebuffer(fb);
-        cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
-        ForgetBoundTargetsLocked();  // the draw binds its own targets again
-      }
-    }
-  }
+  ClearNewColourLocked(surface);
   return true;
 }
 
@@ -2288,6 +2277,22 @@ bool MakeDepthImageLocked(const HostSurface &surface, DepthImage &image) {
   image.samples = surface.samples;
   image.format_word = surface.format_word;
   return true;
+}
+
+// sasrt-nx (2026-10-20, sasrt_renut_deko3d_clear_new): a new colour target starts at 0 on deko3d too. fc4-nx (2026-12-23):
+// and one whose new image comes from a hand-over (TakeImageLocked, render/draw.cpp).
+void ClearNewColourLocked(HostSurface &surface) {
+  if (!IsDeko3D() || surface.depth || !banjo::renut_gpu::Deko3DClearNewOn())
+    return;
+  if (plume::RenderCommandList *cmd = Video::CommandListLocked()) {
+    HostSurface *self = &surface;
+    if (plume::RenderFramebuffer *fb = GetFramebufferLocked(&self, 1, nullptr)) {
+      TransitionSurfaceLocked(self, plume::RenderTextureLayout::COLOR_WRITE);
+      cmd->setFramebuffer(fb);
+      cmd->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+      ForgetBoundTargetsLocked();  // the draw binds its own targets again
+    }
+  }
 }
 
 void RetireDepthImageLocked(DepthImage &image) {

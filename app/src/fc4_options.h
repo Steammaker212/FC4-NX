@@ -16,6 +16,7 @@ struct Option {
   int default_choice;
   bool text = false;  // a string key: quoted in the file
   bool debug = false;  // shown only with fc4_debug_menu
+  bool action = false;  // done once when the page is left, nothing kept; in the pause menu only
 };
 const std::vector<Option>& Options();
 void ApplyClocks();  // the clocks asked for (fc4_clock_*, fc4_boost), when they are not the ones held

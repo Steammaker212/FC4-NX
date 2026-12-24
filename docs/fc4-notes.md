@@ -2130,3 +2130,28 @@ In-run A/B at stock (3-4 s a side); each has an off switch and falls back to the
 - **How the game lists its lights**: sub_828E4EA8 fills lamps (80 bytes) and spotlights (1056), the job sub_838B8598 marks each
   tile's flags (sub_838B6098, sub_838B7498, the sun in sub_838B6330 / 6F70 / 6298), sub_838B7B50 draws a list of runs for each
   set of flags. sub_8276D6F0 is a lamp's radius: where its light is down to [+108] / [+112], less than its reach [+100].
+
+## The cutscene flicker was the light line's bug (2026-12-24)
+- The user's clip 21:55 (Sabal's scene): in seven of its nine bright frames the picture right of a straight edge is lit with the
+  region mask's left over fill (0.498 squared is about 60 times the room's light); the edges are at 256, 127, 63, 16, 47, 112 and
+  207, multiples of 16. Not reproduced on the console with the build before the fix (three runs of the scene).
+- A colour target's image made for a hand-over (TakeImageLocked) was never cleared, other new targets are: ClearNewColourLocked.
+  Likely the coloured strips on the bus; those were never reproduced.
+
+## The game's script functions, its map and its texts (2026-12-24)
+- **Lua**: 1,083 functions are registered as lua_pushcclosure (sub_82416730: function in r4) + lua_setfield (sub_82409C10: name in
+  r5). TeleportEntityPos is 837BC5F0: sub_83767F28(entity id&, position&, bool) queues the game's own operation, with its loading
+  screen for a long way. sub_837752F0(id&) is the local player's id, -1 without one.
+- **Files**: a name's hash is CRC-64 (ISO, reflected, start 0) of the lower case path with backslashes. nbCF: a child count of 0xFE
+  and a number refers to an earlier object by its number; a value's size of 0xFE is an offset back.
+- **Places**: generated\worlds\fcc_main\mapobjectivemarkerslibrary.fcb has the map's 1,519 markers with place and text id; the 51
+  with a spawn point are the 34 outposts, villages and safehouses and the 17 bell towers.
+- **Texts**: languages\english\oasisstrings_compressed.bin: blocks of packed size, size, LZO1X; in a block a count, sorted name
+  hashes, offsets, then each text's number and its UTF-16.
+- **Borders**: sub_82A933F8 is the check for "Going out of bounds" each frame. After a teleport into an area the story has not opened
+  its fade to black never ends (no player then): fc4_open_borders skips it, and a teleport switches that on.
+- **Locked content** (Uplay rewards and others): the service sub_82C00628, asked by name in sub_82C05178; 12 bytes an entry, the
+  name at 4, the flag at 8.
+- **Menu tiles**: sub_82D11BD0 always hides the types 16, 19, 73 and 75. The texts have an "Offline Co-op" entry.
+- **Online**: Storm (the network library) has a LAN manager (broadcast discovery, ports LanClientBroadcastPort and
+  LanHostBroadcastPort) and the session has IsOfflineCoopSession; nothing of it was tried yet.

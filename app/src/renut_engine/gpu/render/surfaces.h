@@ -373,6 +373,7 @@ HostSurface *SurfaceByGenerationLocked(uint64_t generation);
 void SwapDepthImageLocked(HostSurface &surface, DepthImage &image);
 // A new image of the surface's size, format and samples for SwapDepthImageLocked; false when it cannot be made.
 bool MakeDepthImageLocked(const HostSurface &surface, DepthImage &image);
+void ClearNewColourLocked(HostSurface &surface);  // a colour target's new image to 0
 // Retires the image, its views and the framebuffers made over it (deferred past in-flight frames).
 void RetireDepthImageLocked(DepthImage &image);
 // Moves the image into 'layout' with a barrier on the open command list.

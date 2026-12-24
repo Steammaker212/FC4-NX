@@ -43,6 +43,13 @@ REXCVAR_DECLARE(int32_t, fc4_clock_mem_mhz);
 extern "C" void RexSwitchClocksForce(unsigned cpu_mhz, unsigned gpu_mhz, unsigned mem_mhz);  // switch_sysclk.cpp
 #endif
 
+REXCVAR_DEFINE_BOOL(fc4_open_borders, false, "FC4/Game",
+                    "The areas the story has not opened yet can be entered: the game's 'Going out of bounds' does nothing. "
+                    "A teleport switches it on: in such an area the game would fade to black and never come back");
+
+REXCVAR_DEFINE_BOOL(fc4_diag_locked, false, "FC4/Debug",
+                    "The game's list of locked content, with what is open, in the log each time it changes");
+
 REXCVAR_DEFINE_BOOL(fc4_debug_menu, false, "FC4/Debug",
                     "The port's settings page in the game's menu also has its debug rows. Pressing both sticks in five times "
                     "in a row, quickly, switches it on; its own row switches it off");
@@ -62,8 +69,78 @@ namespace {
 constexpr uint32_t kFirstId = 900;         // our rows' ids; the game's end at 99
 constexpr const char* kTileName = "FAR CRY 4 NX";
 
+// Where the teleport rows go: the game's own markers of its map (their place, their name).
+struct Place {
+  const char* name;
+  float x, y, z;
+};
+constexpr Place kPlaces[] = {
+    {"BAGHADUR", -3160.3f, 868.1f, 326.8f},
+    {"BANAPUR VILLAGE", -2970.8f, -869.3f, 274.0f},
+    {"BARNALI'S TEXTILES", -659.4f, 1744.8f, 311.0f},
+    {"BHIRABATA OUTPOST", 214.4f, 2983.5f, 645.1f},
+    {"BORDER OBSERVATION POST", 2984.0f, 1525.7f, 416.1f},
+    {"GHALE HOMESTEAD", 92.5f, 654.1f, 374.8f},
+    {"KEO GOLD STORAGE", -739.0f, 3040.7f, 414.6f},
+    {"KEO LOGGING CAMP", -913.2f, 2463.2f, 447.7f},
+    {"KEO PRADHANA MINE", 1803.0f, 1120.8f, 462.8f},
+    {"KHETA MANOR", -655.3f, -594.7f, 340.5f},
+    {"KHILANA BAZAAR", -2134.6f, -863.6f, 191.1f},
+    {"KYRA TEA TERRACES", -1184.4f, -1838.0f, 236.7f},
+    {"KYRA TEA WEIGH STATION", -1673.0f, -1330.7f, 181.4f},
+    {"KYRAT INTL. AIRPORT", -2387.0f, 936.7f, 400.0f},
+    {"LHUMTSE BARRACKS", 2708.6f, 932.4f, 344.5f},
+    {"NAMBOCHE MONASTERY", 2915.5f, 2138.6f, 549.9f},
+    {"OPEN HEARTS CLINIC", -1256.1f, 1619.5f, 311.5f},
+    {"POKHARI GHARA", 403.8f, 2354.0f, 465.5f},
+    {"PRANIJAGAT SCHOOL", -1621.4f, 1136.3f, 237.8f},
+    {"RAJGAD GULAG", 2991.7f, 2753.3f, 534.0f},
+    {"RATU GADHI", 498.4f, 920.0f, 413.5f},
+    {"ROCHAN BRICK CO. SHIPPING", -1183.0f, -84.8f, 220.2f},
+    {"ROCHAN BRICK CO. STORAGE", -717.1f, 308.2f, 216.7f},
+    {"ROYAL GUARD KENNELS", 921.6f, 1958.1f, 511.6f},
+    {"ROYAL RAKSI BREWERY", 413.2f, 223.5f, 376.0f},
+    {"SAHI JILE CHECKPOINT", 1568.5f, 2518.1f, 380.4f},
+    {"SEVEN TREASURES ASHRAM", -804.9f, -1242.7f, 379.5f},
+    {"SHANATH", -676.9f, 983.4f, 262.2f},
+    {"SHANATH BREEDERS", -1322.5f, 616.3f, 182.6f},
+    {"SHANATH TRAINING GROUND", -2570.2f, 306.3f, 341.7f},
+    {"SHIKHARPUR", 1631.8f, 1866.2f, 553.1f},
+    {"TIRTHA", -122.3f, -1431.9f, 410.3f},
+    {"UTKARSH", -250.4f, 2482.1f, 527.8f},
+    {"VARSHAKOT", -11.6f, -810.4f, 443.3f},
+};
+constexpr Place kTowers[] = {  // each named after the nearest place of the list above
+    {"BARNALI'S TEXTILES", -358.4f, 1703.9f, 432.5f},
+    {"BHIRABATA OUTPOST", 469.7f, 2720.4f, 595.1f},
+    {"BORDER OBSERVATION POST", 2655.9f, 1748.3f, 578.7f},
+    {"KEO LOGGING CAMP", -609.9f, 2657.3f, 516.8f},
+    {"KEO PRADHANA MINE", 1577.2f, 1302.7f, 534.5f},
+    {"KHETA MANOR", -602.2f, -224.2f, 421.2f},
+    {"KHILANA BAZAAR", -2400.7f, -679.1f, 325.6f},
+    {"KHILANA BAZAAR 2", -1809.9f, -363.0f, 272.5f},
+    {"KYRA TEA WEIGH STATION", -1256.4f, -1265.5f, 352.2f},
+    {"NAMBOCHE MONASTERY", 2544.1f, 2483.9f, 598.4f},
+    {"PRANIJAGAT SCHOOL", -1562.6f, 1441.9f, 376.5f},
+    {"RATU GADHI", 549.4f, 1240.4f, 465.8f},
+    {"ROCHAN BRICK CO. STORAGE", -417.7f, 548.6f, 346.4f},
+    {"SAHI JILE CHECKPOINT", 1436.0f, 2928.1f, 531.7f},
+    {"SHANATH BREEDERS", -1702.4f, 684.9f, 325.4f},
+    {"SHANATH TRAINING GROUND", -2806.1f, 626.9f, 438.2f},
+    {"TIRTHA", -435.6f, -1826.6f, 545.0f},
+};
+bool g_pause_page = false;  // the page of tiles shown last is the pause menu's
+
+template <size_t N>
+std::vector<OptionChoice> PlaceChoices(const Place (&places)[N]) {
+  std::vector<OptionChoice> choices = {{"STAY HERE", ""}};
+  for (const Place& p : places)
+    choices.push_back({p.name, ""});
+  return choices;
+}
+
 bool IsCredit(const Option& o) { return !*o.key; }
-bool Shown(const Option& o) { return !o.debug || REXCVAR_GET(fc4_debug_menu); }
+bool Shown(const Option& o) { return (!o.debug || REXCVAR_GET(fc4_debug_menu)) && (!o.action || g_pause_page); }
 
 int64_t NowMs() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -88,7 +165,7 @@ std::string KeyOf(const Option& o) {
 }
 
 int Current(const Option& o) {
-  if (IsCredit(o))
+  if (IsCredit(o) || o.action)
     return 0;
   const std::string now = rex::cvar::GetFlagByName(KeyOf(o));
   for (size_t i = 0; i < o.choices.size(); ++i)
@@ -98,7 +175,7 @@ int Current(const Option& o) {
 }
 
 void Choose(const Option& o, uint32_t value) {
-  if (IsCredit(o) || value >= o.choices.size() || int(value) == Current(o))
+  if (IsCredit(o) || o.action || value >= o.choices.size() || int(value) == Current(o))
     return;
   const std::string key = KeyOf(o), raw = o.choices[value].raw;
   if (!rex::cvar::SetFlagByName(key, raw)) {
@@ -118,6 +195,14 @@ bool Changed(uint32_t id, uint32_t value) {
   if (const size_t i = id - kFirstId; i < Options().size())
     Choose(Options()[i], value);
   return true;
+}
+
+// The place a row's value sends the player to, or null.
+const Place* PlaceOf(uint32_t id, uint32_t value) {
+  const size_t i = id - kFirstId;
+  if (id < kFirstId || i >= Options().size() || !Options()[i].action || !value || value >= Options()[i].choices.size())
+    return nullptr;
+  return std::string_view(Options()[i].key) == "teleport_tower" ? &kTowers[value - 1] : &kPlaces[value - 1];
 }
 
 }  // namespace
@@ -209,6 +294,16 @@ const std::vector<Option>& Options() {
        "How far the view turns for a movement when not aiming.", sensitivity, 4},
       {"input_stick_deadzone", "Stick Dead Zone", "Raise it if a stick drifts.",
        {{"DEFAULT", "0"}, {"5 %", "5"}, {"10 %", "10"}, {"15 %", "15"}, {"20 %", "20"}}, 0},
+      // Before the teleports: leaving the page sends every row's value in this order, and a teleport opens the borders.
+      {"fc4_open_borders", "Map Borders",
+       "Open: areas the story has not reached yet can be entered. Teleporting opens the borders by itself.",
+       {{"AS IN STORY", "false"}, {"OPEN", "true"}}, 0},
+      {"teleport_place", "Teleport: Places",
+       "Takes you to an outpost, village or safehouse when you leave this page. Best used while roaming freely: during a "
+       "mission it can break the mission.", PlaceChoices(kPlaces), 0, false, false, true},
+      {"teleport_tower", "Teleport: Bell Towers",
+       "Takes you to the bell tower near that place when you leave this page. Best used while roaming freely.",
+       PlaceChoices(kTowers), 0, false, false, true},
       {"", "Port By",  // (two names: the screen shows no list of one)
        "Far Cry 4 NX, the Nintendo Switch port, by Steammaker212 (Discord: Steam_DuB). Built on reNut Ultimate by "
        "ChanseyIsTheBest, reNut's renderer by masterspike52 and ReXGlue by Tom Clay.",
@@ -238,7 +333,7 @@ void InstallMenuRows() {
     // Nothing of this game to set: it draws to no multisampled target.
     std::erase_if(rows, [](const auto& row) { return row.key.rfind("msaa_level", 0) == 0; });
     for (const Option& o : Options()) {
-      if (IsCredit(o) || !Shown(o) || std::string_view(o.key).back() == '_')
+      if (IsCredit(o) || o.action || !Shown(o) || std::string_view(o.key).back() == '_')
         continue;  // the overlay has a row for each mode
       blur::GameMenuDialog::Setting row;
       row.label = o.name;
@@ -278,6 +373,10 @@ REX_EXTERN(__imp__sub_825746D0);         // vector<wstring>::push_back(this, str
 REX_EXTERN(__imp__sub_829A01F0);         // vector<wstring>(this, vector<wstring>&)
 REX_EXTERN(__imp__sub_8255F9D8);         // vector<wstring>: destroyed
 REX_EXTERN(__imp__sub_82E62A28);         // a row with choices
+REX_EXTERN(__imp__sub_82C00628);         // the locked content's service; sub_82C05178 asks it by name
+REX_EXTERN(__imp__sub_82A933F8);         // the check for "Going out of bounds" (this, seconds)
+REX_EXTERN(__imp__sub_837752F0);         // the local player's entity id (id&): -1 without one
+REX_EXTERN(__imp__sub_83767F28);         // the script function TeleportEntityPos (id&, position&, bool): queues the game's operation
 
 namespace {
 
@@ -392,6 +491,7 @@ REX_HOOK_RAW(sub_82D3A960) {
   const PPCContext at_call = ctx;
   __imp__sub_82D3A960(ctx, base);
   g_our_page = HasOurTile(at_call.r4.u32);
+  fc4::g_pause_page = at_call.r4.u32 == 11;
   if (g_our_page)
     AddTile(at_call, base, at_call.r3.u32);
 }
@@ -453,7 +553,75 @@ REX_HOOK_RAW(sub_82FECC98) {
       call.AddRow(fc4::kFirstId + uint32_t(i), fc4::Options()[i], defaults);
 }
 
+namespace {
+void Teleport(const PPCContext& ctx, uint8_t* base, const fc4::Place& place) {
+  GuestCall call(ctx, base);
+  uint32_t* id = call.Word(GuestCall::kTile);
+  id[0] = id[1] = 0xFFFFFFFFu;
+  call.c.r3.u64 = call.At(GuestCall::kTile);
+  __imp__sub_837752F0(call.c, base);
+  if (id[0] == 0xFFFFFFFFu && id[1] == 0xFFFFFFFFu) {
+    REXLOG_WARN("teleport: no player to move");
+    return;
+  }
+  uint32_t* to = call.Word(GuestCall::kTile + 16);
+  const float at[3] = {place.x, place.y, place.z + 0.5f};
+  for (int i = 0; i < 3; ++i)
+    to[i] = __builtin_bswap32(std::bit_cast<uint32_t>(at[i]));
+  call.c.r3.u64 = call.At(GuestCall::kTile);
+  call.c.r4.u64 = call.At(GuestCall::kTile + 16);
+  call.c.r5.u64 = 1;
+  if (!REXCVAR_GET(fc4_open_borders) && rex::cvar::SetFlagByName("fc4_open_borders", "true"))
+    blur::SaveSetting("fc4_open_borders", "true");  // a save made there must not start in the fade to black
+  __imp__sub_83767F28(call.c, base);
+  REXLOG_WARN("teleport: to {} ({:.1f} {:.1f} {:.1f})", place.name, at[0], at[1], at[2]);
+  fc4::Note("Teleporting...");
+}
+}  // namespace
+
+namespace {
+// The locked content's list: 12 bytes an entry, the name (a string) at 4 and the flag at 8; [service + 0x40] the entries,
+// [service + 0x44] >> 14 how many.
+void LogLocked(const PPCContext& ctx, uint8_t* base) {
+  static uint32_t last = 0;
+  GuestCall call(ctx, base);
+  __imp__sub_82C00628(call.c, base);
+  const uint32_t service = call.c.r3.u32;
+  if (!service)
+    return;
+  auto word = [base](uint32_t at) { return __builtin_bswap32(*rex::memory::GuestPtr<uint32_t*>(base, at)); };
+  const uint32_t entries = word(service + 0x40), count = word(service + 0x44) >> 14;
+  if (!entries || count > 4096)
+    return;
+  uint32_t state = count;
+  for (uint32_t i = 0; i < count; ++i)
+    state += *rex::memory::GuestPtr<uint8_t*>(base, entries + i * 12 + 8) ? 65536 : 0;
+  if (state == last)
+    return;
+  last = state;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t entry = entries + i * 12, name = word(entry + 4);  // references, length, (room,) the characters
+    const char* text = name ? rex::memory::GuestPtr<const char*>(base, name + 8) : "?";
+    if (name && !(text[0] >= ' ' && text[0] < 127 && text[1] >= ' '))
+      text += 4;
+    REXLOG_WARN("[locked] {} of {}: {:.80s} {}", i + 1, count, text,
+                *rex::memory::GuestPtr<uint8_t*>(base, entry + 8) ? "open" : "locked");
+  }
+}
+}  // namespace
+
+// Each frame: is the player where the story does not allow them yet? A warning, a countdown, a fade to black and a walk back,
+// which never ends after a teleport.
+REX_HOOK_RAW(sub_82A933F8) {
+  if (!REXCVAR_GET(fc4_open_borders))
+    __imp__sub_82A933F8(ctx, base);
+}
+
 REX_HOOK_RAW(sub_82FCB5E8) {
+  if (const fc4::Place* place = fc4::PlaceOf(ctx.r4.u32, ctx.r5.u32)) {
+    Teleport(ctx, base, *place);
+    return;
+  }
   if (!fc4::Changed(ctx.r4.u32, ctx.r5.u32))
     __imp__sub_82FCB5E8(ctx, base);
 }
@@ -474,6 +642,8 @@ uint32_t LoadPointer(uint8_t* base, uint32_t at) {
 // frame), the renderer's own copy at [renderer + 16] (+ 1776 the "Shadow" part, + 0x54 MinProjectedRatio, 0.02).
 REX_HOOK_RAW(sub_828EB408) {
   fc4::ApplyClocks();
+  if (REXCVAR_GET(fc4_diag_locked)) [[unlikely]]
+    LogLocked(ctx, base);
   static bool small_shadows = true;
   if (const bool want = REXCVAR_GET(fc4_small_shadows); want != small_shadows) {
     if (const uint32_t config = LoadPointer(base, ctx.r3.u32 + 16)) {

@@ -16722,6 +16722,13 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   const bool tile_first = !s->depth && TileHandOverOn() && src.x1 == 0 && src.y1 == 0 &&
                           src.y2 == int32_t(s->height) && src.x2 > 0 && src.x2 < int32_t(s->width) && dest_x == 0 &&
                           dest_y == 0 && d->pair_proven == src.x2;  // fc4-nx (2026-12-23): NoteTilesLocked
+  if (!s->depth && !tile_first && TileHandOverOn() && src.x1 == 0 && src.y1 == 0 && src.y2 == int32_t(s->height) &&
+      src.x2 > 0 && src.x2 < int32_t(s->width) && dest_x == 0 && dest_y == 0) {
+    static uint64_t alone = 0;  // left columns that are no tile (NoteTilesLocked), or a pair's first time
+    if (++alone <= 8 || (alone & (alone - 1)) == 0)
+      RGPU_INFO("[renut] left columns copied, not handed over: {} so far, now 0-{} of {}x{} (host format {})", alone,
+                src.x2, s->width, s->height, u32(s->format));
+  }
   const bool kind_on = s->depth ? banjo::renut_gpu::DepthHandOverOn() && !words
                                 : banjo::renut_gpu::ColorHandOverOn() &&
                                       (!banjo::renut_gpu::SmaaOn() ||  // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa)
@@ -16784,7 +16791,8 @@ bool TakeImageLocked(HostTexture &d, HostSurface &s) {
     RetireDepthImageLocked(*d.held);
     d.held.reset();
   }
-  if (!d.held) {
+  const bool fresh = !d.held;
+  if (fresh) {
     auto image = std::make_shared<DepthImage>();
     if (!MakeDepthImageLocked(s, *image))
       return false;
@@ -16795,6 +16803,8 @@ bool TakeImageLocked(HostTexture &d, HostSurface &s) {
               d.guest_va, s.depth ? "depth" : "colour", s.guest_va, s.width, s.height, s.generation, s.writes, d.tile_x2);
   UnhandLocked(d);
   SwapDepthImageLocked(s, *d.held);
+  if (fresh)
+    ClearNewColourLocked(s);  // fc4-nx (2026-12-23): what the memory held showed where the game draws nothing
   d.held_current = true;
   ++g_texture_epoch;
   BumpTextureBindings(d);  // banjo-nx (2026-10-27)
