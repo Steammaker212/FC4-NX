@@ -40,7 +40,7 @@ Dunia 2 (Ubisoft Montreal). Data in `.dat` archives indexed by `.fat` files.
   `KeQueryPerformanceFrequency`, or a fixed step per frame or per vblank), and whether uncapping changes game speed.
   Renut's dynamic resolution (`banjo_renut_dynamic_steps`, by GPU time) is the tool for holding the floor on the GPU
   side.
-- Testing: the user's Ryubing (canary 1.3.272, `C:\Users\Saif Khan\Documents\Emulation\Emulator's\ryujinx-canary-1.3.272-win_x64\publish\Ryujinx.exe`,
+- Testing: the user's Ryubing (canary 1.3.272, `%USERPROFILE%\Documents\Emulation\Emulator's\ryujinx-canary-1.3.272-win_x64\publish\Ryujinx.exe`,
   keys and firmware in `%APPDATA%\Ryujinx`). This port gets its own data folder (system, keys, firmware copied; not
   the user's sdcard), started with `-r <folder>`. Console: the user's Atmosphere Switch.
 - Git: local commits as the work goes; the user pushes.

@@ -7,7 +7,7 @@
 #   powershell -File tools/fc4_run_eden.ps1 -Seconds 300 -Name eden1 [-Toml out/emu_test.toml] [-Visible]
 param([int]$Seconds = 240, [string]$Name = "eden", [string]$Toml = "", [switch]$Visible)
 $root = Split-Path -Parent $PSScriptRoot
-$eden = "C:\Users\Saif Khan\Documents\Emulation\Emulator's\Eden\eden.exe"
+$eden = "$env:USERPROFILE\Documents\Emulation\Emulator's\Eden\eden.exe"
 $data = Join-Path $env:APPDATA "Eden"
 $sdRoot = Join-Path $data "sdmc"
 $sd = Join-Path $sdRoot "switch\fc4-nx"

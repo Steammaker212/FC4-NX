@@ -7,7 +7,7 @@
 #   powershell -File tools/fc4_run_ryujinx.ps1 -Seconds 300 -Name emu1 [-Toml out/emu_test.toml] [-Visible]
 param([int]$Seconds = 240, [string]$Name = "emu", [string]$Toml = "", [switch]$Visible, [double]$MinCommitGB = 12)
 $root = Split-Path -Parent $PSScriptRoot
-$ryu = "C:\Users\Saif Khan\Documents\Emulation\Emulator's\ryujinx-canary-1.3.272-win_x64\publish\Ryujinx.exe"
+$ryu = "$env:USERPROFILE\Documents\Emulation\Emulator's\ryujinx-canary-1.3.272-win_x64\publish\Ryujinx.exe"
 $data = (Resolve-Path (Join-Path $root "..\ryu-data\fc4")).Path
 $sd = Join-Path $data "sdcard\switch\fc4-nx"
 $nro = Join-Path $sd "fc4-nx.nro"
