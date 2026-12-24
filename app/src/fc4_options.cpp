@@ -48,8 +48,9 @@ REXCVAR_DEFINE_BOOL(fc4_open_borders, false, "FC4/Game",
                     "A teleport switches it on: in such an area the game would fade to black and never come back");
 
 REXCVAR_DEFINE_BOOL(fc4_uplay_rewards, true, "FC4/Game",
-                    "The rewards Ubisoft gave for playing (its server had to say so) are open: a paint for the C2-15, the MP3 "
-                    "and the theme");
+                    "The rewards for Uplay Units, which players earned by playing (Ubisoft's server had to say so), are open: "
+                    "the A.J.M. 9 pistol, the painted elephants, the multiplayer skill Fast Learner, and the three outside "
+                    "the game (C215 painting, theme, MP3). Paid content stays as it is");
 REXCVAR_DEFINE_BOOL(fc4_diag_locked, false, "FC4/Debug",
                     "The game's list of locked content, with what is open, in the log each time it changes");
 
@@ -608,7 +609,13 @@ void LockedContent(const PPCContext& ctx, uint8_t* base) {
     for (uint32_t i = 0; i < count; ++i) {
       uint8_t* open = rex::memory::GuestPtr<uint8_t*>(base, entries + i * 12 + 8);
       const char* text = text_of(entries + i * 12);
-      if (!*open && (!std::strncmp(text, "UPlay_", 6) || !std::strncmp(text, "Uplay_", 6))) {
+      // By the game's own texts these cost Uplay Units (30, 20); the list's other names are paid content.
+      static constexpr std::string_view kRewards[] = {"AJM9_BlooddragonGun", "Painted_Pachyderms",
+                                                      "PVP_XPAccelerator_Skill", "UPlay_C215Painting",
+                                                      "UPlay_Theme", "Uplay_ExcluMP3"};
+      if (!*open && std::any_of(std::begin(kRewards), std::end(kRewards), [text](std::string_view name) {
+            return !std::strncmp(text, name.data(), name.size()) && (text[name.size()] == 0 || text[name.size()] < 33);
+          })) {
         *open = 1;
         REXLOG_INFO("rewards: {:.60s} opened", text);
       }
