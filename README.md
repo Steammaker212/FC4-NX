@@ -56,7 +56,10 @@ D3D12).
 
 ## How to install (Switch)
 
-1. Open **[the installer](https://steammaker212.github.io/fc4-nx-installer/)** on a computer.
+**There is no download yet.** The installer is not public; until it is, [build the port yourself](docs/building.md) from
+your own disc. This is how the installer will work:
+
+1. Open the installer on a computer.
 2. Choose your own disc image (a plain `.iso`, about 7.3 GB) or a folder you extracted the disc into, and press
    **Create fc4-nx.zip**. It runs in your browser: the game never leaves your computer. It takes several minutes (it
    makes the 6,523 shaders of the Switch renderer from your disc).
@@ -70,7 +73,7 @@ card (`deko3d_shaders.bin`) for the next sessions.
 **Updating:** **Create fc4-nx-update.zip** gives only the NRO and the shaders; extract it over the folder. Your settings
 (`katamari.toml`) and game files are kept.
 
-The release holds only `fc4-nx.nro.locked`: the NRO encrypted with a key made from the game's `game.xex`. The installer
+A release will hold only `fc4-nx.nro.locked`: the NRO encrypted with a key made from the game's `game.xex`. The installer
 unlocks it with your disc; it is of no use without the game.
 
 On the SD card:
