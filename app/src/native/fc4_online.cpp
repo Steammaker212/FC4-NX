@@ -12,7 +12,6 @@
 #include <rex/cvar.h>
 #include <rex/hook.h>
 #include <rex/logging.h>
-#include <rex/ppc/func.h>
 #include <rex/system/xmemory.h>
 
 #include "fc4_options.h"
@@ -26,6 +25,9 @@ REXCVAR_DEFINE_BOOL(fc4_diag_online, false, "FC4/Debug",
 REX_EXTERN(__imp__sub_829A5738);  // the sign-in: an event for its two parts, the web service and then the game server
 REX_EXTERN(__imp__sub_82945458);  // an operation ends (it, its result: 0 is success)
 REX_EXTERN(__imp__sub_829B29B8);  // the connection to Ubisoft's game server; 0 without one
+REX_EXTERN(__imp__sub_834DD658);  // the "VIP" service's three requests: 0 when sent, 1 when not
+REX_EXTERN(__imp__sub_834DD728);
+REX_EXTERN(__imp__sub_834DD7A0);
 REX_EXTERN(__imp__sub_83D24310);  // a request's protocol goes into the connection's list (the list, the protocol)
 REX_EXTERN(__imp__sub_82C29270);  // a player's login goes on to another state (the logins, the player, the state)
 REX_EXTERN(__imp__sub_8294E448);  // an operation's update, once a frame while it runs
@@ -37,6 +39,13 @@ uint32_t Load(uint8_t* base, uint32_t at) {
 }
 void Store(uint8_t* base, uint32_t at, uint32_t value) {
   *rex::memory::GuestPtr<uint32_t*>(base, at) = __builtin_bswap32(value);
+}
+
+// Whether there is a connection to Ubisoft's game server.
+bool Connected(const PPCContext& ctx, uint8_t* base) {
+  PPCContext c = ctx;
+  __imp__sub_829B29B8(c, base);
+  return c.r3.u32 != 0;
 }
 
 // Logs a step (an object with a class) when it first runs, when its state changes, and every 5 s it goes on.
@@ -109,21 +118,34 @@ REX_HOOK_RAW(sub_829A5738) {
   }
 }
 
-// The requests that follow a sign-in (tips, friends, ...) reach for the connection the sign-in made: without one the game read
-// the list's address from guest address 8 and hung or crashed. The protocol is let go, as the game does with one that is in
-// the list already; the request then finds no connection and fails, as it does when the server is away.
+// The requests that follow a sign-in reach for the connection the sign-in made. Without one the game's own functions go on
+// with address 0 and its low memory: they read a list's address there, and hung or crashed as the bytes there were. The
+// three requests of the "VIP" service (made after every sign-in) fail at once instead, with the result they have for a
+// server that does not take them.
+REX_HOOK_RAW(sub_834DD658) {
+  if (Connected(ctx, base))
+    __imp__sub_834DD658(ctx, base);
+  else
+    ctx.r3.u64 = 1;
+}
+REX_HOOK_RAW(sub_834DD728) {
+  if (Connected(ctx, base))
+    __imp__sub_834DD728(ctx, base);
+  else
+    ctx.r3.u64 = 1;
+}
+REX_HOOK_RAW(sub_834DD7A0) {
+  if (Connected(ctx, base))
+    __imp__sub_834DD7A0(ctx, base);
+  else
+    ctx.r3.u64 = 1;
+}
+
+// And for any other request: no connection, no list to put the protocol in. (r4, the protocol, comes from the connection's
+// memory too: none was made.)
 REX_HOOK_RAW(sub_83D24310) {
-  PPCContext c = ctx;
-  __imp__sub_829B29B8(c, base);
-  if (c.r3.u32) {
+  if (Connected(ctx, base))
     __imp__sub_83D24310(ctx, base);
-    return;
-  }
-  c = ctx;
-  c.r3.u64 = ctx.r4.u32;
-  c.r4.u64 = 1;  // and its memory
-  rex::runtime::ResolveIndirectFunction(Load(base, Load(base, ctx.r4.u32)))(c, base);
-  ctx.r3.u64 = 1;
 }
 
 REX_HOOK_RAW(sub_82945458) {

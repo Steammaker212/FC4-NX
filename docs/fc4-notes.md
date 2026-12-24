@@ -2155,3 +2155,19 @@ In-run A/B at stock (3-4 s a side); each has an off switch and falls back to the
 - **Menu tiles**: sub_82D11BD0 always hides the types 16, 19, 73 and 75. The texts have an "Offline Co-op" entry.
 - **Online**: Storm (the network library) has a LAN manager (broadcast discovery, ports LanClientBroadcastPort and
   LanHostBroadcastPort) and the session has IsOfflineCoopSession; nothing of it was tried yet.
+
+## Co-op without a server (planned, 2026-12-24)
+
+State: with `xam_live_direct` and `guest_network` (both off by default) the game signs in, makes a session and reached
+LoggedInRdy once; most starts hung or crashed just after the sign-in, in requests that need Ubisoft's connection. The three
+"VIP" requests now fail at once (native/fc4_online.cpp), not tried on the console yet. No second player has joined yet.
+
+- Sign-in states: sub_82C29270 sets them, sub_82C335D0 moves them on. The connection: sub_829B29B8, 0 without one. 321
+  protocol functions then take a lock at guest address 0x60 (sub_82968598; the main thread waited there for ever).
+- Direct join, way 1: the session settings' SearchIpAddress takes an address as text (port 9000 by default); read in
+  sub_82FBEE60, searched in sub_82FAC2F0, with CSessionSearchIPOperation (table 8206D3A0). SearchPeerGuid may be needed.
+- Way 2: an accepted Live invite. CGameInviteProvider_Live, XMessageGameInviteGetAcceptedInfo (0x00058023: fails here) and
+  the notification 0x02000002. The session id's 8 bytes are ours to choose: the host's address and port can be the id.
+- Next: a stable sign-in, Continue (Online), Host or Join with a code, a second player in Ryubing on the LAN, then the
+  internet (the host's router has to let the friend in; the code shows the host's address).
+- `fc4_diag_online` logs the steps and, after 5 s without a frame, where every thread waits.
