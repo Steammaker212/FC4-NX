@@ -56,13 +56,15 @@ D3D12).
 
 ## How to install (Switch)
 
-**There is no download yet.** The installer is not public; until it is, [build the port yourself](docs/building.md) from
-your own disc. This is how the installer will work:
+**Installer: https://steammaker212.github.io/fc4-nx-installer/** (v0.1.0, an early test version: please report problems in
+the [issues](https://github.com/Steammaker212/FC4-NX/issues)). It needs your own disc; you can also
+[build the port yourself](docs/building.md).
 
-1. Open the installer on a computer.
-2. Choose your own disc image (a plain `.iso`, about 7.3 GB) or a folder you extracted the disc into, and press
-   **Create fc4-nx.zip**. It runs in your browser: the game never leaves your computer. It takes several minutes (it
-   makes the 6,523 shaders of the Switch renderer from your disc).
+1. Open the installer in Chrome or Edge on a computer.
+2. Choose your own disc image (a plain `.iso`, about 7.3 GB) or a folder you extracted the disc into, tick the voice
+   languages you want and press **Create fc4-nx.zip**. It runs in your browser: the game never leaves your computer. It
+   takes 10 to 30 minutes (it makes the 6,523 shaders of the Switch renderer from your disc). About 5.5 GB with English
+   voices only.
 3. Extract `fc4-nx.zip` into `sdmc:/switch/` on an exFAT SD card (the game has files over 2 GB).
 4. Start `fc4-nx.nro` in title takeover (hold **R** while launching an installed game) or from a forwarder with full
    memory. The album applet does not give the game enough memory.
@@ -73,7 +75,7 @@ card (`deko3d_shaders.bin`) for the next sessions.
 **Updating:** **Create fc4-nx-update.zip** gives only the NRO and the shaders; extract it over the folder. Your settings
 (`katamari.toml`) and game files are kept.
 
-A release will hold only `fc4-nx.nro.locked`: the NRO encrypted with a key made from the game's `game.xex`. The installer
+A release holds only `fc4-nx.nro.locked`: the NRO encrypted with a key made from the game's `game.xex`. The installer
 unlocks it with your disc; it is of no use without the game.
 
 On the SD card:
@@ -85,7 +87,7 @@ sdmc:/switch/fc4-nx/
   deko3d_glsl.bin       the game's shaders, made from your disc
   game_root/            the game files, as the console's installer lays them out
   katamari.toml         your settings (written at the first start)
-  deko3d_shaders.bin    compiled shaders (written while you play)
+  deko3d_shaders.bin    compiled shaders (the installer prepares many, the rest are added while you play)
 ```
 
 ## Settings
