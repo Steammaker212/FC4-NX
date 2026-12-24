@@ -2189,3 +2189,18 @@ LoggedInRdy once; most starts hung or crashed just after the sign-in, in request
   against 45-52. Cause not known. To check first: the runs had none of the prebuilt variants (text hashes differ), so draws may still
   have used the generic pipelines while uam worked; measure again with the page's variants prebuilt (out/swarm/bin/mkcache.py,
   out/shader_work/chain_page). Not to be released before that is settled.
+
+## A smaller install (2026-12-24)
+
+- **Voices**: at its start the game tells its edition by sound_mexican/german/russian.dat (sub_8241FD48) and takes every voice
+  of that edition as present. `app/src/native/fc4_voices.cpp`: a voice without its sound archive is not offered; the texts
+  stay, the voices are English. The installer leaves an empty sound_mexican.dat for the check. About 0.35 GB a language.
+- **Doubles**: 58,439 files of worlds/multicommon (525 MB) are in worlds/fcc_main too, same name, same bytes (all compared).
+  Every open archive is asked in turn until one has the name (sub_8245BDC0, sub_8245B4B8 for one archive), so the installer
+  leaves multicommon's copies out. Single-player does read multicommon: it cannot go as a whole.
+- fcc_main.fat has 55 sub-indexes after its main entries (a count, then 20-byte entries, 142,298 in all; 8 bytes before the
+  first): `tools/fc4_dunia_fat.py` reads only the main index. Without them 796 MB of the .dat look unused; they are not.
+- What else could shrink: sound.dat and the voices (XMA inside, 1.9 GB with English) to Opus, the Bink movies (about 0.4 GB) to
+  H.265. The worlds are LZMA already.
+- `masseffect_io_warning_ms = -1` logs every read. Ryubing 1.3.272 now overflows its own stack about when the title should
+  come (KThread.GetThreadName), with the full game too.

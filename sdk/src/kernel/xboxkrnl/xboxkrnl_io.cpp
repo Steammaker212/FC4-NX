@@ -72,7 +72,8 @@ extern "C" void RexBootMark(const char* stage);  // prototype-nx: ui/windowed_ap
  * A monotonic clock read per call is a few nanoseconds next to a trip to the SD. It is on.
  */
 REXCVAR_DEFINE_INT32(masseffect_io_warning_ms, 8, "Filesystem",
-                     "Logs a warning for every open or read that takes more than this many ms (0 = never).");
+                     "Logs a warning for every open or read that takes more than this many ms (0 = never). "
+                     "Negative (fc4-nx): every read is logged.");
 REXCVAR_DEFINE_INT32(masseffect_io_us_per_kb, 0, "Filesystem",
                      "Diagnostic (Mac): every NtReadFile sleeps this many microseconds per KiB read after the read, to "
                      "emulate the Switch SD card (~100 = 13 ms per 128 KiB); 0 = off.");
@@ -439,6 +440,8 @@ inline void NoteRead(uint64_t us, uint32_t bytes, const std::string_view path,
   const bool reread = NoteRange(path, displacement, bytes);
 
   const int32_t warning_ms = REXCVAR_GET(masseffect_io_warning_ms);
+  if (warning_ms < 0)
+    REXKRNL_INFO("[io] read {} bytes of '{}' at {}", bytes, path, displacement);
   if (warning_ms > 0 && us >= static_cast<uint64_t>(warning_ms) * 1000ull &&
       g_io_warnings.fetch_add(1, std::memory_order_relaxed) < 300) {
     // The offset is included. Without it a sequential sweep cannot be told apart from a reread.
