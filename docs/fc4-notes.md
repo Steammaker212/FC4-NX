@@ -2083,3 +2083,29 @@ In-run A/B at stock (3-4 s a side); each has an off switch and falls back to the
 - __wrap_svcArbitrateLock (sdk/src/ui/switch_perf.cpp, from n31): the first refusal is written to rex_crash.log with the owner,
   whether that thread exists, what the lock holds and the result. Two more loads of the mission's save (n31, n34) were clean.
 - tools for it: out/swarm/bin/atmo.py REPORT ELF lists every thread of an Atmosphere report by name.
+
+## The evening's build and the cutscene lights (2026-12-23)
+- **Fast build v16 (85c38c68) against v15 (6af89d74)**, stock clocks, one run each, 10 s lines of two views: village 20.8 -> 22.4
+  and 21.6 -> 24.4 fps (GPU 47.9 -> 42.9, 45.9 -> 40.5 ms), mission 19.7 -> 22.1 and 19.3 -> 20.4 (GPU 50.7 -> 43.3, 51.7 -> 48.8).
+- **FSR (banjo_renut_upscale_filter = 3) costs nothing at 720 lines**: 22.3 / 24.6 fps with it, 22.4 / 24.4 without.
+- **fc4.log holds several runs**: the last lines of a copy fetched while the game runs can be the run before. Read by time.
+- **Cutscene cost**: arrival 63 ms of GPU a frame, palace 51-53, play 43-46. The extra is a few lights that filter a shadow map by
+  hand, 25 single samples a pixel (5D002EEE, 79EC361C, 6443F00A: 13-21 ns a pixel; the main light, 9 samples, 6.6-6.9). The maps are
+  sampled by points (fc4_diag_filters_of).
+- **Runs j1, j2, k2, k3 and k4 say nothing about the new lights**: their variants were not in deko3d_shaders.bin. The console took
+  9-14 s to compile each, and drew the generic form (2,400 instructions, not 740) meanwhile. Two different rewrites both came out
+  43 % slower in the palace, which gave it away. k1 (the original text as a file) equals the package. Any new shader text: build
+  its variants on the PC first (tools/fc4_forms.py --cache), and read "uam N compiles" in the log before believing a number.
+- **Two rewrites, not measured yet, in no build**: tools/fc4_shadowsum_pass.py (four samples a fetch, summed as they arrive; the
+  palace light 84 -> 72 registers) and tools/fc4_shadowskip_pass.py (no samples where the shadow cannot change the pixel; 612
+  effects). Both only where the sum is proven. tools/difftest/gather_variants.py against the package's text: 124 and 120 drawn
+  effects, none different beyond rounding; copies broken on purpose were caught.
+- **3,974 of the package's 5,262 pixel shaders were never through pass_fetchconv**, 390 of them drawn so far. They take 0.2-0.7 ms a
+  frame in the measured scenes; converted, their instructions fall to about 44 %. Small, but exact and for the whole game.
+- **Copies left** (mission, 8.3 ms): 640x352 f10 0.95, 1280x720 -> 704 rows 0.88 at once and 0.45 after all, 1280x704 f10 0.87.
+- **The natives library** (tools/natives_find.py): 284 matches, 32 sure; one is among the village's 400 busiest functions (0.1 %).
+  Not worth adding for speed. The memory predictor has no rules for FC4, so it does nothing.
+- **Debug page**: seen on the console (both sticks five times; the first three rows). The other three rows and what each switch does
+  are not checked.
+- **Teleport by save**: a copy of the village's save with the mission's position (big-endian at byte 8, little-endian once more
+  further back; no checksum) loaded at the mission's spot, about 290 m away, the world and the weapon there. Far jumps: not tried.
