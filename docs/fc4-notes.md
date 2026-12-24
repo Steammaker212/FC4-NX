@@ -2184,3 +2184,8 @@ LoggedInRdy once; most starts hung or crashed just after the sign-in, in request
   before the passes. Pass onex (constant 926) finds its lines in the page's text and in none of the PC's, so the hot shaders
   have 20.7 % fewer instructions there, weighted by GPU time (58 shaders, 88.9 % of it). 57 of the 58 give the same bits as
   today's; B8ED5CB8 is one of the 26 fetchconv must leave alone. Not measured on the console yet.
+- **The installer's package on the console (i1, i2; 2026-12-24)**: pictures right, but about half as fast as v17 with today's
+  package at the same spots, also in the second run: village GPU 74 ms against 38-43, drive 98-113 against 49-56, avalanche 88-111
+  against 45-52. Cause not known. To check first: the runs had none of the prebuilt variants (text hashes differ), so draws may still
+  have used the generic pipelines while uam worked; measure again with the page's variants prebuilt (out/swarm/bin/mkcache.py,
+  out/shader_work/chain_page). Not to be released before that is settled.
