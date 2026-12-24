@@ -2088,7 +2088,9 @@ In-run A/B at stock (3-4 s a side); each has an off switch and falls back to the
 - **Fast build v16 (85c38c68) against v15 (6af89d74)**, stock clocks, one run each, 10 s lines of two views: village 20.8 -> 22.4
   and 21.6 -> 24.4 fps (GPU 47.9 -> 42.9, 45.9 -> 40.5 ms), mission 19.7 -> 22.1 and 19.3 -> 20.4 (GPU 50.7 -> 43.3, 51.7 -> 48.8).
 - **FSR (banjo_renut_upscale_filter = 3) costs nothing at 720 lines**: 22.3 / 24.6 fps with it, 22.4 / 24.4 without.
-- **fc4.log holds several runs**: the last lines of a copy fetched while the game runs can be the run before. Read by time.
+- **A player's settings write no log**: the Switch defaults have log_level = "off": no fc4.log lines, no rex_profile.log. A copy
+  fetched after such a session is the run before it (read twice as the session's own on 2026-12-23). fc4.log also holds several
+  runs: read by time. "warn" (the debug page's NORMAL) is enough for rex_profile.log (fps, clocks) and for a frame capture.
 - **Cutscene cost**: arrival 63 ms of GPU a frame, palace 51-53, play 43-46. The extra is a few lights that filter a shadow map by
   hand, 25 single samples a pixel (5D002EEE, 79EC361C, 6443F00A: 13-21 ns a pixel; the main light, 9 samples, 6.6-6.9). The maps are
   sampled by points (fc4_diag_filters_of).
@@ -2109,3 +2111,12 @@ In-run A/B at stock (3-4 s a side); each has an off switch and falls back to the
   are not checked.
 - **Teleport by save**: a copy of the village's save with the mission's position (big-endian at byte 8, little-endian once more
   further back; no checksum) loaded at the mission's spot, about 290 m away, the world and the weapon there. Far jumps: not tried.
+
+## Open: a light that ends at a straight vertical line (2026-12-23, the user's clips 21:23 and 21:24, village, v16)
+- A warm light over shaded walls and ground is missing left of a vertical line, over nearly the whole height. Seen on 2026-12-22
+  too (x = 224, the stairs). Measured (out/swarm/bin/vline.py): the line is always on a 16 pixel column, the step across it is the
+  same everywhere (about +20 of 255, red more than blue by 12 to 16); while the camera turns it goes along in steps of 16 (tiles
+  29, 27, 26, 27; 58, 48, 28, 27, 25, 28), and with the camera still it stays for at least 5 s.
+- So whole columns of the light's tiles are missing, in a still picture as well: not the late depth grid (it would catch up in 3
+  frames). A guess, not shown: the left bound of the light's rectangle in tiles, which the CPU works out. Next: a frame
+  capture (fc4_diag_capture) with the line in view, from the village's save, and that draw's tiles.
