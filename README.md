@@ -56,7 +56,7 @@ D3D12).
 
 ## How to install (Switch)
 
-**Installer: https://steammaker212.github.io/fc4-nx-installer/** (v0.1.0, an early test version: please report problems in
+**Installer: https://steammaker212.github.io/fc4-nx-installer/** (v0.1.1, an early test version: please report problems in
 the [issues](https://github.com/Steammaker212/FC4-NX/issues)). It needs your own disc; you can also
 [build the port yourself](docs/building.md).
 
@@ -126,7 +126,7 @@ game. Everything is saved in `katamari.toml`.
 - **Teleport**, in the pause menu's FAR CRY 4 NX page: 34 outposts, villages and safehouses, and 17 bell towers. Use it
   while you roam freely; during a mission it can break the mission. It opens the map's borders (**Map Borders** sets them
   back), as the story otherwise sends you out of areas it has not reached.
-- **Uplay rewards** (from v0.1.1, which is not out yet; not checked in the game so far): players bought these with Uplay Units, which they earned by playing. The port has no
+- **Uplay rewards** (since v0.1.1; not checked in the game yet): players bought these with Uplay Units, which they earned by playing. The port has no
   connection to Ubisoft's servers, so it unlocks them itself:
   - the **A.J.M. 9** pistol, at the trading posts once you have reached Banapur
   - the **painted elephants**: about half of Kyrat's elephants wear festive colours
