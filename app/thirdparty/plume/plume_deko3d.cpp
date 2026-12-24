@@ -736,6 +736,28 @@ namespace plume {
         view->texture = this;
         view->desc = viewDesc;
         dkImageViewDefaults(&view->view, &image);
+        if (viewDesc.firstRows && viewDesc.firstRows < desc.height) {  // fc4-nx (2026-12-23)
+            // Both heights take tiles of 16 GOBs (128 rows): from 88 rows on (tileSizeFix). The rows lie the same then.
+            if (type != DkImageType_2D || desc.mipLevels > 1 || viewDesc.firstRows < 128 || isCompressedFormat(format) ||
+                !alloc.block)
+                return nullptr;
+            DkImageLayoutMaker m;
+            dkImageLayoutMakerDefaults(&m, device->dk);
+            m.type = type;
+            m.format = format;
+            m.dimensions[0] = desc.width;
+            m.dimensions[1] = viewDesc.firstRows;
+            m.dimensions[2] = 0;
+            m.mipLevels = 1;
+            m.flags = DkImageFlags_UsageRender | (compressed ? DkImageFlags_HwCompression : 0) |
+                      (canUse2DEngine(format) ? DkImageFlags_Usage2DEngine : 0);
+            DkImageLayout lower;
+            dkImageLayoutInitialize(&lower, &m);
+            if (dkImageLayoutGetSize(&lower) > dkImageLayoutGetSize(&layout))
+                return nullptr;
+            dkImageInitialize(&view->firstRows, &lower, alloc.block, alloc.offset);
+            dkImageViewDefaults(&view->view, &view->firstRows);
+        }
         // A different format of the same size (sRGB, typeless, integer views). A depth image keeps its own: deko3d
         // samples depth formats as depth (the red channel), which is what Renut's R32 views of depth read.
         if (viewDesc.format != RenderFormat::UNKNOWN && !isDepthFormat(format)) {

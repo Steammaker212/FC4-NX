@@ -169,6 +169,11 @@ struct HostTexture {
   int32_t tile_x2 = 0;
   HostSurface *tile_from = nullptr;
   uint64_t tile_generation = 0, tile_writes = 0;
+  // fc4-nx (2026-12-23): whether left columns resolved into this really are the first of two tiles (NoteTilesLocked): the
+  // last such resolve, still without its other half (pair_x2, 0: none), and the columns of the last complete pair.
+  int32_t pair_x2 = 0, pair_proven = 0;
+  const HostSurface *pair_from = nullptr;
+  uint64_t pair_generation = 0, pair_writes = 0;
   std::unique_ptr<HostTexture> restore_depth;
   uint64_t restore_depth_sig = 0;
   plume::RenderSampleCounts restore_depth_samples = plume::RenderSampleCount::COUNT_1;
@@ -205,6 +210,9 @@ struct HostTexture {
   bool held_current = false;
   // kameo-nx (2026-11-03, banjo_deko3d_color_handover): the resolve left in that image is a colour resolve.
   bool handed_color = false;
+  // fc4-nx (2026-12-23, fc4_part_take): that image is higher than this texture, which is its first rows: its target's height
+  // (guest). 0: the same height.
+  uint32_t part_of = 0;
 };
 
 struct TextureBinding {

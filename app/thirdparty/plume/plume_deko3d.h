@@ -189,6 +189,7 @@ namespace plume {
 
     struct Deko3DTextureView : RenderTextureView {
         const Deko3DTexture *texture = nullptr;
+        DkImage firstRows{};  // fc4-nx (2026-12-23): RenderTextureViewDesc::firstRows, the same memory as a lower image
         DkImageView view{};
         RenderTextureViewDesc desc;
         // renut-ultimate (2026-11-10, Deko3DOptions::descriptorCache): the view's sampled image descriptor, made at its

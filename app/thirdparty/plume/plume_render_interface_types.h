@@ -1074,6 +1074,9 @@ namespace plume {
         uint32_t mipSlice = 0;
         uint32_t arraySize = UINT32_MAX;
         uint32_t arrayIndex = 0;
+        // fc4-nx (2026-12-23, deko3d only): the view is the texture's first rows, as if it were that high (0: all of it). A 2D
+        // texture of one level and layer; no view when its tiles would lie otherwise.
+        uint32_t firstRows = 0;
         RenderComponentMapping componentMapping;
 
         RenderTextureViewDesc() = default;

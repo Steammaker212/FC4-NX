@@ -547,6 +547,13 @@ REXCVAR_DEFINE_BOOL(vivapinata_shader_earlykill, true, "Banjo/Enhancements",
                     "the test last, as before")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+// fc4-nx (2026-12-23, diagnostic): two other forms of a pixel shader measured against the first in one run. The text (an
+// override file) picks its form by constant 978; build every variant on the PC first (tools/deko3d_variant_cache.py), or the
+// console draws the generic ones while it compiles, and that is what gets measured.
+REXCVAR_DEFINE_STRING(fc4_diag_forms_of, "", "Banjo/Diagnostics",
+                      "fc4-nx (2026-12-23): pixel shader hashes, by commas, whose text has constant 978: 1 in the off half of A/B "
+                      "246, 2 in that of A/B 248, else 0");
+
 REXCVAR_DECLARE(bool, banjo_renut_neon_compare);  // banjo-nx (2026-10-20, from sa2-nx): backend/queued.cpp
 REXCVAR_DECLARE(std::string, banjo_renut_diag_show_texture);  // fc4-nx (2026-11-10): backend/present.cpp
 REXCVAR_DECLARE(int32_t, banjo_renut_diag_show_texture_after_s);  // fc4-nx (2026-11-10): backend/present.cpp
@@ -8084,6 +8091,20 @@ static_assert(sizeof(SasrtSpecWords::w) == sizeof(PipelineKey::sasrt_words));
     static const bool earlykill_on = REXCVAR_GET(vivapinata_shader_earlykill);
     if (earlykill_on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 152)
       s.w[7] |= 0x400u;
+    // fc4-nx (2026-12-23, A/B 246 and 248, diagnostic): [7] bits 11-12, constant 978 of the listed test texts.
+    static const std::string forms_of = REXCVAR_GET(fc4_diag_forms_of);
+    if (!forms_of.empty()) [[unlikely]] {
+      const int off = banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed);
+      const u32 form = off == 246 ? 1u : off == 248 ? 2u : 0u;
+      static std::map<uint64_t, bool> listed;  // (under the render lock, as the rest)
+      if (form) {
+        auto [it, fresh] = listed.try_emplace(h, false);
+        if (fresh)
+          it->second = forms_of.find(fmt::format("{:016X}", h)) != std::string::npos;
+        if (it->second)
+          s.w[7] |= form << 11;
+      }
+    }
   }
   if (vs_entry && vs_entry->vertexFetchMemoryMask && sasrt::gpu_round::On(sasrt::gpu_round::kFetchEndianSpec)) {
     for (u32 bits = vs_entry->vertexFetchMemoryMask; bits; bits &= bits - 1) {
@@ -11377,6 +11398,8 @@ void CoverStartLocked(uint64_t key, uint64_t want, bool check) {
   }
 }
 
+extern std::vector<HostTexture *> g_handed;  // below: destinations whose content is a target's current image
+
 // Before a draw into a target that holds a resolve left in its image.
 void CoverDrawLocked(const GuestDevice &device, const DrawCall &call, const Targets &t, const ShaderRecord &vs,
                      const ShaderRecord *ps, const HostVertexLayout &layout, const u32 *shader_strides,
@@ -11410,7 +11433,15 @@ void CoverDrawLocked(const GuestDevice &device, const DrawCall &call, const Targ
   for (u32 i = 0; i < t.color_count; ++i)
     if (blends[i] != 0x00010001u || t.colors[i]->width != t.width || t.colors[i]->height != t.height || t.colors[i]->scale != t.scale)
       return;
-  const uint32_t w = t.scale.Size(t.width), h = t.scale.Size(t.height);
+  const uint32_t w = t.scale.Size(t.width), full = t.scale.Size(t.height);
+  // fc4-nx (2026-12-23, fc4_part_take): of a target whose only resolve left in it took its first rows, those are enough.
+  HostTexture *part = nullptr;
+  if (t.color_count == 1 && t.colors[0]->handed == 1) {
+    for (HostTexture *d : g_handed)
+      if (d->handed_from == t.colors[0] && d->part_of == t.height)
+        part = d;
+  }
+  const uint32_t h = part ? part->alloc_height : full;
   const ViewportState v = ComputeViewport(device, t);
   if (v.screen_space || v.scissor.left > 0 || v.scissor.top > 0 || v.scissor.right < int32_t(w) || v.scissor.bottom < int32_t(h))
     return;
@@ -11467,6 +11498,12 @@ void CoverDrawLocked(const GuestDevice &device, const DrawCall &call, const Targ
   mix(uint64_t(uint32_t(std::lround(v.viewport.y * 256.0f))) << 32 | uint32_t(std::lround(v.viewport.height * 256.0f)));
   if (low[0] > 0.51f || low[1] > 0.51f || high[0] < float(w) - 0.51f || high[1] < float(h) - 0.51f)
     return;
+  if (part && high[1] > float(h) + 0.51f && v.scissor.bottom > int32_t(h)) {
+    static uint32_t logged = 0;
+    if (logged++ < 4)
+      RGPU_INFO("[renut] a draw over a handed picture's {} rows goes on to row {}: its copy is made (fc4_part_take)", h, high[1]);
+    return;
+  }
   CoverReadLocked();
   if (g_cover.size() > 512)
     return;
@@ -11487,6 +11524,19 @@ void CoverDrawLocked(const GuestDevice &device, const DrawCall &call, const Targ
   for (u32 i = 0; i < t.color_count; ++i)
     if (t.colors[i]->handed)
       DepthHandOverBeforeBindLocked(t.colors[i], &whole, 1);
+  if (part && part->held_current && part->held && part->held->texture && State().command_list) {  // fc4-nx (2026-12-23)
+    HostSurface *s = t.colors[0];
+    g_bound.framebuffer = nullptr;
+    TransitionDepthImageLocked(*part->held, plume::RenderTextureLayout::COPY_SOURCE);
+    TransitionSurfaceLocked(s, plume::RenderTextureLayout::COPY_DEST);
+    const plume::RenderBox box(0, int32_t(h), int32_t(w), int32_t(full));
+    State().command_list->copyTextureRegion(plume::RenderTextureCopyLocation::Subresource(s->texture.get(), 0, 0),
+                                            plume::RenderTextureCopyLocation::Subresource(part->held->texture.get(), 0, 0), 0, h, 0,
+                                            &box);
+    static uint64_t given = 0;
+    if (const uint64_t n = ++given; n <= 3 || (n & (n - 1)) == 0)
+      RGPU_INFO("[renut] {} pictures handed on as the first {} of {} rows (fc4_part_take)", n, h, full);
+  }
   g_bound.framebuffer = nullptr;  // (its image is another)
   if (const uint64_t n = ++g_cover_draws[0]; n <= 2 || (n & (n - 1)) == 0)
     RGPU_INFO("[renut] pictures handed on at a draw that covers them: {}; patterns known {} (fc4_cover_take)", n, g_cover_draws[3]);
@@ -13393,6 +13443,69 @@ void CaptureDrawLocked(const GuestDevice &device, const DrawCall &call, const Re
               u32(dev.m_ControlPacket.BlendControl0), u32(dev.m_ControlPacket.DepthControl),
               u32(dev.m_WindowPacket.WindowScissorTL), u32(dev.m_WindowPacket.WindowScissorBR),
               odd ? " NOT FINITE" : "", constants, streams);
+  // A light region's volume (its mask: both faces of a box behind each pixel counted): its place, its indices, its vertices.
+  if (vs && vs->hash == 0x893A623E0074FDCAull) {
+    std::string at, corners, strip;
+    for (u32 c = 64; c < 72; ++c) {
+      const u8 *bytes = (replay && replay->groups && replay->groups[c / 4])
+                            ? replay->groups[c / 4] + (c % 4) * 16
+                            : reinterpret_cast<const u8 *>(&dev.m_Constants.VertexShaderF[c][0]);
+      for (int k = 0; k < 4; ++k) {
+        u32 w;
+        std::memcpy(&w, bytes + k * 4, 4);
+        at += fmt::format("{}{:.7g}", k ? "," : fmt::format(" c{}=", c), std::bit_cast<float>(std::byteswap(w)));
+      }
+    }
+    const u32 w0 = u32(dev.m_Constants.VertexFetch[17].dword[0]), w1 = u32(dev.m_Constants.VertexFetch[17].dword[1]);
+    const u8 *p = (w0 & 3) == 3 && (w0 & ~3u) ? GuestPhysicalPtr<const u8>(w0 & ~3u) : nullptr;
+    for (u32 k = 0; p && k < std::min<u32>(1024, w1 & 0x3FFFFFC); ++k)
+      corners += fmt::format("{:02X}", p[k]);
+    const auto *volume = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
+    const u8 *q = volume ? AddressPtr(volume->Address) : nullptr;
+    for (u32 k = 0; q && call.indexed && !call.up_indices && k < std::min<u32>(call.count, 128); ++k) {
+      u16 index;
+      std::memcpy(&index, q + size_t(call.start_index + k) * 2, 2);
+      strip += fmt::format("{} ", std::byteswap(index));
+    }
+    REXLOG_WARN("[capture] volume of draw {}: base {} mode {:08X};{}; strip {}; vertices {}", g_trace_draws, call.base_vertex,
+                u32(dev.m_ControlPacket.ModeControl), at, strip, corners);
+  }
+  // The game's light pass (sub_838B5C70): runs of 16 pixel tiles in a row, six 16-bit indices each, into a grid of vertices
+  // (x, y in clip space first): which of the 80 x 44 tiles this draw lights, 20 hex digits a row, from the lowest one.
+  const auto *ib = GuestPtr<const d3d::IndexBuffer>(device.U32(d3d::kDeviceOffsetIndexBuffer));
+  if (vs && vs->hash == 0x844A4F9609CF99FAull && call.primitive == 4 && call.indexed && !call.up_indices && ib) {
+    const u32 w0 = u32(dev.m_Constants.VertexFetch[17].dword[0]), w1 = u32(dev.m_Constants.VertexFetch[17].dword[1]);
+    const u8 *p = (w0 & 3) == 3 && (w0 & ~3u) ? GuestPhysicalPtr<const u8>(w0 & ~3u) : nullptr;
+    const u8 *q = AddressPtr(ib->Address);
+    const u32 words = (w1 & 0x3FFFFFF) >> 2;
+    std::array<std::array<u8, 80>, 44> lit{};
+    for (u32 i = 0; p && q && i + 5 < call.count; i += 6) {
+      float left = 2, right = -2, low = 2;
+      for (u32 j = 0; j < 6; ++j) {
+        u16 index;
+        std::memcpy(&index, q + size_t(call.start_index + i + j) * 2, 2);
+        const u32 at = u32(int32_t(std::byteswap(index)) + call.base_vertex) * 3;  // x, y, 0
+        if (at + 1 >= words)
+          continue;
+        u32 x, y;
+        std::memcpy(&x, p + size_t(at) * 4, 4);
+        std::memcpy(&y, p + size_t(at) * 4 + 4, 4);
+        left = std::min(left, std::bit_cast<float>(std::byteswap(x)));
+        right = std::max(right, std::bit_cast<float>(std::byteswap(x)));
+        low = std::min(low, std::bit_cast<float>(std::byteswap(y)));
+      }
+      const int row = int((low + 1) * 22 + .5f), end = std::min(80, int((right + 1) * 40 + .5f));
+      for (int column = std::max(0, int((left + 1) * 40 + .5f)); row >= 0 && row < 44 && column < end; ++column)
+        lit[size_t(row)][size_t(column)] = 1;
+    }
+    std::string map;
+    for (const auto &row : lit) {
+      for (size_t c = 0; c < 80; c += 4)
+        map += "0123456789ABCDEF"[row[c] * 8 + row[c + 1] * 4 + row[c + 2] * 2 + row[c + 3]];
+      map += '/';
+    }
+    REXLOG_WARN("[capture] tiles of draw {}: {}", g_trace_draws, map);
+  }
 }
 
 bool DiagSkipDraw(const GuestDevice &device) {
@@ -13421,6 +13534,18 @@ bool DiagSkipDraw(const GuestDevice &device) {
     return false;
   const ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
   const uint64_t hash = ps ? ps->hash : 0;
+  // fc4-nx (2026-12-23): banjo_renut_diag_skip_ps with banjo_renut_diag_skip_cycle: one of its shaders at a time, then none.
+  if (static const double each = REXCVAR_GET(banjo_renut_diag_skip_cycle); each > 0.0 && !skip.empty()) {
+    static const auto began = std::chrono::steady_clock::now();
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    const size_t at = size_t(t / each) % (skip.size() + 1);
+    static size_t shown = ~size_t(0);
+    if (at != shown) {
+      shown = at;
+      REXLOG_WARN("[skip] {:016X} not drawn ({} of {})", at < skip.size() ? skip[at] : 0, at + 1, skip.size() + 1);
+    }
+    return at < skip.size() && hash == skip[at];
+  }
   if (cycle > 0.0 && !g_water_skip_ps.empty()) {
     static const auto start = std::chrono::steady_clock::now();
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -13690,6 +13815,28 @@ void SasrtNoteExport(uint64_t sig, uint64_t moved_sig, const MemExportStream *ex
   return true;
 }
 
+// fc4-nx (2026-12-23, diagnostic): the filters the game asks for on the textures of listed pixel shaders. The gathered shadow
+// grids (tools/fc4_gather_pass.py) are only the same with point samples.
+REXCVAR_DEFINE_STRING(fc4_diag_filters_of, "", "Banjo/Diagnostics",
+                      "fc4-nx (2026-12-23): pixel shader hashes, by commas: each new set of filters on their textures is logged (\"[filters]\")");
+void NoteFiltersLocked(const GuestDevice &device) {
+  static const std::string list = REXCVAR_GET(fc4_diag_filters_of);
+  const ShaderRecord *ps = FindShaderLocked(device.U32(d3d::kDeviceOffsetPixelShader), RecordKind::PixelShader);
+  if (!ps || !ps->entry || list.find(fmt::format("{:016X}", ps->hash)) == std::string::npos)
+    return;
+  static std::map<std::array<uint64_t, 2>, uint32_t> seen;
+  for (u32 bits = ps->entry->textureFetchMask; bits; bits &= bits - 1) {
+    const u32 slot = u32(std::countr_zero(bits));
+    const TextureFetch f = TextureFetch::FromGuest(device.dev().m_Constants.TextureFetch[slot]);
+    if (!f.IsTexture())
+      continue;
+    const uint64_t what = uint64_t(slot) << 32 | u32(f.MagFilter()) << 16 | u32(f.MinFilter()) << 8 | u32(f.Format());
+    if (seen[{ps->hash, what}]++ == 0)
+      RGPU_INFO("[filters] PS {:016X} slot {}: mag {} min {} (0: point) format {}", ps->hash, slot, u32(f.MagFilter()),
+                u32(f.MinFilter()), u32(f.Format()));
+  }
+}
+
 bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayConstants *replay) {
   {  // sasrt-nx (2026-11-11, port 82; its GPU list's row 4; UNTESTED), sasrt_gpu_skip_cull_both: before everything else
     static const bool cull_both = sasrt::gpu_round::SkipCullBothOn();
@@ -13717,6 +13864,8 @@ bool DrawStateLocked(const u8 *device_state, const DrawCall &call, const ReplayC
     SplitLongFrameLocked();  // kameo-nx (2026-11-04)
   {
     const GuestDevice skipping(device_state);
+    if (static const bool filters = !REXCVAR_GET(fc4_diag_filters_of).empty(); filters && skipping.valid()) [[unlikely]]
+      NoteFiltersLocked(skipping);
     if (skipping.valid() && DiagSkipDraw(skipping))
       return true;  // fc4-nx (2026-11-10, banjo_renut_diag_skip_ps): not drawn
     if (waste::On() && skipping.valid()) [[unlikely]]
@@ -16404,6 +16553,30 @@ bool TileHandOverOn() {
   static const bool on = REXCVAR_GET(banjo_renut_tile_handover);
   return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 237;
 }
+// fc4-nx (2026-12-23): a resolve of the left columns, the whole height, is the first of two tiles only when the last one of
+// the same columns into this destination was: its right columns next, from the same target, nothing but the clear between.
+// Far Cry 4 also copies a light region back by the rectangle its volume covers on the screen (640x352), and with a region at
+// the screen's left edge that is left columns too: its destination lost what it held to the right of them, seen as a straight
+// edge of light on a 16 pixel column. Called for each colour resolve, before any hand-over.
+void NoteTilesLocked(const HostSurface *s, HostTexture *d, const ClearRect &src, i32 dest_x, i32 dest_y) {
+  const int32_t w = int32_t(s->width), h = int32_t(s->height);
+  const bool columns = src.y1 == 0 && src.y2 == h && dest_x == src.x1 && dest_y == 0;
+  if (columns && src.x1 == 0 && src.x2 > 0 && src.x2 < w) {
+    if (d->pair_x2)
+      d->pair_proven = 0;  // the last one stayed alone
+    d->pair_x2 = src.x2;
+    d->pair_from = s;
+    d->pair_generation = s->generation;
+    d->pair_writes = s->writes;
+    return;
+  }
+  d->pair_proven = columns && d->pair_x2 && src.x1 == d->pair_x2 && src.x2 == w && d->pair_from == s &&
+                           d->pair_generation == s->generation && s->writes == d->pair_writes + 1
+                       ? d->pair_x2
+                       : 0;
+  d->pair_x2 = 0;
+}
+
 // The second tile's resolve of the target 'd' took the image of at its first tile's clear: the target's right columns
 // from where the first ended, the whole height, into the same place, with nothing but that clear since.
 bool TileSecondDoneLocked(const HostSurface *s, HostTexture *d, const ClearRect &src, i32 dest_x, i32 dest_y) {
@@ -16481,7 +16654,7 @@ bool MaterialiseLocked(HostTexture &d, bool words, std::source_location where) {
   // The taken image as the target it was taken from, for ResolveDepth.
   HostSurface image;
   image.width = d.width;
-  image.height = d.height;
+  image.height = d.part_of ? d.part_of : d.height;  // fc4-nx (2026-12-23, fc4_part_take)
   image.scale = d.scale;
   image.depth = !d.handed_color;
   image.format = d.held->format;
@@ -16525,6 +16698,18 @@ bool FcReadbackDestination(const HostTexture *d) {
   return limit > 0 && d && int64_t(d->width) * d->height <= limit;
 }
 
+// fc4-nx (2026-12-23, fc4_part_take, A/B 245): FC4's post-processing target is 720 rows high and its resolves take the
+// first 704, into textures of that height: copied twice a frame (0.9 ms), each time before a draw that writes the same 704
+// rows again. The image is left where it is, the destination a view of its first rows (the same memory, whose rows lie
+// alike at both heights), and handed on at that draw (CoverDrawLocked), the rows below copied over: 16 of 720.
+REXCVAR_DEFINE_BOOL(fc4_part_take, true, "FC4/Graphics",
+                    "fc4-nx (2026-12-23, A/B 245): the copies of the 704 rows shown of a 720 row picture are not made; the "
+                    "picture itself is handed on. The same pixels");
+bool PartTakeOn() {
+  static const bool on = REXCVAR_GET(fc4_part_take);
+  return on && banjo::renut_gpu::g_ab_off.load(std::memory_order_relaxed) != 245;
+}
+
 // A resolve into 'd' left in the target's image when it can be (true). Otherwise (false, the resolve is drawn) a
 // destination still holding other content gets it first when the resolve does not cover it.
 bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src, i32 dest_x, i32 dest_y,
@@ -16536,7 +16721,7 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   // (the draws run once, banjo_renut_tile_replays), so its image holds both tiles' final content: handed over whole.
   const bool tile_first = !s->depth && TileHandOverOn() && src.x1 == 0 && src.y1 == 0 &&
                           src.y2 == int32_t(s->height) && src.x2 > 0 && src.x2 < int32_t(s->width) && dest_x == 0 &&
-                          dest_y == 0;
+                          dest_y == 0 && d->pair_proven == src.x2;  // fc4-nx (2026-12-23): NoteTilesLocked
   const bool kind_on = s->depth ? banjo::renut_gpu::DepthHandOverOn() && !words
                                 : banjo::renut_gpu::ColorHandOverOn() &&
                                       (!banjo::renut_gpu::SmaaOn() ||  // sasrt-nx (2026-11-08, sasrt_gpu_handover_with_smaa)
@@ -16545,10 +16730,13 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
                                       !(s->sasrt_fixed16 && banjo::renut_gpu::Fixed16ClampOn()) &&  // its resolve clamps
                                       !detail::ReadbackDestination(d) &&  // the CPU reads it (sasrt_renut_resolve_readback)
                                       !FcReadbackDestination(d);  // fc4-nx (2026-11-16, hw36): the CPU reads it too
-  const bool can = IsDeko3D() && kind_on && (whole || tile_first) && s->texture &&
+  const bool part = !s->depth && !whole && src.x1 == 0 && src.y1 == 0 && src.x2 == int32_t(s->width) && dest_x == 0 &&
+                    dest_y == 0 && d->height < s->height && src.y2 == int32_t(d->height) && d->alloc_height >= 128 &&
+                    PartTakeOn();  // fc4-nx (2026-12-23)
+  const bool can = IsDeko3D() && kind_on && (whole || tile_first || part) && s->texture &&
                    s->samples == plume::RenderSampleCount::COUNT_1 && d->width == s->width &&
-                   d->height == s->height && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
-                   d->alloc_height == s->scale.Size(s->height) && d->dimension == TextureDimension::Tex2D &&
+                   (part || d->height == s->height) && d->scale == s->scale && d->alloc_width == s->scale.Size(s->width) &&
+                   d->alloc_height == s->scale.Size(part ? d->height : s->height) && d->dimension == TextureDimension::Tex2D &&
                    !d->stacked && d->extra_levels == 0 && d->mip_levels == 1;
   // kameo-nx (2026-11-03, diagnostic): why a colour resolve was drawn (the colour hand-over's 10 s line).
   if (!can && !s->depth) {
@@ -16572,9 +16760,10 @@ bool HandOverResolveLocked(HostSurface *s, HostTexture *d, const ClearRect &src,
   }
   UnhandLocked(*d);  // what it held is overwritten
   d->held_current = false;
-  d->tile_x2 = whole ? 0 : src.x2;  // fc4-nx (2026-11-17, hw39)
+  d->tile_x2 = whole || part ? 0 : src.x2;  // fc4-nx (2026-11-17, hw39)
   d->tile_from = nullptr;
-  if (!whole)
+  d->part_of = part ? s->height : 0;  // fc4-nx (2026-12-23)
+  if (!whole && !part)
     ++g_tile_handed[0];
   d->handed_from = s;
   d->handed_generation = s->generation;
@@ -17643,7 +17832,8 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
       return UINT32_MAX;
     }
     const uint32_t slot =
-        DepthImageViewSlotLocked(source->texture.get(), source->format, source->handover_views, mapping);
+        DepthImageViewSlotLocked(source->texture.get(), source->format, source->handover_views, mapping,
+                                 d.part_of ? d.alloc_height : 0);
     if (slot == kInvalidDescriptor) {
       MaterialiseLocked(d, false);
       return UINT32_MAX;
@@ -17659,7 +17849,8 @@ uint32_t DepthHandOverSlotLocked(HostTexture &d, const plume::RenderComponentMap
   if (d.held_atlas)
     ShadowDirectFlushLocked(d);  // fc4-nx (2026-12-23, fc4_shadow_direct)
   DepthImage &image = *d.held;
-  const uint32_t slot = DepthImageViewSlotLocked(image.texture.get(), image.format, image.views, mapping);
+  const uint32_t slot = DepthImageViewSlotLocked(image.texture.get(), image.format, image.views, mapping,
+                                                 d.part_of ? d.alloc_height : 0);
   if (slot == kInvalidDescriptor) {
     MaterialiseLocked(d, false);
     return UINT32_MAX;
@@ -18869,6 +19060,8 @@ void ResolveStateLocked(const u8 *device_state, u32 flags, const ClearRect *sour
         sig ^= (uint64_t(uint32_t(exp_bias) & 63u) + 1u) * 0x9E3779B97F4A7C15ull;  // a biased resolve is another one
       if (box_source)
         sig ^= (box_source->writes * 0x9E3779B97F4A7C15ull) ^ (box_source->generation << 40);
+      if (fits && slice == 0 && z == 0 && dest_level == 0)
+        NoteTilesLocked(surface, dest, src, dest_x, dest_y);
       if (fits && dest->tile_from == surface && slice == 0 && z == 0 && dest_level == 0 &&
           TileSecondDoneLocked(surface, dest, src, dest_x, dest_y)) {
         // fc4-nx (2026-11-17, hw39, banjo_renut_tile_handover): the destination took the whole image at the first

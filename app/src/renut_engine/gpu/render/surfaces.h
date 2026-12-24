@@ -44,6 +44,7 @@ struct DepthImage {
     plume::RenderComponentMapping mapping;
     std::unique_ptr<plume::RenderTextureView> view;
     uint32_t slot = UINT32_MAX;
+    uint32_t rows = 0;  // fc4-nx (2026-12-23, fc4_part_take): only the image's first rows (0: all)
   };
   std::vector<View> views;
   // The target it was made for or last taken from: a surface takes it back only when these are its own.
@@ -378,7 +379,7 @@ void RetireDepthImageLocked(DepthImage &image);
 void TransitionDepthImageLocked(DepthImage &image, plume::RenderTextureLayout layout);
 // The slot of a view of the image with 'mapping' (made on first use, kept in 'views'), or kInvalidDescriptor.
 uint32_t DepthImageViewSlotLocked(plume::RenderTexture *texture, plume::RenderFormat format,
-                                  std::vector<DepthImage::View> &views, const plume::RenderComponentMapping &mapping);
+                                  std::vector<DepthImage::View> &views, const plume::RenderComponentMapping &mapping, uint32_t rows = 0);
 // render/draw.cpp: a depth target is about to go; the destinations that still hold its content get it first.
 void DepthHandOverBeforeRetireLocked(HostSurface *surface);
 

@@ -2112,11 +2112,21 @@ In-run A/B at stock (3-4 s a side); each has an off switch and falls back to the
 - **Teleport by save**: a copy of the village's save with the mission's position (big-endian at byte 8, little-endian once more
   further back; no checksum) loaded at the mission's spot, about 290 m away, the world and the weapon there. Far jumps: not tried.
 
-## Open: a light that ends at a straight vertical line (2026-12-23, the user's clips 21:23 and 21:24, village, v16)
-- A warm light over shaded walls and ground is missing left of a vertical line, over nearly the whole height. Seen on 2026-12-22
-  too (x = 224, the stairs). Measured (out/swarm/bin/vline.py): the line is always on a 16 pixel column, the step across it is the
-  same everywhere (about +20 of 255, red more than blue by 12 to 16); while the camera turns it goes along in steps of 16 (tiles
-  29, 27, 26, 27; 58, 48, 28, 27, 25, 28), and with the camera still it stays for at least 5 s.
-- So whole columns of the light's tiles are missing, in a still picture as well: not the late depth grid (it would catch up in 3
-  frames). A guess, not shown: the left bound of the light's rectangle in tiles, which the CPU works out. Next: a frame
-  capture (fc4_diag_capture) with the line in view, from the village's save, and that draw's tiles.
+## The light that ended at a straight vertical line (2026-12-23, the user's clips 21:23 and 21:24; found)
+- **What it was**: FC4 has light regions (a house), boxes with an indirect light of their own. For each one on the screen, at
+  640x352: PS C060FB03 fills a mask with 127, DEA2A339 adds 1 for the box's back faces behind a pixel and takes 1 for its
+  front faces, F728A018 / 8B1C4CDD write the region's light where the mask is not 127, and the rectangle the box covers
+  (multiples of 8) is resolved back into the light picture. With the box at the screen's left edge the rectangle is (0,0)-(144,
+  352): left columns, the whole height, which banjo_renut_tile_handover took for the first of the G-buffer's two tiles. It
+  handed the whole image over, and the destination lost what it held to the right: a left over light there, a straight edge
+  on a multiple of 16 pixels. The right side was the wrong one.
+- **Fix**: NoteTilesLocked (render/draw.cpp): left columns count as a first tile only when the last ones of the same width into
+  the same destination were followed by the right columns from the same target, with only the clear between.
+- **How it was found** (out/sd-backup/pt-shrine: the village's save at the shrine, camera -2984.3, -851.5, 271.7, then right
+  stick left for 250 ms): the edge at 160, 192, 240, 272, 288, 336, 448 in seven views; banjo_renut_diag_skip_ps with
+  banjo_renut_diag_skip_cycle leaves its shaders out one at a time (12, then 14 of them, one run each); [trace] resolve lines.
+- **Ruled out on the way, each on the console**: a lamp's rectangle (no lamp or spotlight in the lists there), Zcull, fog and
+  smoke, the light pass itself (4 draws, one shader, 44 whole rows; fc4_diag_capture now writes the tiles of each light draw).
+- **How the game lists its lights**: sub_828E4EA8 fills lamps (80 bytes) and spotlights (1056), the job sub_838B8598 marks each
+  tile's flags (sub_838B6098, sub_838B7498, the sun in sub_838B6330 / 6F70 / 6298), sub_838B7B50 draws a list of runs for each
+  set of flags. sub_8276D6F0 is a lamp's radius: where its light is down to [+108] / [+112], less than its reach [+100].

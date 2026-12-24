@@ -2333,18 +2333,21 @@ void TransitionDepthImageLocked(DepthImage &image, plume::RenderTextureLayout la
 }
 
 uint32_t DepthImageViewSlotLocked(plume::RenderTexture *texture, plume::RenderFormat format,
-                                  std::vector<DepthImage::View> &views, const plume::RenderComponentMapping &mapping) {
+                                  std::vector<DepthImage::View> &views, const plume::RenderComponentMapping &mapping,
+                                  uint32_t rows) {
   if (!texture)
     return kInvalidDescriptor;
   for (const DepthImage::View &v : views) {
-    if (v.mapping.r == mapping.r && v.mapping.g == mapping.g && v.mapping.b == mapping.b && v.mapping.a == mapping.a)
+    if (v.rows == rows && v.mapping.r == mapping.r && v.mapping.g == mapping.g && v.mapping.b == mapping.b && v.mapping.a == mapping.a)
       return v.slot;
   }
   // The depth format views the depth plane (deko3d samples it in the red channel), with the destination's mapping.
   plume::RenderTextureViewDesc desc = plume::RenderTextureViewDesc::Texture2D(format);
   desc.componentMapping = mapping;
+  desc.firstRows = rows;
   DepthImage::View v;
   v.mapping = mapping;
+  v.rows = rows;
   v.view = texture->createTextureView(desc);
   if (!v.view)
     return kInvalidDescriptor;

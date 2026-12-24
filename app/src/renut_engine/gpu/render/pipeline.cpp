@@ -560,6 +560,8 @@ std::unique_ptr<plume::RenderPipeline> Build(const PipelineKey &key, const Pipel
   // SasrtSpecWordsOf sets [7] bit 10 when vivapinata_shader_earlykill is on, but in its off half).
   if (key.pixel_shader && (key.sasrt_words[7] & 0x400u))
     spec[spec_count++] = plume::RenderSpecConstant(977, 1);
+  if (key.pixel_shader && ((key.sasrt_words[7] >> 11) & 3u))  // fc4-nx (2026-12-23, fc4_diag_forms_of)
+    spec[spec_count++] = plume::RenderSpecConstant(978, (key.sasrt_words[7] >> 11) & 3u);
   // banjo-nx (2026-10-20, GPU A/B): the listed lit shaders' lights in branches (constant 911, pass lightbranch).
   // (key.reserved bit 0: the off half of the in-run A/B, banjo_renut_ab_target 15.)
   if (key.pixel_shader && banjo::renut_gpu::LightBranchOn() && !(key.reserved & 1u))
