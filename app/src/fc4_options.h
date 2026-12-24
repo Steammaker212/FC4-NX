@@ -23,5 +23,6 @@ void ApplyClocks();  // the clocks asked for (fc4_clock_*, fc4_boost), when they
 void SticksPressed();  // both sticks pressed in: five times in a row show the debug settings; with them, a frame capture
 void Note(const char* text);  // a literal, over the picture for a few seconds (fc4_note_dialog.h)
 const char* NoteNow();        // the one to show now, or null
+void OnlineFrame();      // once a frame, for native/fc4_online.cpp
 void InstallMenuRows();  // the same options in the overlay (before the menu is first drawn)
 }  // namespace fc4

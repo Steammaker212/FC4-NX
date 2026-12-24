@@ -102,6 +102,7 @@ class XSocket : public XObject {
   X_STATUS Close();
 
   X_STATUS SetOption(uint32_t level, uint32_t optname, void* optval_ptr, uint32_t optlen);
+  X_STATUS GetOption(uint32_t level, uint32_t optname, void* optval_ptr, uint32_t* optlen);
   X_STATUS IOControl(uint32_t cmd, uint8_t* arg_ptr);
 
   X_STATUS Connect(N_XSOCKADDR* name, int name_len);
@@ -136,12 +137,15 @@ class XSocket : public XObject {
   // Switch; see xsocket.cpp). Every call succeeds as it does on a machine with a network and no traffic; a datagram
   // sent to a port another offline socket of the process is bound to is delivered to it.
   bool offline() const { return offline_; }
-  // The Winsock error of the last failed call on an offline socket (the exports' WSAGetLastError).
+  // The Winsock error of the last failed call (the exports' WSAGetLastError).
   uint32_t last_error() const { return last_error_; }
 
  private:
   XSocket(KernelState* kernel_state, uint64_t native_handle);
   uint64_t native_handle_ = -1;
+
+  // Keeps the host's error of a failed call as Winsock's; true when it failed.
+  bool Failed(int64_t result);
 
   bool offline_ = false;
   bool closed_ = false;       // offline: Close() ran (a blocked RecvFrom returns)

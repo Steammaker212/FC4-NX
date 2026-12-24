@@ -50,9 +50,12 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/ip.h>
+#include <poll.h>
 #include <sys/socket.h>
+#include <unistd.h>
 #endif
 
+REXCVAR_DECLARE(bool, xam_live_direct);  // xam_user.cpp
 REXCVAR_DECLARE(bool, net_offline_sockets);  // system/xsocket.cpp (port 55)
 // Port 605 (kanelynch-nx, c06723c, 2026-12-06): see NetDll_WSARecvFrom_entry and NetDll_WSAWaitForMultipleEvents_entry.
 REXCVAR_DEFINE_BOOL(net_overlapped_exact, true, "Kernel",
@@ -435,7 +438,7 @@ u32 NetDll_WSARecvFrom_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> b
     XThread::SetLastError(kWsaENotSock);
     return -1;
   }
-  if (!socket->offline() || !OverlappedExactOn()) {  // port 605: false, as before on every socket
+  if (!OverlappedExactOn()) {  // port 605: false, as before on every socket
     // we're not going to be receiving packets any time soon
     // return error so we don't wait on that - Cancerous
     return -1;
@@ -667,7 +670,36 @@ struct XnAddrStatus {
   static const uint32_t XNET_GET_XNADDR_TROUBLESHOOT = 0x00008000;
 };
 
+// fc4-nx (2026-12-24): this console's address in its network, in network order; the loopback without one.
+static uint32_t OwnAddress() {
+#if REX_PLATFORM_SWITCH
+  const uint32_t own = uint32_t(gethostid());
+  if (own && own != INADDR_LOOPBACK)
+    return own;
+#endif
+  return htonl(INADDR_LOOPBACK);
+}
+
 u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+  // fc4-nx: a real network. The address others reach this console at, and ids of its own made from it.
+  if (REXCVAR_GET(guest_network) && !REXCVAR_GET(net_offline_sockets)) {
+    const uint32_t own = OwnAddress();
+    const bool live = REXCVAR_GET(xam_live_direct);
+    addr_ptr->ina.s_addr = own;
+    addr_ptr->inaOnline.s_addr = live ? own : 0;
+    addr_ptr->wPortOnline = live ? 3074 : 0;
+    addr_ptr->abEnet[0] = 0x02;  // locally administered
+    addr_ptr->abEnet[1] = 0x00;
+    std::memcpy(&addr_ptr->abEnet[2], &own, 4);
+    std::memset(addr_ptr->abOnline, 0, 20);
+    if (live)
+      std::memcpy(addr_ptr->abOnline, &own, 4);
+    static std::atomic<uint32_t> last{0};
+    if (last.exchange(own) != own)
+      REXKRNL_INFO("[net] this console is {}.{}.{}.{}", own & 255, own >> 8 & 255, own >> 16 & 255, own >> 24);
+    return XnAddrStatus::XNET_GET_XNADDR_DHCP | XnAddrStatus::XNET_GET_XNADDR_GATEWAY | XnAddrStatus::XNET_GET_XNADDR_DNS |
+           (live ? XnAddrStatus::XNET_GET_XNADDR_ONLINE : 0);
+  }
   // Just return a loopback address atm.
   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
   addr_ptr->inaOnline.s_addr = 0;
@@ -712,7 +744,13 @@ void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string stri
 // subsequent socket calls (like a handle to a XNet address)
 u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mapped_void xid,
                                     mapped_void in_addr) {
-  return 1;
+  if (!REXCVAR_GET(guest_network) || REXCVAR_GET(net_offline_sockets) || !xn_addr || !in_addr)
+    return 1;
+  // fc4-nx: consoles talk to each other's real addresses.
+  const uint32_t to = xn_addr->ina.s_addr ? xn_addr->ina.s_addr : xn_addr->inaOnline.s_addr;
+  std::memcpy(static_cast<void*>(in_addr), &to, 4);
+  REXKRNL_INFO("[net] a console at {}.{}.{}.{}", to & 255, to >> 8 & 255, to >> 16 & 255, to >> 24);
+  return 0;
 }
 
 // Does the reverse of the above.
@@ -911,8 +949,7 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
   if (XFAILED(result)) {
     socket->ReleaseHandle();
 
-    uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
-    XThread::SetLastError(error);
+    XThread::SetLastError(socket->last_error() ? socket->last_error() : 10050);  // WSAENETDOWN
     return -1;
   }
 
@@ -943,15 +980,25 @@ i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
   }
 
   auto ret = socket->Shutdown(how);
-  if (ret == -1) {
-#if REX_PLATFORM_WIN32
-    uint32_t error_code = WSAGetLastError();
-    XThread::SetLastError(error_code);
-#else
-    XThread::SetLastError(0x0);
-#endif
-  }
+  if (ret == -1)
+    XThread::SetLastError(socket->last_error());
   return ret;
+}
+
+u32 NetDll_getsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname, mapped_void optval_ptr,
+                            mapped_u32 optlen_ptr) {
+  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
+  if (!socket || !optval_ptr || !optlen_ptr) {
+    XThread::SetLastError(socket ? 10014 : 0x2736);  // WSAEFAULT, WSAENOTSOCK
+    return -1;
+  }
+  uint32_t size = *optlen_ptr;
+  if (XFAILED(socket->GetOption(level, optname, optval_ptr, &size))) {
+    XThread::SetLastError(socket->last_error());
+    return -1;
+  }
+  *optlen_ptr = size;
+  return 0;
 }
 
 u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname,
@@ -963,8 +1010,11 @@ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optnam
     return -1;
   }
 
-  X_STATUS status = socket->SetOption(level, optname, optval_ptr, optlen);
-  return XSUCCEEDED(status) ? 0 : -1;
+  if (XFAILED(socket->SetOption(level, optname, optval_ptr, optlen))) {
+    XThread::SetLastError(socket->last_error());
+    return -1;
+  }
+  return 0;
 }
 
 u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void arg_ptr) {
@@ -977,7 +1027,7 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
 
   X_STATUS status = socket->IOControl(cmd, arg_ptr);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    XThread::SetLastError(socket->last_error());
     return -1;
   }
 
@@ -996,7 +1046,7 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
   N_XSOCKADDR_IN native_name(name);
   X_STATUS status = socket->Bind(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    XThread::SetLastError(socket->last_error());
     return -1;
   }
 
@@ -1014,7 +1064,7 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
   N_XSOCKADDR native_name(name);
   X_STATUS status = socket->Connect(&native_name, namelen);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    XThread::SetLastError(socket->last_error());
     return -1;
   }
 
@@ -1031,7 +1081,7 @@ u32 NetDll_listen_entry(u32 caller, u32 socket_handle, i32 backlog) {
 
   X_STATUS status = socket->Listen(backlog);
   if (XFAILED(status)) {
-    XThread::SetLastError(xboxkrnl::xeRtlNtStatusToDosError(status));
+    XThread::SetLastError(socket->last_error());
     return -1;
   }
 
@@ -1122,6 +1172,36 @@ struct host_set {
   }
 };
 
+#if !REX_PLATFORM_WIN32
+// Leaves in each set the sockets that are ready; how many, or -1. A socket without a host socket is never ready.
+static int HostSelect(host_set& reads, host_set& writes, host_set& excepts, const timeval* timeout) {
+  std::vector<pollfd> polled;
+  auto add = [&](const host_set& set, short events) {
+    for (uint32_t i = 0; i < set.count; ++i)
+      polled.push_back({set.sockets[i]->offline() ? -1 : int(set.sockets[i]->native_handle()), events, 0});
+  };
+  add(reads, POLLIN);
+  add(writes, POLLOUT);
+  add(excepts, POLLPRI);
+  const int ms = timeout ? int(timeout->tv_sec * 1000 + (timeout->tv_usec + 999) / 1000) : -1;
+  const int ret = poll(polled.data(), nfds_t(polled.size()), ms);
+  int ready = 0;
+  size_t at = 0;
+  auto keep = [&](host_set& set, short events) {
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < set.count; ++i, ++at)
+      if (ret > 0 && (polled[at].revents & events))
+        set.sockets[count++] = set.sockets[i];
+    set.count = count;
+    ready += int(count);
+  };
+  keep(reads, POLLIN | POLLHUP | POLLERR);
+  keep(writes, POLLOUT);
+  keep(excepts, POLLPRI | POLLERR);  // Winsock reports a failed connect here
+  return ret < 0 ? -1 : ready;
+}
+#endif
+
 i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
                         ppc_ptr_t<x_fd_set> writefds, ppc_ptr_t<x_fd_set> exceptfds,
                         mapped_void timeout_ptr) {
@@ -1152,8 +1232,14 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
                                              reinterpret_cast<int32_t*>(&timeout.tv_usec));
     timeout_in = &timeout;
   }
+#if REX_PLATFORM_WIN32
   int ret = select(nfds, readfds ? &native_readfds : nullptr, writefds ? &native_writefds : nullptr,
                    exceptfds ? &native_exceptfds : nullptr, timeout_in);
+#else
+  // fc4-nx (2026-12-24): poll, as the game's nfds means nothing here (Winsock ignores it) and libnx's fd_set ends at 64
+  // while its sockets are numbered among the open files.
+  int ret = HostSelect(host_readfds, host_writefds, host_exceptfds, timeout_in);
+#endif
   if (readfds) {
     host_readfds.UpdateFrom(&native_readfds);
     host_readfds.Store(readfds);
@@ -1179,7 +1265,10 @@ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
     return -1;
   }
 
-  return socket->Recv(buf_ptr, buf_len, flags);
+  const int ret = socket->Recv(buf_ptr, buf_len, flags);
+  if (ret == -1)
+    XThread::SetLastError(socket->last_error());
+  return ret;
 }
 
 u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len,
@@ -1210,7 +1299,7 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
   }
 
   if (ret == -1) {
-    if (socket->offline()) {
+    if (socket->last_error()) {
       // peggle2-nx: an offline socket names its own error (WSAEWOULDBLOCK, or WSAEINTR when it was closed).
       XThread::SetLastError(socket->last_error());
       return ret;
@@ -1235,7 +1324,10 @@ u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 bu
     return -1;
   }
 
-  return socket->Send(buf_ptr, buf_len, flags);
+  const int ret = socket->Send(buf_ptr, buf_len, flags);
+  if (ret == -1)
+    XThread::SetLastError(socket->last_error());
+  return ret;
 }
 
 u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags,
@@ -1248,7 +1340,10 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 
   }
 
   N_XSOCKADDR_IN native_to(to_ptr);
-  return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
+  const int ret = socket->SendTo(buf_ptr, buf_len, flags, to_ptr ? &native_to : nullptr, to_len);
+  if (ret == -1)
+    XThread::SetLastError(socket->last_error());
+  return ret;
 }
 
 u32 NetDll___WSAFDIsSet_entry(u32 socket_handle, ppc_ptr_t<x_fd_set> fd_set) {
@@ -1362,12 +1457,12 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpSetStatusCallback);
 REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
 REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
 REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
-REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
+REX_EXPORT_STUB_RETURN_IF(__imp__NetDll_XNetConnect, rex::kernel::xam::NetSocketsOn(), 0);
 REX_EXPORT(__imp__NetDll_XNetCreateKey, rex::kernel::xam::NetDll_XNetCreateKey_entry)  // port 528
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
 REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetBroadcastVersionStatus);
-REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
+REX_EXPORT_STUB_RETURN_IF(__imp__NetDll_XNetGetConnectStatus, rex::kernel::xam::NetSocketsOn(), 2);  // connected
 REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
 REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
 REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
@@ -1379,7 +1474,7 @@ REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
 REX_EXPORT_STUB(__imp__NetDll_XNetSetOpt);
 REX_EXPORT_STUB(__imp__NetDll_XNetStartupEx);
 REX_EXPORT_STUB(__imp__NetDll_XNetTsAddrToInAddr);
-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);
+REX_EXPORT_STUB_RETURN_IF(__imp__NetDll_XNetUnregisterInAddr, rex::kernel::xam::NetSocketsOn(), 0);
 REX_EXPORT(__imp__NetDll_XNetUnregisterKey, rex::kernel::xam::NetDll_XNetUnregisterKey_entry)  // port 528
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
 REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
@@ -1431,7 +1526,7 @@ REX_EXPORT_STUB(__imp__NetDll_XnpUnregisterKeyForCallerType);
 REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
 REX_EXPORT_STUB(__imp__NetDll_getpeername);
 REX_EXPORT(__imp__NetDll_getsockname, rex::kernel::xam::NetDll_getsockname_entry)
-REX_EXPORT_STUB(__imp__NetDll_getsockopt);
+REX_EXPORT(__imp__NetDll_getsockopt, rex::kernel::xam::NetDll_getsockopt_entry)
 REX_EXPORT(__imp__XampXAuthStartup, rex::kernel::xam::XampXAuthStartup_entry)
 REX_EXPORT(__imp__XampXAuthShutdown, rex::kernel::xam::XampXAuthShutdown_entry)
 REX_EXPORT(__imp__XampXAuthGetTitleBuffer, rex::kernel::xam::XampXAuthGetTitleBuffer_entry)

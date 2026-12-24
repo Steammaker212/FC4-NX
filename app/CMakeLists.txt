@@ -594,6 +594,7 @@ set(RENUT_SOURCES
     src/native/fc4_dare.cpp
     src/native/fc4_jobs.cpp
     src/native/fc4_scene.cpp
+    src/native/fc4_online.cpp
     src/native/fc4_xaudio.cpp
     src/native/fc4_sim.cpp
     src/fc4_physics_step.cpp

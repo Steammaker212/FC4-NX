@@ -30,6 +30,15 @@
 
 #include <rex/net/socket.h>
 
+#if REX_PLATFORM_SWITCH
+extern "C" {
+#include <switch/result.h>
+#include <switch/services/nifm.h>
+#include <switch/services/ssl.h>
+#include <switch/runtime/devices/socket.h>
+}
+#endif
+
 // Standard socket types used by Xbox API emulation
 #if REX_PLATFORM_WIN32
 #include <WinSock2.h>
@@ -100,6 +109,72 @@ XSocket::~XSocket() {
   }
 }
 
+// fc4-nx (2026-12-24): sockets between consoles. Before, the port of every address was handed over with its bytes the
+// wrong way round, bind and connect got the game's layout (libnx has BSD's, with a length byte), option values stayed
+// big-endian and no error was ever reported.
+namespace {
+sockaddr_in ToHost(const N_XSOCKADDR_IN& name) {
+  sockaddr_in host{};
+#if REX_PLATFORM_SWITCH || REX_PLATFORM_MAC
+  host.sin_len = sizeof(host);
+#endif
+  host.sin_family = AF_INET;
+  host.sin_port = htons(uint16_t(name.sin_port));
+  host.sin_addr.s_addr = htonl(uint32_t(name.sin_addr));
+  return host;
+}
+
+void FromHost(const sockaddr_in& host, N_XSOCKADDR_IN& name) {
+  name.sin_family = XSocket::X_AF_INET;
+  name.sin_port = ntohs(host.sin_port);
+  name.sin_addr = ntohl(host.sin_addr.s_addr);
+  std::memset(name.x_sin_zero, 0, sizeof(name.x_sin_zero));
+}
+
+uint32_t HostError() {
+#if REX_PLATFORM_WIN32
+  return uint32_t(WSAGetLastError());
+#else
+  switch (errno) {
+    case EAGAIN:
+    case EINPROGRESS:  // a connect that does not wait: Winsock says "would block"
+      return kWsaEWouldBlock;
+    case EINTR: return kWsaEIntr;
+    case EACCES:
+    case EPERM: return 10013;
+    case EINVAL: return 10022;
+    case EALREADY: return 10037;
+    case EBADF:
+    case ENOTSOCK: return 10038;
+    case EMSGSIZE: return 10040;
+    case ENOPROTOOPT: return 10042;
+    case EOPNOTSUPP: return 10045;
+    case EADDRINUSE: return 10048;
+    case EADDRNOTAVAIL: return 10049;
+    case ENETUNREACH: return kWsaENetUnreach;
+    case ECONNABORTED: return 10053;
+    case EPIPE:
+    case ECONNRESET: return 10054;
+    case ENOBUFS:
+    case ENOMEM: return 10055;
+    case EISCONN: return 10056;
+    case ENOTCONN: return 10057;
+    case ETIMEDOUT: return 10060;
+    case ECONNREFUSED: return 10061;
+    case EHOSTUNREACH: return 10065;
+    default: return 10050;  // WSAENETDOWN
+  }
+#endif
+}
+}  // namespace
+
+bool XSocket::Failed(int64_t result) {
+  if (result != -1)
+    return false;
+  last_error_ = HostError();
+  return true;
+}
+
 X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
   af_ = af;
   type_ = type;
@@ -124,8 +199,19 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
     return X_STATUS_SUCCESS;
   }
 
+#if REX_PLATFORM_SWITCH
+  // fc4-nx (2026-12-24): libnx has no sockets before this (errno 0 from every socket()).
+  // Each call holds one of its sessions while it waits: more than the usual three for the game's network threads.
+  static const bool started = [] {
+    SocketInitConfig config = *socketGetDefaultInitConfig();
+    config.num_bsd_sessions = 8;
+    return R_SUCCEEDED(socketInitialize(&config));
+  }();
+  if (!started)
+    REXSYS_WARN("[net] the console's socket service did not start");
+#endif
   native_handle_ = socket(af, type, proto);
-  if (native_handle_ == -1) {
+  if (Failed(int64_t(native_handle_))) {
     REXSYS_WARN("[net] host socket({}, {}, {}) failed (errno {}); net_offline_sockets = true gives the game "
                 "sockets without a network",
                 uint32_t(af), uint32_t(type), uint32_t(proto), errno);
@@ -174,17 +260,58 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr, 
     return X_STATUS_SUCCESS;
   }
 
-  int ret = setsockopt(native_handle_, level, optname, (char*)optval_ptr, optlen);
-  if (ret < 0) {
-    // TODO: WSAGetLastError()
-    return X_STATUS_UNSUCCESSFUL;
+  // The numbers of the levels and options are BSD's on both sides; the values are the console's: big-endian, and the
+  // two timeouts in milliseconds.
+  const auto* guest = static_cast<const uint8_t*>(optval_ptr);
+  int ret;
+  if (level == 0xFFFF && optname == 0x0080 && optlen >= 4) {  // SO_LINGER
+    linger value{};
+    value.l_onoff = memory::load_and_swap<uint16_t>(guest);
+    value.l_linger = memory::load_and_swap<uint16_t>(guest + 2);
+    ret = setsockopt(native_handle_, level, optname, reinterpret_cast<const char*>(&value), sizeof(value));
+#if !REX_PLATFORM_WIN32
+  } else if (level == 0xFFFF && (optname == 0x1005 || optname == 0x1006) && optlen >= 4) {  // SO_SNDTIMEO, SO_RCVTIMEO
+    const uint32_t ms = memory::load_and_swap<uint32_t>(guest);
+    timeval value{};
+    value.tv_sec = ms / 1000;
+    value.tv_usec = ms % 1000 * 1000;
+    ret = setsockopt(native_handle_, level, optname, &value, sizeof(value));
+#endif
+  } else {
+    const int value = optlen >= 4 ? memory::load_and_swap<int32_t>(guest) : optlen ? guest[0] : 0;
+    ret = setsockopt(native_handle_, level, optname, reinterpret_cast<const char*>(&value), sizeof(value));
   }
+  if (Failed(ret))
+    return X_STATUS_UNSUCCESSFUL;
 
   // SO_BROADCAST
   if (level == 0xFFFF && optname == 0x0020) {
     broadcast_socket_ = true;
   }
 
+  return X_STATUS_SUCCESS;
+}
+
+X_STATUS XSocket::GetOption(uint32_t level, uint32_t optname, void* optval_ptr, uint32_t* optlen) {
+  int value = 0;
+  if (!offline_) {
+    socklen_t size = sizeof(value);
+    if (Failed(getsockopt(native_handle_, level, optname, reinterpret_cast<char*>(&value), &size)))
+      return X_STATUS_UNSUCCESSFUL;
+#if !REX_PLATFORM_WIN32
+    if (level == 0xFFFF && optname == 0x1007 && value) {  // SO_ERROR
+      errno = value;
+      value = int(HostError());
+    }
+#endif
+  }
+  if (*optlen >= 4) {
+    memory::store_and_swap<int32_t>(optval_ptr, value);
+    *optlen = 4;
+  } else if (*optlen) {
+    *static_cast<uint8_t*>(optval_ptr) = uint8_t(value);
+    *optlen = 1;
+  }
   return X_STATUS_SUCCESS;
 }
 
@@ -203,11 +330,11 @@ X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
     return X_STATUS_SUCCESS;
   }
 
-  int ret = rex::net::socket_ioctl(native_handle_, cmd, arg_ptr);
-  if (ret < 0) {
-    // TODO: Get last error
+  int value = arg_ptr ? memory::load_and_swap<int32_t>(arg_ptr) : 0;
+  if (Failed(rex::net::socket_ioctl(native_handle_, cmd, reinterpret_cast<uint8_t*>(&value))))
     return X_STATUS_UNSUCCESSFUL;
-  }
+  if (cmd == kFionread && arg_ptr)
+    memory::store_and_swap<int32_t>(arg_ptr, value);
 
   return X_STATUS_SUCCESS;
 }
@@ -218,10 +345,9 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
     return X_STATUS_UNSUCCESSFUL;
   }
 
-  int ret = connect(native_handle_, (sockaddr*)name, name_len);
-  if (ret < 0) {
+  const sockaddr_in host = ToHost(*reinterpret_cast<const N_XSOCKADDR_IN*>(name));
+  if (Failed(connect(native_handle_, reinterpret_cast<const sockaddr*>(&host), sizeof(host))))
     return X_STATUS_UNSUCCESSFUL;
-  }
 
   return X_STATUS_SUCCESS;
 }
@@ -235,13 +361,16 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
     return X_STATUS_SUCCESS;
   }
 
-  int ret = bind(native_handle_, (sockaddr*)name, name_len);
-  if (ret < 0) {
+  sockaddr_in host = ToHost(*name);
+  if (Failed(bind(native_handle_, reinterpret_cast<const sockaddr*>(&host), sizeof(host))))
     return X_STATUS_UNSUCCESSFUL;
-  }
 
   bound_ = true;
   bound_port_ = name->sin_port;
+  socklen_t size = sizeof(host);
+  if (!bound_port_ && getsockname(native_handle_, reinterpret_cast<sockaddr*>(&host), &size) == 0)
+    bound_port_ = ntohs(host.sin_port);  // the host chose it
+  REXSYS_INFO("[net] a {} socket is bound to port {}", type_ == X_SOCK_DGRAM ? "UDP" : "TCP", bound_port_);
 
   return X_STATUS_SUCCESS;
 }
@@ -251,10 +380,8 @@ X_STATUS XSocket::Listen(int backlog) {
     return X_STATUS_SUCCESS;  // nobody will connect
   }
 
-  int ret = listen(native_handle_, backlog);
-  if (ret < 0) {
+  if (Failed(listen(native_handle_, backlog)))
     return X_STATUS_UNSUCCESSFUL;
-  }
 
   return X_STATUS_SUCCESS;
 }
@@ -267,17 +394,17 @@ object_ref<XSocket> XSocket::Accept(N_XSOCKADDR* name, int* name_len) {
     return nullptr;
   }
 
-  sockaddr n_sockaddr;
-  socklen_t n_name_len = sizeof(sockaddr);
-  uintptr_t ret = accept(native_handle_, &n_sockaddr, &n_name_len);
-  if (ret == -1) {
-    std::memset(name, 0, *name_len);
+  sockaddr_in host{};
+  socklen_t host_len = sizeof(host);
+  const auto ret = accept(native_handle_, reinterpret_cast<sockaddr*>(&host), &host_len);
+  if (Failed(int64_t(ret))) {
+    std::memset(static_cast<void*>(name), 0, *name_len);
     *name_len = 0;
     return nullptr;
   }
 
-  std::memcpy(name, &n_sockaddr, n_name_len);
-  *name_len = n_name_len;
+  FromHost(host, *reinterpret_cast<N_XSOCKADDR_IN*>(name));
+  *name_len = sizeof(N_XSOCKADDR_IN);
 
   // Create a kernel object to represent the new socket, and copy parameters
   // over.
@@ -293,14 +420,18 @@ int XSocket::Shutdown(int how) {
   if (offline_) {
     return 0;
   }
-  return shutdown(native_handle_, how);
+  const int ret = shutdown(native_handle_, how);
+  Failed(ret);
+  return ret;
 }
 
 int XSocket::Recv(uint8_t* buf, uint32_t buf_len, uint32_t flags) {
   if (offline_) {
     return RecvFrom(buf, buf_len, flags, nullptr, nullptr);
   }
-  return recv(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags);
+  const int ret = recv(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags);
+  Failed(ret);
+  return ret;
 }
 
 int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* from,
@@ -362,27 +493,26 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
   }
   */
 
-  sockaddr_in nfrom;
+  sockaddr_in nfrom{};
   socklen_t nfromlen = sizeof(sockaddr_in);
-  int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
-                     (sockaddr*)&nfrom, &nfromlen);
-  if (from) {
-    from->sin_family = nfrom.sin_family;
-    from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
-    from->sin_port = nfrom.sin_port;
-    std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
-  }
-
-  if (from_len) {
-    *from_len = nfromlen;
-  }
-
+  const int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+                           reinterpret_cast<sockaddr*>(&nfrom), &nfromlen);
+  if (Failed(ret))
+    return ret;
+  if (from)
+    FromHost(nfrom, *from);
+  if (from_len)
+    *from_len = sizeof(N_XSOCKADDR_IN);
   return ret;
 }
 
 int XSocket::RecvFromNoWait(uint8_t* buf, uint32_t buf_len, N_XSOCKADDR_IN* from) {
   if (!offline_) {
+#if REX_PLATFORM_WIN32
     return -1;
+#else
+    return RecvFrom(buf, buf_len, MSG_DONTWAIT, from, nullptr);
+#endif
   }
   std::unique_lock<std::mutex> lock(incoming_packet_mutex_);
   if (incoming_packets_.empty()) {
@@ -407,7 +537,9 @@ int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {
   if (offline_) {
     return int(buf_len);  // never connected: sent to nobody
   }
-  return send(native_handle_, reinterpret_cast<const char*>(buf), buf_len, flags);
+  const int ret = send(native_handle_, reinterpret_cast<const char*>(buf), buf_len, flags);
+  Failed(ret);
+  return ret;
 }
 
 int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_IN* to,
@@ -443,15 +575,11 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
   }
   */
 
-  sockaddr_in nto;
-  if (to) {
-    nto.sin_addr.s_addr = to->sin_addr;
-    nto.sin_family = to->sin_family;
-    nto.sin_port = to->sin_port;
-  }
-
-  return sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
-                to ? (sockaddr*)&nto : nullptr, to_len);
+  const sockaddr_in host = to ? ToHost(*to) : sockaddr_in{};
+  const int ret = sendto(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+                         to ? reinterpret_cast<const sockaddr*>(&host) : nullptr, to ? sizeof(host) : 0);
+  Failed(ret);
+  return ret;
 }
 
 bool XSocket::QueuePacket(uint32_t src_ip, uint16_t src_port, const uint8_t* buf, size_t len) {

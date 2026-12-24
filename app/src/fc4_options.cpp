@@ -663,6 +663,7 @@ uint32_t LoadPointer(uint8_t* base, uint32_t at) {
 REX_HOOK_RAW(sub_828EB408) {
   fc4::ApplyClocks();
   LockedContent(ctx, base);
+  fc4::OnlineFrame();
   static bool small_shadows = true;
   if (const bool want = REXCVAR_GET(fc4_small_shadows); want != small_shadows) {
     if (const uint32_t config = LoadPointer(base, ctx.r3.u32 + 16)) {
