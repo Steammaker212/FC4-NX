@@ -13,12 +13,12 @@
   <a href="#contributing">Contributing</a>
 </p>
 
-| | |
-|:---:|:---:|
-| ![The first village](docs/art/shot-village.jpg) | ![On the road](docs/art/shot-road.jpg) |
-| ![Driving](docs/art/shot-driving.jpg) | ![The port's page in the game's own menu](docs/art/shot-menu.jpg) |
+|  |  |
+| :---: | :---: |
+| ![The first village](docs/art/shot-village.jpg) | ![The Golden Path in the village](docs/art/shot-golden-path.jpg) |
+| ![The mountains of Kyrat](docs/art/shot-mountains.jpg) | ![On the road](docs/art/shot-road.jpg) |
 
-<p align="center"><sub>Captured on a Switch in handheld mode.</sub></p>
+Captured on a Switch in handheld mode.</sub></p>
 
 A native Nintendo Switch port of the Xbox 360 version of **Far Cry 4** (title `555308CA`). Not an emulator: the
 PowerPC code of `game.xex` is translated to C++ with [ReXGlue](https://github.com/rexglue/rexglue-sdk) and compiled for
@@ -46,10 +46,10 @@ Started the port, runs and tests it on real hardware, and decides where it goes.
 D3D12).
 
 - The 3D image renders at 720p, handheld and docked, or lower if you choose so in the game's menu.
-- At the Switch's stock clocks gameplay runs at about 16 to 22 fps, menus and videos at 30. A stable 30 is the goal.
+- At the Switch's stock clocks gameplay runs at about 16 to 22 fps, menus and videos at 30, started from a
+  [forwarder with 4 CPU cores](#the-best-way-to-start-it-a-forwarder-with-4-cores). A stable 30 is the goal.
 - Known problems: dark water surfaces, frame rate below 30.
-- Online play does not work yet. Planned: co-op between two consoles, one hosts and the other joins with a code, on the
-  same network or over the internet, without a public server. What is known so far is at the end of the notes.
+- Online play does not work yet: see [Planned: co-op](#planned-co-op).
 
 [docs/fc4-notes.md](docs/fc4-notes.md) has what has been found and decided (newest sections at the end); its
 "Feasibility" section explains the frame rate.
@@ -66,8 +66,18 @@ the [issues](https://github.com/Steammaker212/FC4-NX/issues)). It needs your own
    takes 10 to 30 minutes (it makes the 6,523 shaders of the Switch renderer from your disc). About 5.5 GB with English
    voices only.
 3. Extract `fc4-nx.zip` into `sdmc:/switch/` on an exFAT SD card (the game has files over 2 GB).
-4. Start `fc4-nx.nro` in title takeover (hold **R** while launching an installed game) or from a forwarder with full
-   memory. The album applet does not give the game enough memory.
+4. Start it, best from a forwarder (below). From the Homebrew Menu it works too, in title takeover (hold **R** while
+   launching an installed game), but with 3 CPU cores it is slower. The album applet does not give the game enough
+   memory.
+
+### The best way to start it: a forwarder with 4 cores
+
+A tile of its own on the HOME menu, and a fourth CPU core for the game: 15 to 18 fps instead of 12 to 16 when we measured
+it. Once, in [Sphaira](https://github.com/NaGaa95/sphaira/releases):
+
+1. Go to `switch/fc4-nx/fc4-nx.nro`, open its menu and choose **Install Forwarder**.
+2. Set **CPU Cores** to **4** and the address space to **39-bit**. Leave the rest as it is.
+3. Choose **Create Forwarder**. Far Cry 4 NX is now on the HOME menu.
 
 The first time you play, new places can stutter for a moment while their shaders are compiled; they are kept on the SD
 card (`deko3d_shaders.bin`) for the next sessions.
@@ -91,16 +101,40 @@ sdmc:/switch/fc4-nx/
 ```
 
 ## Settings
-The pause menu and the title's Game Profile page have a tile of their own, **FAR CRY 4 NX**: 3D resolution (540p to 720p),
-upscaling, field of view, anti-aliasing, shadows, frame rate limit and counter, swapped A/B and X/Y, gyro aiming with its
-sensitivity, and an optional clock boost (needs sys-clk). They are saved in `katamari.toml`.
+The pause menu and the title's Game Profile page have a tile of their own, **FAR CRY 4 NX**, made to look like part of the
+game. Everything is saved in `katamari.toml`.
+
+|  |  |
+| :---: | :---: |
+| ![The tile in the pause menu](docs/art/shot-menu-tile.jpg) | ![The port's page](docs/art/shot-menu.jpg) |
+
+| Setting | Choices |
+| --- | --- |
+| 3D Resolution | 540p, 576p, 612p, 648p, 684p, 720p; handheld and docked apart. Menus and text stay sharp |
+| Upscaling | Bilinear, bicubic, FSR, FSR sharp |
+| Field of View | Default, +10 %, +20 %, +30 % |
+| Anti-aliasing (SMAA) | Off, on |
+| Small Object Shadows | Off for a slightly higher frame rate |
+| Clock Boost | Off, medium, high (needs sys-clk) |
+| Frame Rate Limit, FPS Counter | 30 fps for an even pace; the counter in the corner |
+| Swap A and B, Swap X and Y | For Nintendo's button order |
+| Gyro Aim | Off, while aiming, always; a sensitivity for each |
+| Stick Dead Zone | 5 to 20 %, for a stick that drifts |
 
 ### Extras
 
 - **Teleport**, in the pause menu's FAR CRY 4 NX page: 34 outposts, villages and safehouses, and 17 bell towers. Use it
   while you roam freely; during a mission it can break the mission. It opens the map's borders (**Map Borders** sets them
   back), as the story otherwise sends you out of areas it has not reached.
-- **Uplay rewards**: the three that Ubisoft's service gave for playing are unlocked. Paid content is not.
+- **Uplay rewards** (from v0.1.1, which is not out yet; not checked in the game so far): players bought these with Uplay Units, which they earned by playing. The port has no
+  connection to Ubisoft's servers, so it unlocks them itself:
+  - the **A.J.M. 9** pistol, at the trading posts once you have reached Banapur
+  - the **painted elephants**: about half of Kyrat's elephants wear festive colours
+  - **Fast Learner**, a skill for the multiplayer (which does not work yet)
+
+  Paid content (Season Pass, DLC) stays locked.
+
+![The teleport on the port's page](docs/art/shot-menu-teleport.jpg)
 
 ### Debug settings
 
@@ -120,6 +154,17 @@ They cost frame rate, so switch them off to play. The files are in `sdmc:/switch
 `fc4.1.log` and so on, and `logs/rex/rex_crash.log` after a crash. For a bug report, please add the log, a screenshot or a
 clip, and where in the game it happened. Attach nothing else that is made from the game (see
 [Contributing](#contributing)).
+
+## Planned: co-op
+
+The campaign's co-op for two, without Ubisoft's or any other public server. Nothing of it can be played yet.
+
+1. **Continue (Online)** asks: **Host** or **Join**.
+2. The host gets a code, the friend types it in. One of the two consoles is the server.
+3. First on the same network, then over the internet with the same kind of code (the host's router has to let the friend in).
+
+So far the game signs in without Ubisoft and opens a session on its own; it is not stable, and no second player has joined.
+Details are at the end of the [notes](docs/fc4-notes.md).
 
 ## Building
 
