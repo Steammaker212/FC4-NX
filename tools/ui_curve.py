@@ -19,8 +19,8 @@ PWL = '''float dk_pwl(float x)
 
 def change(text):
     # the decode: each channel's block (clamp, three compares, slope, line) and its use
-    pat = re.compile(r'            float (_\d+) = clamp\((_\d+), 0\.0, 1\.0\);\n(?:            bool _\d+ = \1 >= [\d.]+;\n){3}'
-                     r'            float (_\d+) = dk_sel[^\n]*\n            float (_\d+) = \(\(\1 \* 261120\.0\) \* \3\)[^\n]*\n')
+    pat = re.compile(r' +float (_\d+) = clamp\((_\d+), 0\.0, 1\.0\);\n(?: +bool _\d+ = \1 >= [\d.]+;\n){3}'
+                     r' +float (_\d+) = dk_sel[^\n]*\n +float (_\d+) = \(\(\1 \* 261120\.0\) \* \3\)[^\n]*\n')
     found = pat.findall(text)
     assert len(found) == 4, len(found)
     text = pat.sub('', text)

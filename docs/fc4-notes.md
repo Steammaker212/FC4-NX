@@ -2171,3 +2171,16 @@ LoggedInRdy once; most starts hung or crashed just after the sign-in, in request
 - Next: a stable sign-in, Continue (Online), Host or Join with a code, a second player in Ryubing on the LAN, then the
   internet (the host's router has to let the friend in; the code shows the host's address).
 - `fc4_diag_online` logs the steps and, after 5 s without a frame, where every thread waits.
+
+## v17 and the installer's shader chain (2026-12-24)
+- **v17** (fast build): village, Banapur, drive, avalanche with eight views each, clean and as fast as v16 or a little faster; a
+  teleport to Ghale Homestead, a save there, the game restarted, the save loaded.
+- **Known**: after SAVE & QUIT, CONTINUE (OFFLINE) on the title jumps back and loads nothing (v16 too, no teleport needed).
+  Closing the game and starting it again works.
+- **Where today's 6,523 shader texts come from**: glsl_exp through deko3d_glsl_opt.py as of 6c9aa93b (every shader), then for
+  1,045 of them deko3d_expfast.py, fetchconv and fetchhoist as they are now, ui_curve.py for the UI's two and constants
+  920-923 for VS D13F2239. Made again that way: 6,523 of 6,523 the same text.
+- **The page's DXC is v2025.1, the PC's 1.9**: other text (`a + (-b)`, conditions turned round), the same results bit for bit
+  before the passes. Pass onex (constant 926) finds its lines in the page's text and in none of the PC's, so the hot shaders
+  have 20.7 % fewer instructions there, weighted by GPU time (58 shaders, 88.9 % of it). 57 of the 58 give the same bits as
+  today's; B8ED5CB8 is one of the 26 fetchconv must leave alone. Not measured on the console yet.

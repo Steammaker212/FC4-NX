@@ -59,6 +59,19 @@ def pin(defs, name=''):
         elif 958 <= k <= 973:
             FIELD[(4, 8 + (k - 958) // 4 if k <= 965 else 16 + (k - 966) // 4, 'xyzw'[(k - 958) % 4])] = (
                 0x03F00000, (v & 63) << 20)
+    plain = dict(defs).get(926, 0)  # draw.cpp SasrtPlainFetchMask: what bit r and bit 31 say of the draw's words
+
+    def also(key, mask, value):
+        m, val = FIELD.get(key, (0, 0))
+        FIELD[key] = (m | mask, (val & ~mask) | value)
+
+    for r in range(31):
+        if plain >> r & 1:
+            also((4, 24 + r // 4, 'xyzw'[r % 4]), 0x000FE000, 0)
+        for row in (0, 8, 16):
+            also((4, row + r // 4, 'xyzw'[r % 4]), (0x03F00000 if plain >> r & 1 else 0) | (0x1C000000 if plain >> 31 else 0), 0)
+    if plain >> 31:
+        also((4, 83, 'z'), 0xFFFFFFFF, 0x3F800000)  # SharedConstants::resolution_scale = 1.0
 
 
 class Words(CB):
