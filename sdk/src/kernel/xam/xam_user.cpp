@@ -66,6 +66,9 @@ REXCVAR_DEFINE_BOOL(banjo_xam_profile_all_types, false, "Kernel",
                     "(off: only the binary ones, as before)");
 // culdcept-nx (2026-11-19, the user: "I can't join multiplayer with a second controller"): what the game asks about users
 // 1-3 and what it is told, logged when an answer changes (and every sign-in screen).
+REXCVAR_DEFINE_BOOL(xam_live_direct, false, "Kernel",
+                    "fc4-nx (2026-12-24): the first user counts as signed in to Xbox Live with every privilege, for a game "
+                    "whose multiplayer then runs directly between consoles. There is no Live behind it");
 REXCVAR_DEFINE_BOOL(xam_user_trace, false, "Kernel",
                     "Diagnostic: the game's questions about users 1-3 (sign-in state and info, XUID, name, privileges) "
                     "and the answers, logged when an answer changes; every XamShowSigninUI");
@@ -348,7 +351,7 @@ u32 XamUserGetSigninState_entry(u32 user_index) {
   if (user_index < 4) {
     if (IsSignedInUser(user_index)) {
       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
-      signin_state = user_profile->signin_state();
+      signin_state = REXCVAR_GET(xam_live_direct) ? 2 : user_profile->signin_state();  // 2: to Live
     } else {
       AutoSignInGuests();  // hexic2-nx: xam_guest_signin_on_connect
       if (IsGuest(user_index)) {
@@ -405,7 +408,7 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
 
   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
   info->xuid = user_profile->xuid();
-  info->signin_state = user_profile->signin_state();
+  info->signin_state = REXCVAR_GET(xam_live_direct) ? 2 : user_profile->signin_state();
   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
   return X_E_SUCCESS;
 }
@@ -759,7 +762,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value) 
   }
 
   // If we deny everything, games should hopefully not try to do stuff.
-  *out_value = 0;
+  *out_value = REXCVAR_GET(xam_live_direct) ? 1 : 0;
   TraceUser("XamUserCheckPrivilege", user_index == 0xFF ? 1 : user_index, X_ERROR_SUCCESS, mask);
   return X_ERROR_SUCCESS;
 }

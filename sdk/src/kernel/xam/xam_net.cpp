@@ -728,6 +728,37 @@ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, mapped_void in_addr, ppc_ptr_t<X
 // the port is reserved, the link is up and QoS listening succeeds. Both keys off (the default): as before.
 static bool NetSocketsOn() { return REXCVAR_GET(guest_network) || REXCVAR_GET(net_offline_sockets); }
 
+// fc4-nx (2026-12-24): XAuth, the library that signs a title's web requests. The title gives it a buffer at the start and
+// frees that buffer itself after the last shutdown: XAuthStartup's {size, flags, buffer}, a second start answers "already"
+// (the title frees its new buffer), XAuthShutdown writes how many starts are left. As stubs (r3 and the count left as they
+// were) Far Cry 4 freed an address of the stack in its first online sign-in.
+namespace {
+std::mutex g_xauth_mutex;
+uint32_t g_xauth_starts = 0, g_xauth_buffer = 0;
+}  // namespace
+
+u32 XampXAuthStartup_entry(mapped_u32 params) {
+  std::lock_guard<std::mutex> lock(g_xauth_mutex);
+  if (g_xauth_starts++)
+    return 0x00158401;  // already started
+  g_xauth_buffer = params ? uint32_t(params[2]) : 0;
+  return X_E_SUCCESS;
+}
+
+u32 XampXAuthShutdown_entry(mapped_u32 starts_left) {
+  std::lock_guard<std::mutex> lock(g_xauth_mutex);
+  if (g_xauth_starts)
+    --g_xauth_starts;
+  if (starts_left)
+    *starts_left = g_xauth_starts;
+  return X_E_SUCCESS;
+}
+
+u32 XampXAuthGetTitleBuffer_entry() {
+  std::lock_guard<std::mutex> lock(g_xauth_mutex);
+  return std::exchange(g_xauth_buffer, 0u);
+}
+
 u32 NetDll_XNetSetSystemLinkPort_entry(u32 caller, u32 port) {
   return NetSocketsOn() ? 0 : 1;
 }
@@ -1401,3 +1432,6 @@ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
 REX_EXPORT_STUB(__imp__NetDll_getpeername);
 REX_EXPORT(__imp__NetDll_getsockname, rex::kernel::xam::NetDll_getsockname_entry)
 REX_EXPORT_STUB(__imp__NetDll_getsockopt);
+REX_EXPORT(__imp__XampXAuthStartup, rex::kernel::xam::XampXAuthStartup_entry)
+REX_EXPORT(__imp__XampXAuthShutdown, rex::kernel::xam::XampXAuthShutdown_entry)
+REX_EXPORT(__imp__XampXAuthGetTitleBuffer, rex::kernel::xam::XampXAuthGetTitleBuffer_entry)

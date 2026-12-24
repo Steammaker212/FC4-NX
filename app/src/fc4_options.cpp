@@ -47,6 +47,9 @@ REXCVAR_DEFINE_BOOL(fc4_open_borders, false, "FC4/Game",
                     "The areas the story has not opened yet can be entered: the game's 'Going out of bounds' does nothing. "
                     "A teleport switches it on: in such an area the game would fade to black and never come back");
 
+REXCVAR_DEFINE_BOOL(fc4_uplay_rewards, true, "FC4/Game",
+                    "The rewards Ubisoft gave for playing (its server had to say so) are open: a paint for the C2-15, the MP3 "
+                    "and the theme");
 REXCVAR_DEFINE_BOOL(fc4_diag_locked, false, "FC4/Debug",
                     "The game's list of locked content, with what is open, in the log each time it changes");
 
@@ -581,9 +584,12 @@ void Teleport(const PPCContext& ctx, uint8_t* base, const fc4::Place& place) {
 
 namespace {
 // The locked content's list: 12 bytes an entry, the name (a string) at 4 and the flag at 8; [service + 0x40] the entries,
-// [service + 0x44] >> 14 how many.
-void LogLocked(const PPCContext& ctx, uint8_t* base) {
-  static uint32_t last = 0;
+// [service + 0x44] >> 14 how many. The names of Ubisoft's free rewards begin with "UPlay_" or "Uplay_"; the others are
+// paid content, whose licence comes with its package: left alone.
+void LockedContent(const PPCContext& ctx, uint8_t* base) {
+  static uint32_t last = 0, frame = 0;
+  if (frame++ % 60)
+    return;
   GuestCall call(ctx, base);
   __imp__sub_82C00628(call.c, base);
   const uint32_t service = call.c.r3.u32;
@@ -593,6 +599,23 @@ void LogLocked(const PPCContext& ctx, uint8_t* base) {
   const uint32_t entries = word(service + 0x40), count = word(service + 0x44) >> 14;
   if (!entries || count > 4096)
     return;
+  auto text_of = [&](uint32_t entry) {
+    const uint32_t name = word(entry + 4);  // references, length, (room,) the characters
+    const char* text = name ? rex::memory::GuestPtr<const char*>(base, name + 8) : "?";
+    return name && !(text[0] >= ' ' && text[0] < 127 && text[1] >= ' ') ? text + 4 : text;
+  };
+  if (REXCVAR_GET(fc4_uplay_rewards)) {
+    for (uint32_t i = 0; i < count; ++i) {
+      uint8_t* open = rex::memory::GuestPtr<uint8_t*>(base, entries + i * 12 + 8);
+      const char* text = text_of(entries + i * 12);
+      if (!*open && (!std::strncmp(text, "UPlay_", 6) || !std::strncmp(text, "Uplay_", 6))) {
+        *open = 1;
+        REXLOG_INFO("rewards: {:.60s} opened", text);
+      }
+    }
+  }
+  if (!REXCVAR_GET(fc4_diag_locked))
+    return;
   uint32_t state = count;
   for (uint32_t i = 0; i < count; ++i)
     state += *rex::memory::GuestPtr<uint8_t*>(base, entries + i * 12 + 8) ? 65536 : 0;
@@ -600,11 +623,8 @@ void LogLocked(const PPCContext& ctx, uint8_t* base) {
     return;
   last = state;
   for (uint32_t i = 0; i < count; ++i) {
-    const uint32_t entry = entries + i * 12, name = word(entry + 4);  // references, length, (room,) the characters
-    const char* text = name ? rex::memory::GuestPtr<const char*>(base, name + 8) : "?";
-    if (name && !(text[0] >= ' ' && text[0] < 127 && text[1] >= ' '))
-      text += 4;
-    REXLOG_WARN("[locked] {} of {}: {:.80s} {}", i + 1, count, text,
+    const uint32_t entry = entries + i * 12;
+    REXLOG_WARN("[locked] {} of {}: {:.80s} {}", i + 1, count, text_of(entry),
                 *rex::memory::GuestPtr<uint8_t*>(base, entry + 8) ? "open" : "locked");
   }
 }
@@ -642,8 +662,7 @@ uint32_t LoadPointer(uint8_t* base, uint32_t at) {
 // frame), the renderer's own copy at [renderer + 16] (+ 1776 the "Shadow" part, + 0x54 MinProjectedRatio, 0.02).
 REX_HOOK_RAW(sub_828EB408) {
   fc4::ApplyClocks();
-  if (REXCVAR_GET(fc4_diag_locked)) [[unlikely]]
-    LogLocked(ctx, base);
+  LockedContent(ctx, base);
   static bool small_shadows = true;
   if (const bool want = REXCVAR_GET(fc4_small_shadows); want != small_shadows) {
     if (const uint32_t config = LoadPointer(base, ctx.r3.u32 + 16)) {
